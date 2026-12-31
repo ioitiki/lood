@@ -28,6 +28,10 @@ const pages = path.join(here, 'checks')
 // expect    saw: everything the page has in its title at the end, see tools/checks/report.js
 //           said: what the probe must have printed, in this order
 //           colours: what the picture has at x,y. A photo's format may be off by a little.
+//           limits: numbers the probe must have printed, in this order: `of` has the number in brackets, `least` and
+//           `most` are a number or a function of what one whole picture cost in the middle, in ms
+//           never: what the page must not have said
+// timed     it is about time: it runs by itself when the others are done, and pictures aren't compared on the way
 // picture   whether --against compares the last picture
 // known     why it is all right for now that what is expected doesn't come: it is told, and doesn't fail
 const checks = [
@@ -202,6 +206,33 @@ const checks = [
     expect: { saw: { page: 'ready', place: 2400, heard: true }, said: [/ flood: .* [1-9]\d* painted ahead/] },
   },
   {
+    // What a page shows by itself gives way to its scripts, and is back a second after they are done.
+    name: 'strained', page: 'busy.html', picture: true, args: ['--early'], timed: true,
+    steps: ['until:stage=busy', 'pictures:stage=calm', 'until:stage=smooth', 'pictures:stage=over'],
+    expect: { saw: { stage: 'over' }, limits: [
+      { of: / pictures: .* = ([\d.]+)\/s,/, most: 10 },
+      { of: / pictures: .* ([\d.]+)\/s without/, least: 50 },
+    ] },
+  },
+  {
+    // But nobody who does something waits for longer than the task of 30 ms that is on its way.
+    name: 'answers', page: 'busy.html?9,30,5', picture: false, args: ['--early'], timed: true,
+    steps: ['until:stage=busy', 'tap:30,20:12', 'wait:1200', 'turn:12'],
+    expect: { saw: { stage: 'over' }, limits: [
+      { of: / tap: n=12 .* p90 ([\d.]+)/, most: (cost) => 30 + 2 * cost },
+      { of: / turn 100: n=12 .* p90 ([\d.]+)/, most: (cost) => 30 + 2 * cost },
+    ] },
+  },
+  {
+    // While a long task holds the page the first step of the wheel can only be answered with rows that were painted
+    // ahead. A page of which each picture is new has to have them all the same. Without them a step waits up to 270 ms,
+    // but may be lucky: that there were none is told by the page itself.
+    name: 'first-step', page: 'busy.html?18,250,20,1', picture: false, args: ['--early'], timed: true,
+    steps: ['until:stage=busy', ...Array(6).fill(['wait:2130', 'turn:1']).flat()],
+    expect: { saw: { stage: 'over' }, limits: Array(6).fill({ of: / turn 100: n=1 min ([\d.]+)/, most: 200 }),
+      never: [/^ahead: nothing, no rows ahead/m] },
+  },
+  {
     name: 'kill', page: 'wheel.html', picture: false,
     steps: ['kill'],
     expect: { said: [/ killed: socket closed true, exit SIGKILL/] },
@@ -293,7 +324,8 @@ async function play(check, bin, side) {
     // A cache of its own: nothing is there yet, and nothing of what the user has is touched.
     // `settle` ends with a picture painted from nothing. With LOOD_CHECK the page itself compares each picture that
     // was only patched on the way there with a whole one, and tells when they differ.
-    env: { ...process.env, XDG_CACHE_HOME: path.join(dir, 'cache'), TMPDIR: path.join(dir, 'tmp'), LOOD_CHECK: '1' },
+    env: { ...process.env, XDG_CACHE_HOME: path.join(dir, 'cache'), TMPDIR: path.join(dir, 'tmp'),
+      ...(check.timed ? { LOOD_TRACE: '1' } : { LOOD_CHECK: '1' }) },
     stdio: ['ignore', 'pipe', 'pipe'],
     detached: true,
   })
@@ -313,7 +345,7 @@ async function play(check, bin, side) {
 }
 
 function judge(check, { said, faults, overdue, code, picture }) {
-  const { saw, said: lines = [], colours = {} } = check.expect
+  const { saw, said: lines = [], limits = [], never = [], colours = {} } = check.expect
   const wrong = []
   const patched = faults.match(/^check: .*(DIFFERENT| is not ).*$/gm)
   if (patched) wrong.push(`${patched.length} patched pictures aren't what painting everything gives: ${patched[0]}`)
@@ -338,6 +370,16 @@ function judge(check, { said, faults, overdue, code, picture }) {
     if (at < 0) { wrong.push(`not said${from ? ' after the line before' : ''}: ${line}`); break }
     from += at + 1
   }
+  for (const line of never) if (line.test(faults)) wrong.push(`the page said: ${line.exec(faults)[0]}`)
+  from = 0
+  for (const { of, least = 0, most = Infinity } of limits) {
+    const m = of.exec(said.slice(from))
+    if (!m) { wrong.push(`not said${from ? ' after the number before' : ''}: ${of}`); break }
+    from += m.index + 1
+    const [low, high] = [least, most].map((v) => typeof v === 'function' ? v(costOf(faults)) : v)
+    if (+m[1] < low) wrong.push(`${m[1]} is less than ${low}: ${m[0].trim()}`)
+    if (+m[1] > high) wrong.push(`${m[1]} is more than ${high.toFixed(1)}: ${m[0].trim()}`)
+  }
   if (wantsPicture(check) && !picture) return [...wrong, 'there is no picture']
   for (const [xy, colour] of Object.entries(colours)) {
     const [x, y] = xy.split(',').map(Number)
@@ -348,6 +390,13 @@ function judge(check, { said, faults, overdue, code, picture }) {
     wrong.push(`at ${xy}: #${got.toString('hex')} instead of ${colour}`)
   }
   return wrong
+}
+
+// What the page says each picture took it, all of it painted.
+function costOf(faults) {
+  const lines = faults.matchAll(/^picture \d+: layout (\d+) paint (\d+) send (\d+) us, whole/gm)
+  const all = [...lines].map((m) => (+m[1] + +m[2] + +m[3]) / 1000).sort((a, b) => a - b)
+  return all[all.length >> 1] ?? 0
 }
 
 // ---- pictures
@@ -402,15 +451,20 @@ server.listen(0, '127.0.0.1', async () => {
   const began = performance.now()
   const list = checks.filter((c) => !names.length || names.includes(c.name))
   const done = []
-  let next = 0, told = 0, failed = 0
-  await Promise.all(Array.from({ length: opt.against ? 3 : 6 }, async () => {
-    while (next < list.length) {
-      const i = next++
-      done[i] = await run(list[i])
-      if (done[i].failed) failed++
-      while (done[told]) console.log(done[told++].text)
-    }
-  }))
+  let told = 0, failed = 0
+  const some = async (which, n) => {
+    let next = 0
+    await Promise.all(Array.from({ length: n }, async () => {
+      while (next < which.length) {
+        const i = which[next++]
+        done[i] = await run(list[i])
+        if (done[i].failed) failed++
+        while (done[told]) console.log(done[told++].text)
+      }
+    }))
+  }
+  await some([...list.keys()].filter((i) => !list[i].timed), opt.against ? 3 : 6)
+  await some([...list.keys()].filter((i) => list[i].timed), 1)
   console.log(`${list.length} checks, ${failed} failed, ${((performance.now() - began) / 1000).toFixed(0)} s`)
   process.exit(failed ? 1 : 0)
 })

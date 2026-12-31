@@ -7,6 +7,11 @@ namespace page
 const AHEAD: f32 = 1.0
 /// And how many bytes there may be for one tab.
 const MOST_AHEAD: u64 = 134_217_728
+/// While scripts are busy the rows get no more than one part of this many of the time.
+const SHARE_AHEAD: u64 = 20
+/// But these many, in CSS px, are always there where someone scrolled last: more than one step of the wheel. A script
+/// may hold the page for long, and then only they can answer the first step.
+const NEAR: f32 = 160.0
 
 fn Tab.drop_pane(mut t: Tab) {
     t.pane = .None
@@ -77,11 +82,25 @@ fn Tab.note_moving(mut t: Tab, inks: Vec<(u32, base.Rect)>, restless: Vec<u32>) 
     }
 }
 
-/// Now would be the time for it. While a page begins to load the time is better spent on that.
+/// Now would be the time for it. While a page begins to load the time is better spent on that, and while its scripts
+/// are busy most of it is, unless someone scrolls.
 fn Tab.pane_wanted(t: Tab, p: web.Page, now: u64) -> bool {
     if !t.visible || t.first { return false }
     if now < t.scrolled + 1_000_000_000 { return true }
+    if t.spares(now) { return now >= t.pane_next }
     now >= t.pane_due && (p.host.view.scripts.loaded || now > t.committed + 2_000_000_000)
+}
+
+/// Fewer rows than NEAR are painted where the page would go on.
+fn Tab.pane_short(t: Tab, mut p: web.Page) -> bool {
+    p.host.enter(p.top)
+    let .Some(k) = t.kept else { return false }
+    let h = if t.last is .Some(b) { b.h } else { return false }
+    if t.pane.is_none() { return true }
+    let row = t.pane_row(k.at.y) ?? return true
+    let near = (NEAR * t.pane_scale).to_i64()
+    if t.upwards { return row - t.pane_from.to_i64() < near && t.pane_part(t.pane_from, t.pane_from).y >= 1.0 }
+    t.pane_to.to_i64() - row - h.to_i64() < near && t.pane_part(t.pane_to, t.pane_to).y <= p.host.view.tree.page.h - 1.0
 }
 
 /// Paint some more of the pane. True: something was painted, and there may be more to do. `only_rows`: leave what
@@ -110,7 +129,9 @@ fn Tab.prepare(mut t: Tab, mut p: web.Page, only_rows: bool) -> bool needs { std
     let above = t.pane_from - first > few
     // On the way first, and from a rest it may go either way.
     let row = t.pane_row(k.at.y) ?? 0
-    let down = if std.perf.now_ns() < t.scrolled + 1_000_000_000 { !t.upwards } else { t.pane_to.to_i64() - row - h.to_i64() <= row - t.pane_from.to_i64() }
+    let now = std.perf.now_ns()
+    let on = now < t.scrolled + 1_000_000_000 || t.spares(now) && t.pane_short(mut p)
+    let down = if on { !t.upwards } else { t.pane_to.to_i64() - row - h.to_i64() <= row - t.pane_from.to_i64() }
     if below && (down || !above) {
         let to = std.num.min(t.pane_to + step, last)
         let part = t.pane_part(t.pane_to, to)

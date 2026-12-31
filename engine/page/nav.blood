@@ -306,6 +306,8 @@ fn replace(mut t: Tab, mut p: web.Page, url: str, loader: str, how: web.Arrival)
     t.holding = false
     t.still = 0
     t.glide = 0.0
+    t.moving = false
+    t.led = false
     // The pointer is over something else now.
     t.over = p.top
     t.rehover = std.perf.now_ns() + 80_000_000

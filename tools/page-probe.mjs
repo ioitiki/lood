@@ -11,6 +11,11 @@
 //   wheel:N[:DY]     N wheel steps of DY (100) px, one after each picture; prints latency
 //   flood:N[:DY]     N wheel steps every 8 ms, whatever comes back; prints the picture rate, and how many were
 //                    painted ahead while the page was busy
+//   tap:X,Y[:N]      press there N times, whatever the page is doing; prints how long it took each time until a picture
+//                    had another colour there
+//   turn:N[:DY]      N wheel steps, whatever the page is doing; prints how long it took each time until a picture
+//                    showed another place
+//   pictures:TEXT    count the pictures until the title has TEXT in it; prints the rate
 //   move:X,Y  click:X,Y[:BUTTON]  hold:X,Y  release  drag:X,Y,X2,Y2  type:TEXT  key:NAME  paste:TEXT  copy
 //   go:URL back forward reload stop
 //   size:WxH[@S]  dark:0|1  visible:0|1  find:TEXT  scroll:Y
@@ -23,8 +28,11 @@
 //   kill             kill -9 the page
 //   close            close the socket and see that the page exits
 //
+// `tap`, `turn` and `pictures` leave out the time the page was ready to run but the machine gave it no processor.
+//
 // Without --asks every question is answered No at once.
-// Options: --size WxH  --scale S  --dark  --go (start without the URL and send it, as the window does)  --bin PATH  --out DIR  --quiet  --timeout MS
+// Options: --size WxH  --scale S  --dark  --go (start without the URL and send it, as the window does)
+//   --early (begin with the steps at once)  --bin PATH  --out DIR  --quiet  --timeout MS
 import net from 'node:net'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -42,6 +50,7 @@ for (let i = 2; i < process.argv.length; i++) {
   else if (a === '--scale') opt.scale = +process.argv[++i]
   else if (a === '--dark') opt.dark = 1
   else if (a === '--go') opt.go = true
+  else if (a === '--early') opt.early = true
   else if (a === '--asks') opt.asks = true
   else if (a === '--bin') opt.bin = process.argv[++i]
   else if (a === '--out') opt.out = process.argv[++i]
@@ -50,7 +59,7 @@ for (let i = 2; i < process.argv.length; i++) {
   else rest.push(a)
 }
 const url = rest.shift()
-if (!url) { console.error(fs.readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 27).join('\n')); process.exit(2) }
+if (!url) { console.error(fs.readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 35).join('\n')); process.exit(2) }
 
 const t0 = performance.now()
 const ms = (n) => n.toFixed(1)
@@ -184,6 +193,22 @@ function ticks() {
   const f = s.slice(s.lastIndexOf(')') + 2).split(' ')
   return (+f[11] + +f[12]) * 10 // ms at 100 Hz
 }
+// How long the page's own thread has waited for a processor. Only Linux tells.
+function starved() {
+  const file = `/proc/${child.pid}/task/${child.pid}/schedstat`
+  try { return +fs.readFileSync(file, 'latin1').split(' ')[1] / 1e6 } catch { return 0 }
+}
+// Send something and see how long it takes until `test` is true of a picture. Pictures of the page's own may come
+// between.
+async function answered(cmd, test) {
+  const began = performance.now(), held = starved()
+  send(cmd)
+  while (performance.now() < began + 2000) {
+    const p = await nextPicture(500)
+    if (p && test(p)) return Math.max(0, performance.now() - began - (starved() - held))
+  }
+  return null
+}
 const rss = () => Math.round(+/VmRSS:\s+(\d+)/.exec(fs.readFileSync(`/proc/${child.pid}/status`, 'latin1'))[1] / 1024)
 
 const keys = {
@@ -252,6 +277,45 @@ async function step(s) {
       onPicture = onPicture.filter((f) => f !== watch)
       const came = pics - p0, rate = (came * 1000 / took).toFixed(0)
       say(`flood: ${came} pictures in ${ms(took)} ms = ${rate}/s, ${ahead} painted ahead, gaps ${stats(times)}`)
+      break
+    }
+    case 'tap': {
+      const [xy, n = 1] = arg.split(':'), all = []
+      ;[pointer.x, pointer.y] = xy.split(',').map(Number)
+      const px = (n) => Math.round(n * pic.scale)
+      const colour = (p) => p.px.readUInt32LE((px(pointer.y) * p.w + px(pointer.x)) * 4)
+      send({ op: 'move', ...pointer })
+      for (let i = 0; i < +n; i++) {
+        const was = colour(pic)
+        const took = await answered({ op: 'down', ...pointer, buttons: 1, count: 1 }, (p) => colour(p) !== was)
+        send({ op: 'up', ...pointer, buttons: 0, count: 1 })
+        if (took === null) { say(`no picture for tap ${i}`); break }
+        all.push(took)
+        // Not in step with the page.
+        await sleep(97)
+      }
+      say(`tap: ${stats(all)}`)
+      break
+    }
+    case 'turn': {
+      const [n, dy = 100] = arg.split(':').map(Number), all = []
+      for (let i = 0; i < n; i++) {
+        const y = pic.y
+        const took = await answered({ op: 'wheel', x: pointer.x, y: pointer.y, dx: 0, dy }, (p) => p.y !== y)
+        if (took === null) { say(`no picture for turn ${i}`); break }
+        all.push(took)
+        await sleep(97)
+      }
+      say(`turn ${dy}: ${stats(all)}, now y=${pic.y}`)
+      break
+    }
+    case 'pictures': {
+      const p0 = pics, began = performance.now(), held = starved()
+      if (!await until(`the title ${JSON.stringify(arg)}`, () => state.title?.includes(arg))) break
+      const took = performance.now() - began, without = starved() - held
+      const rate = (time) => ms((pics - p0) * 1000 / time)
+      say(`pictures: ${pics - p0} in ${ms(took)} ms = ${rate(took)}/s,`,
+        `${rate(took - without)}/s without the time it waited for a processor`)
       break
     }
     case 'move': [pointer.x, pointer.y] = arg.split(',').map(Number); send({ op: 'move', ...pointer }); await sleep(120); break
@@ -360,8 +424,7 @@ server.listen(sock, async () => {
       if (pics || notes.length || thumb) say(`FAULT: ${pics} pictures and ${notes.length} notes before \`go\``)
       send({ op: 'go', url })
     }
-    await step('load')
-    await quiet()
+    if (!opt.early) { await step('load'); await quiet() }
     for (const s of rest) { if (exit && s !== 'close') { failed = true; break } await step(s) }
   } else failed = true
   say(`${pics} pictures, ${(bytes / 1e6).toFixed(0)} MB`)

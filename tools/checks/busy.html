@@ -1,0 +1,50 @@
+<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="plain.css"><script src="report.js"></script>
+<style>
+  #all { width: 1200px; height: 2400px; position: relative }
+  #all div { position: absolute; width: 110px; height: 34px; overflow: hidden }
+  #press { position: absolute; left: 0; top: 0; width: 100px; height: 40px; background: #d03030 }
+  #press.on { background: #30a040 }
+  #run { position: absolute; left: 0; top: 60px; width: 40px; height: 40px; background: #3050c0 }
+</style>
+<style id="rule"></style>
+<div id="all"></div><div id="press"></div><div id="run"></div>
+<script>
+// Busy for as many seconds as the address says, with tasks of as many ms and a pause after each, then something that a
+// script moves with every frame. With a 1 at the end each task writes a rule too, and nothing painted before is any good.
+const [seconds, long, pause, rules] = (location.search.slice(1) || '4,30,5').split(',').map(Number)
+const from = performance.now(), end = from + 1000 * seconds
+const tiles = []
+for (let i = 0; i < 600; i++) {
+  const e = document.createElement('div')
+  e.style.cssText = `left:${120 + i % 9 * 118}px;top:${Math.floor(i / 9) * 36}px`
+  all.append(e)
+  tiles.push(e)
+}
+press.onpointerdown = () => press.classList.toggle('on')
+let n = 0, stage = ''
+const at = (name) => { if (name !== stage) saw('stage', stage = name) }
+function task() {
+  const now = performance.now()
+  if (now > end) return calm(now)
+  if (now > from + 1000) at('busy')
+  for (let k = 0; k < 40; k++) {
+    const e = tiles[n * 7 % tiles.length]
+    e.textContent = `Text ${n} of it`
+    e.style.background = `hsl(${n * 37 % 360} 60% 80%)`
+    e.style.width = `${70 + n * 13 % 40}px`
+    n++
+  }
+  if (rules) rule.textContent = `#all div { height: ${33 + n / 40 % 2}px }`
+  while (performance.now() < now + long);
+  setTimeout(task, pause)
+}
+function calm(began) {
+  requestAnimationFrame(function step() {
+    const past = performance.now() - began
+    run.style.transform = `translateX(${past % 1000}px)`
+    at(past < 1000 ? 'calm' : past < 2000 ? 'smooth' : 'over')
+    if (past < 2000) requestAnimationFrame(step); else run.style.transform = 'none'
+  })
+}
+task()
+</script>

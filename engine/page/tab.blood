@@ -199,10 +199,45 @@ pub struct Tab {
     pump_ns: u64 = 0
     looks: u64 = 0
     look_ns: u64 = 0
-    /// How busy the page's own scripts were lately, and since when that is counted.
+    ahead_ns: u64 = 0
+    /// How busy the page's own scripts were lately, and since when that is counted. The count before: how busy, and how
+    /// long it was.
     busy: u64 = 0
     busy_from: u64 = 0
+    busy_last: u64 = 0
+    busy_long: u64 = 0
+    /// They took more than STRAIN of both.
+    strained: bool = false
+    /// When the last picture was begun, and what it cost.
+    look_from: u64 = 0
+    look_cost: u64 = 0
+    /// Something moves by itself, and it was someone here who set it going.
+    moving: bool = false
+    led: bool = false
 }
+
+/// The wait between frames that a page has when nothing is in the way, and the longest that slow scripts get.
+const FRAME_LEAST: u64 = 16_666_667
+const FRAME_MOST: u64 = 150_000_000
+/// How long scripts are watched before the wait changes. Four counts bring the longest wait back to the shortest, which
+/// has to happen within a second: a page that has calmed down should move as if nothing had been.
+const COUNT: u64 = 200_000_000
+/// Scripts that take more than this much of the time get longer waits.
+const SLOWS: f64 = 0.45
+/// With less than this the wait is halved. A wait that has just grown by half because of SLOWS doesn't fall below it.
+const EASES: f64 = 0.3
+/// Scripts that take more than this much of two counts strain the page: painting is then time they wait for.
+const STRAIN: f64 = 0.5
+/// This long after it came a page may paint what it likes. The first impression is worth more than the scripts.
+const FRESH: u64 = 1_000_000_000
+/// How long after someone did something what the page shows counts as the answer to it.
+const ANSWER: u64 = 1_000_000_000
+/// Pictures of a strained page's own doing begin this many times their cost apart, so painting gets a quarter at most.
+const APART: u64 = 4
+/// More than ten a second tell nobody more about a page that is still being put together.
+const APART_LEAST: u64 = 100_000_000
+/// With fewer than this it would look dead, whatever a picture costs.
+const APART_MOST: u64 = 400_000_000
 
 /// Scripts that draw every frame get fewer frames when each takes long, so that some time is left for scrolling
 /// and the computer stays cool.
@@ -210,14 +245,32 @@ fn Tab.pace(mut t: Tab, mut p: web.Page, now: u64) {
     if t.busy_from == 0 || now < t.busy_from { t.busy_from = now; t.busy = 0; return }
     if !t.visible { return }
     let past = now - t.busy_from
-    if past < 400_000_000 { return }
+    if past < COUNT { return }
     let share = t.busy.to_f64() / past.to_f64()
+    let both = (t.busy + t.busy_last).to_f64() / (past + t.busy_long).to_f64()
+    t.busy_last = t.busy
+    t.busy_long = past
     t.busy_from = now
     t.busy = 0
+    t.strained = both > STRAIN
     let every = p.host.o.frame_ns
     let loaded = p.host.view.scripts.loaded
-    if loaded && share > 0.45 { p.host.o.frame_ns = std.num.min(every + every / 2, 150_000_000) }
-    else if !loaded || share < 0.2 { p.host.o.frame_ns = std.num.max(every - every / 4, 16_666_667) }
+    // One long task is no reason for it.
+    if loaded && share > SLOWS && both > SLOWS { p.host.o.frame_ns = std.num.min(every + every / 2, FRAME_MOST) }
+    else if !loaded || share < EASES { p.host.o.frame_ns = std.num.max(every / 2, FRAME_LEAST) }
+}
+
+/// When to count again although nothing happens: a page that rests now would stay slow and strained.
+fn Tab.count_due(t: Tab, p: web.Page) -> u64 {
+    if t.visible && (t.strained || p.host.o.frame_ns > FRAME_LEAST) { t.busy_from + COUNT } else { std.u64.MAX }
+}
+
+/// Its scripts need the time more than what it shows by itself does.
+fn Tab.spares(t: Tab, now: u64) -> bool { t.strained && now > t.committed + FRESH }
+
+/// Someone did something just now, or still does, or watches what they set going.
+fn Tab.attended(t: Tab, now: u64) -> bool {
+    now < std.num.max(t.tapped, t.scrolled) + ANSWER || t.held != 0 || t.glide != 0.0 || t.led
 }
 
 fn Tab.fail(mut t: Tab, url: str, why: str) {
@@ -267,8 +320,12 @@ fn take_commands(todo: std.sync.Channel<Cmd>, mut heard: u64) -> Vec<Cmd> {
     out
 }
 
-/// When the next step of the page's own is shown.
-fn Tab.due(t: Tab, p: web.Page) -> u64 { if p.host.view.scripts.loaded || t.glide != 0.0 { t.drawn } else { std.num.max(t.drawn, t.patient) } }
+/// When the next step of the page's own is shown. Later while its scripts are busy and nobody waits for it.
+fn Tab.due(t: Tab, p: web.Page, now: u64) -> u64 {
+    let due = if p.host.view.scripts.loaded || t.glide != 0.0 { t.drawn } else { std.num.max(t.drawn, t.patient) }
+    if t.first || t.holding || !t.spares(now) || t.attended(now) { return due }
+    std.num.max(due, t.look_from + std.num.clamp(t.look_cost * APART, APART_LEAST, APART_MOST))
+}
 
 /// A turn of the wheel as whole pixels of the screen: only by those can a picture be moved, any other place means
 /// painting all of it. What is left over counts with the next turn. The window sends a notch in many small parts.
@@ -337,7 +394,7 @@ fn obey(mut t: Tab, mut p: web.Page, fd: std.os.Fd, c: Cmd) -> bool needs { std.
             t.visible = c.on
             if p.open_heap(p.top) is .Some(h) { web.user_shown(mut p.runtimes[h.ix], c.on); p.close_heap(h) }
             // Out of sight there are no frames to speak of.
-            p.host.o.frame_ns = if c.on { 16_666_667 } else { 1_000_000_000 }
+            p.host.o.frame_ns = if c.on { FRAME_LEAST } else { 1_000_000_000 }
             if c.on { t.kept = .None } else { t.drop_pane() }
         }
         "dark" => if p.host.o.dark != c.on { p.host.o.dark = c.on; dark_changed(mut p); t.look_version = 0 }
@@ -446,7 +503,7 @@ fn turns(mut t: Tab, mut p: web.Page, fd: std.os.Fd, glass: std.sync.Mutex<Glass
         if t.pull_due <= now { pull(mut t, mut p, now) }
         if t.roll_ends <= now { t.roll_ends = std.u64.MAX; p.end_rolls(); t.moved = true }
         keep_found(mut t, mut p, fd, now)
-        if t.fresh || (t.moved && now >= t.due(p)) {
+        if t.fresh || (t.moved && now >= t.due(p, now)) {
             let asked = t.fresh
             let sure = t.sure
             t.fresh = false
@@ -476,11 +533,21 @@ fn turns(mut t: Tab, mut p: web.Page, fd: std.os.Fd, glass: std.sync.Mutex<Glass
             // Someone is scrolling, or may begin to while the page is busy: some more rows for the way.
             let rolls = now < t.scrolled + 1_000_000_000
             let spent: u64 = 0
-            if t.pane_wanted(p, now) && (rolls || now >= t.pane_next) {
+            let spares = !rolls && t.spares(now)
+            let near = spares && t.visible && !t.first && t.pane_short(mut p)
+            if near || t.pane_wanted(p, now) && (rolls || now >= t.pane_next) {
                 let from = std.perf.now_ns()
                 let until = from + (if rolls { 10_000_000 } else { 30_000_000 })
-                while todo.len() == 0 && std.perf.now_ns() < until && t.prepare(mut p, true) {}
-                if !rolls { spent = std.perf.now_ns() - from; t.pane_next = from + spent * 5 }
+                if spares {
+                    // Someone who waits comes first. Other commands don't count: the window tells at once that the
+                    // picture is on the screen, and there would never be any rows.
+                    if !t.awaited(glass) { let _ = t.prepare(mut p, true) }
+                } else { while todo.len() == 0 && std.perf.now_ns() < until && t.prepare(mut p, true) {} }
+                let took = std.perf.now_ns() - from
+                t.ahead_ns += took
+                if !rolls { spent = took }
+                // The nearest ones are there whatever they cost.
+                if !rolls && !near { t.pane_next = from + took * (if spares { SHARE_AHEAD } else { 5 }) }
             }
             p.host.doze(false)
             let after = std.perf.now_ns() - spent
@@ -490,6 +557,9 @@ fn turns(mut t: Tab, mut p: web.Page, fd: std.os.Fd, glass: std.sync.Mutex<Glass
             t.drawn = if asked { after } else if vain { after + std.num.clamp((after - now) * 4, FRAME, 250_000_000) } else { after + std.num.clamp(after - now, FRAME, 60_000_000) }
             // Only the picture tells that something moves in it.
             let motion = moving || t.visible && t.lively && p.host.in_motion()
+            // What moved before they came is the page's own affair.
+            if motion && !t.moving { t.led = after < t.touched + ANSWER } else if !motion { t.led = false }
+            t.moving = motion
             if motion || t.holding {
                 t.moved = true
                 // Something turns out of sight, or too slowly to see: look now and then.
@@ -500,6 +570,8 @@ fn turns(mut t: Tab, mut p: web.Page, fd: std.os.Fd, glass: std.sync.Mutex<Glass
             let wanted = after < t.tapped + 1_000_000_000 || motion && after < t.touched + 1_000_000_000
             t.patient = if t.first || wanted || after >= t.committed + 5_000_000_000 { 0 } else { after + std.num.clamp((after - now) * 3, FRAME, 200_000_000) }
             t.begins = if t.visible { p.host.next_motion() } else { std.u64.MAX }
+            t.look_from = now
+            t.look_cost = after - now
             t.looks += 1
             t.look_ns += after - now
             // More may have come while we painted. A pointer on the move always sends more: the page gets a part of the time
@@ -513,20 +585,25 @@ fn turns(mut t: Tab, mut p: web.Page, fd: std.os.Fd, glass: std.sync.Mutex<Glass
         if t.look_due <= now { tell_state(mut t, mut p, fd) }
         thumbnail(mut t, fd, now)
         look = std.num.min(std.num.min(std.num.min(t.rehover, t.look_due), t.heal), std.num.min(t.thumb_due, next_wish(t)))
-        if t.moved { look = std.num.min(look, t.due(p)) } else { look = std.num.min(look, std.num.min(t.reel, t.begins)) }
+        if t.moved { look = std.num.min(look, t.due(p, now)) } else { look = std.num.min(look, std.num.min(t.reel, t.begins)) }
         if !t.windows.is_empty() { look = std.num.min(look, now + 100_000_000) }
         look = std.num.min(std.num.min(look, t.part), std.num.min(t.roll_ends, t.pull_due))
         if t.find_text != "" && t.visible && t.find_due > now { look = std.num.min(look, t.find_due) }
         if t.find_until != 0 { look = std.num.min(look, now + 50_000_000) }
-        if !t.pane_spots.is_empty() { look = std.num.min(look, std.num.max(t.pane_due, now + 20_000_000)) }
+        if !t.pane_spots.is_empty() {
+            let from = if t.spares(now) { t.pane_next } else { t.pane_due }
+            look = std.num.min(look, std.num.max(from, now + 20_000_000))
+        }
+        look = std.num.min(look, t.count_due(p))
         if t.trace && now > t.report + 1_000_000_000 {
-            std.os.write_stderr("turns ${t.turns} (pump ${t.pump_ns / 1000000} ms), looks ${t.looks} (${t.look_ns / 1000000} ms), moving ${p.host.in_motion()} active ${p.host.active} repainted ${t.redone / 1000} kpx, ahead ${t.pane_to - t.pane_from} rows\n")
+            std.os.write_stderr("turns ${t.turns} (pump ${t.pump_ns / 1000000} ms), looks ${t.looks} (${t.look_ns / 1000000} ms), moving ${p.host.in_motion()} active ${p.host.active} repainted ${t.redone / 1000} kpx, ahead ${t.pane_to - t.pane_from} rows (${t.ahead_ns / 1000000} ms), a frame every ${p.host.o.frame_ns / 1000000} ms${if t.strained { ", strained" } else { "" }}\n")
             t.redone = 0
             t.report = now
             t.turns = 0
             t.pump_ns = 0
             t.looks = 0
             t.look_ns = 0
+            t.ahead_ns = 0
         }
         let pumped = std.perf.now_ns()
         let stood = p.host.tools.stood
@@ -544,9 +621,13 @@ fn turns(mut t: Tab, mut p: web.Page, fd: std.os.Fd, glass: std.sync.Mutex<Glass
         if !p.host.io.tap.notes.is_empty() || !p.host.tools.events.is_empty() || p.host.tools.picker.is_some() { t.moved = true; continue }
         if !t.moved && !t.fresh && todo.len() == 0 && t.pane_wanted(p, pumped) {
             let from = std.perf.now_ns()
-            if t.prepare(mut p, false) { continue }
+            let more = t.prepare(mut p, false)
+            let took = std.perf.now_ns() - from
+            t.ahead_ns += took
+            if t.spares(pumped) { t.pane_next = from + std.num.max(took * SHARE_AHEAD, COUNT) }
+            if more { continue }
             // A page that changes all the time would have it painted all the time.
-            t.pane_due = from + std.num.max((std.perf.now_ns() - from) * 20, 1_000_000_000)
+            t.pane_due = from + std.num.max(took * 20, 1_000_000_000)
         }
         rest(p.host.io, todo, mut poller, bell, mut ready, std.num.min(std.num.min(wake, look), p.host.io.due()))
     }

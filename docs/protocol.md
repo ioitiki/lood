@@ -23,7 +23,8 @@ Both ways: `[u32 LE length of body][u8 kind][body]`.
 | 4 | page to window | thumbnail of the viewport, 480 px wide at most, box filtered: like 3, opaque |
 
 All numbers are little endian. The page keeps **one picture in flight**: it paints the next only
-after the window's `shown` for the last. It paints only when something changed.
+after the window's `shown` for the last. It paints only when something changed. While its scripts take most of the time,
+what a page shows by itself comes at most ten times a second; what someone does is shown at once.
 
 While a script keeps the page busy, turns of the wheel are answered by a thread of its own, with rows that were painted
 ahead. Those pictures have the highest bit of `seq` set. The window treats them like any other.

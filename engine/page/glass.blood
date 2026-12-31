@@ -213,6 +213,13 @@ fn Tab.take_back(mut t: Tab, glass: std.sync.Mutex<Glass>) {
     }
 }
 
+/// Someone did something that the page hasn't obeyed yet.
+fn Tab.awaited(t: Tab, glass: std.sync.Mutex<Glass>) -> bool {
+    let waits = false
+    glass.with { mut g => waits = g.queue.any({ q => q.0 > t.heard }) }
+    waits
+}
+
 /// The page's own picture goes out: the next of the glass start from it.
 fn Tab.own_again(mut t: Tab, glass: std.sync.Mutex<Glass>) {
     t.outrun = 0
