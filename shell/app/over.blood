@@ -1,0 +1,331 @@
+/// What floats over the window: the command bar, menus, a word in passing.
+namespace lood
+
+priv const BAR_W: f32 = 640.0
+const BAR_H: f32 = 62.0
+const HIT_H: f32 = 46.0
+
+fn bar(s: St, mut v: ui.View<Msg>, pal: Pal) {
+    let k = v.spring("bar", if s.bar.open { 100.0 } else { 0.0 }, POP) / 100.0
+    if !s.bar.open && k < 0.01 { return }
+    // Never quite nothing: a field that can't be seen at all is refused the keyboard.
+    let a = std.f32.max(ui.clamp01(k), 0.02)
+    let veil = v.style(ui.Style { overlay: true, blocks_input: s.bar.open, bg: .Some(black(mix(0.14, 0.30, pal.dark) * a)) })
+    v.stack("bar", ui.Box { h: .Fill, style: veil }) { mut v =>
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("out", ui.Box { h: .Fill, style: clear })
+        if s.bar.open { v.on_click(.BarShut) }
+        v.col("place", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top: s.bar_top(), right: 0.0, bottom: 0.0 } }) { mut v =>
+            let st = v.style(ui.Style {
+                overlay: true, blocks_input: s.bar.open, radius: 18.0, bg: .Some(pal.sheet), border_w: 1.0, border: .Some(pal.sheet_line)
+                shadow_blur: 60.0, shadow_dy: 22.0, shadow_alpha: mix(0.26, 0.55, pal.dark)
+                scale: mix(0.955, 1.0, k), anchor_y: 0.2, opacity: a, group_opacity: true, clip_children: true
+            })
+            v.col("sheet", ui.Box { w: fixed(std.f32.min(BAR_W, s.win.w - 32.0)), style: st }) { mut v =>
+                v.key(.Escape, ui.Mods {}, .BarShut)
+                bar_line(s, mut v, pal)
+                bar_list(s, mut v, pal)
+            }
+        }
+    }
+}
+
+priv fn bar_line(s: St, mut v: ui.View<Msg>, pal: Pal) {
+    v.row("line", ui.Box { h: fixed(BAR_H), align: .Center, gap: 14.0, pad: ui.Insets { left: 22.0, top: 0.0, right: 18.0, bottom: 0.0 } }) { mut v =>
+        icon(mut v, "i", if s.bar.edit != 0 { .Globe } else { .Search }, 19.0, pal.accent, 1.5)
+        let empty = s.bar.field.value.len() == 0
+        let st = v.style(ui.Style {
+            overlay: true, bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear())
+            pad: ui.Insets.zero(), color: .Some(if empty { pal.faint } else { pal.ink }), font: font(18.0, FACE), caret_ink: .Some(pal.accent)
+        })
+        v.text_field("omni", "Search or enter address", s.bar.field, ui.FieldSpec { h: fixed(BAR_H), style: st }, { move c => Msg.BarEdit { change: move c } })
+        v.on_key(.Enter, ui.Mods {}, .BarGo)
+        v.on_key(.Escape, ui.Mods {}, .BarShut)
+        v.on_key(.Down, ui.Mods {}, .BarStep { by: 1 })
+        v.on_key(.Up, ui.Mods {}, .BarStep { by: -1 })
+        v.on_key(.Tab, ui.Mods {}, .BarStep { by: 1 })
+        v.on_key(.Tab, ui.Mods { shift: true }, .BarStep { by: -1 })
+    }
+    v.on_click(.BarFocus)
+}
+
+priv fn bar_list(s: St, mut v: ui.View<Msg>, pal: Pal) {
+    let n = s.bar.hits.len()
+    let room = v.spring("room", if n == 0 { 0.0 } else { n.to_f32() * HIT_H + 14.0 }, GLIDE)
+    let rule = v.style(ui.Style { bg: .Some(pal.sheet_line) })
+    if n > 0 { v.rect("rule", ui.Box { h: fixed(1.0), style: rule }) }
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("list", ui.Box { h: fixed(std.f32.max(room, 0.0)), style: clip, pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+        let y = v.spring("pick", s.bar.pick.to_f32() * HIT_H, PILL)
+        v.col("rail", ui.Box { pad: ui.Insets { left: 0.0, top: std.f32.max(y, 0.0), right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.decorative()
+            let st = v.style(ui.Style { radius: 11.0, bg: .Some(pal.accent.with_alpha(mix(0.16, 0.30, pal.dark))) })
+            if n > 0 { v.rect("lit", ui.Box { h: fixed(HIT_H), style: st }) }
+        }
+        v.col("hits", ui.Box {}) { mut v =>
+            for i in 0..n { hit(s, mut v, pal, i, s.bar.hits[i]) }
+        }
+    }
+}
+
+priv struct Face { ico: Ico, title: str, sub: str, tab: u64 = 0 }
+
+priv fn face_of(s: St, h: Hit) -> Face {
+    match h {
+        .Go { url } => Face { ico: .Globe, title: cut(url, MOST_TITLE), sub: "Open" }
+        .Ask { query } => Face { ico: .Search, title: cut(query, MOST_TITLE), sub: "Search DuckDuckGo" }
+        .Open { id } => match s.find(id) {
+            .Some(i) => Face { ico: .Tabs, title: s.tabs[i].name(), sub: "Switch to tab", tab: id }
+            .None => Face { ico: .Tabs, title: "", sub: "" }
+        }
+        .Past { url, title } => Face { ico: .Clock, title: if title != "" { title.clone() } else { url.clone() }, sub: host_of(url) }
+        .Act { act } => Face { ico: act_ico(act), title: act_words(act), sub: chord(act_keys(act)) }
+    }
+}
+
+priv fn act_ico(a: Act) -> Ico {
+    match a { .Split => .Split, .Theme => .Moon, .Space => .Drop, .CopyUrl => .Copy, .Pin => .Pin, .Reload => .Reload, .CloseTab => .Close, .Reopen => .Back, .Sidebar => .Side }
+}
+
+priv fn act_keys(a: Act) -> str {
+    match a {
+        .Split => "Ctrl \\", .CopyUrl => "Ctrl Shift C", .Pin => "Ctrl D", .Reload => "Ctrl R", .CloseTab => "Ctrl W"
+        .Reopen => "Ctrl Shift T", .Sidebar => "Ctrl B", _ => ""
+    }
+}
+
+priv fn hit(s: St, mut v: ui.View<Msg>, pal: Pal, i: u64, h: Hit) {
+    let f = face_of(s, h)
+    let on = i == s.bar.pick
+    v.stack_ix(i, ui.Box { h: fixed(HIT_H) }) { mut v =>
+        let st = v.style(ui.Style {
+            font: font(0.0, 0), radius: 11.0, pad: ui.Insets.zero(), bg: .Some(ui.Color.clear())
+            hover_bg: .Some(if on { ui.Color.clear() } else { pal.well }), pressed_bg: .Some(pal.hover)
+        })
+        v.button_box("hit", f.title, .Fill, .Fill, st, .BarPick { at: i })
+        v.row("face", ui.Box { h: .Fill, align: .Center, gap: 13.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            v.decorative()
+            let shown = if f.tab != 0 { s.find(f.tab) } else { Option<u64>.None }
+            match shown {
+                .Some(at) => badge(mut v, "b", s.tabs[at], 18.0, pal)
+                .None => icon(mut v, "i", f.ico, 18.0, if on { pal.ink } else { pal.soft })
+            }
+            line(mut v, "t", f.title, 14.0, if on { FACE_MED } else { FACE }, pal.ink)
+            if f.sub != "" { word(mut v, "s", f.sub, 12.0, FACE, if on { pal.soft } else { pal.faint }) }
+        }
+    }
+}
+
+/// `off`: it can't be done now. `rule`: a line above it, where another kind of thing begins.
+priv struct Item { ico: Ico, text: str, msg: Msg, keys: str = "", off: bool = false, rule: bool = false }
+
+priv fn items(s: St, m: Menu) -> Vec<Item> {
+    let v: Vec<Item> = []
+    if m.space != 0 { return space_items(s, m.space) }
+    let .Some(i) = s.find(m.tab) else { return v }
+    let t = s.tabs[i]
+    let id = t.id
+    if m.page {
+        if t.takes {
+            v.push(Item { ico: .Cut, text: "Cut", msg: .Clip { id, how: .Cut }, keys: "Ctrl X", off: t.chosen < 2 })
+            v.push(Item { ico: .Copy, text: "Copy", msg: .Clip { id, how: .Copy }, keys: "Ctrl C", off: t.chosen < 1 })
+            v.push(Item { ico: .Paste, text: "Paste", msg: .Clip { id, how: .Paste }, keys: "Ctrl V" })
+        } else if t.chosen > 0 { v.push(Item { ico: .Copy, text: "Copy", msg: .Clip { id, how: .Copy }, keys: "Ctrl C" }) }
+        let rule = !v.is_empty()
+        if m.link != "" {
+            v.push(Item { ico: .Plus, text: "Open link in new tab", msg: .OpenLink { url: m.link.clone() }, rule })
+            v.push(Item { ico: .Copy, text: "Copy link address", msg: .CopyText { text: m.link.clone(), said: "Link copied" } })
+        } else {
+            v.push(Item { ico: .Back, text: "Back", msg: .Back, keys: if on_mac() { "⌘[" } else { "Alt ←" }, off: !t.can_back, rule })
+            v.push(Item { ico: .Forward, text: "Forward", msg: .Forward, keys: if on_mac() { "⌘]" } else { "Alt →" }, off: !t.can_forward })
+            v.push(Item { ico: .Reload, text: "Reload", msg: .Reload, keys: "Ctrl R" })
+            v.push(Item { ico: .Search, text: "Find in page", msg: .FindOpen, keys: "Ctrl F", off: !t.live || t.error != "", rule: true })
+            v.push(Item { ico: .Copy, text: "Copy page address", msg: .CopyText { text: t.url.clone(), said: "Address copied" } })
+        }
+        return v
+    }
+    let sp = s.spaces[s.space]
+    v.push(Item { ico: if t.pinned { .Unpin } else { .Pin }, text: if t.pinned { "Unpin" } else { "Pin" }, msg: .Pin { id } })
+    if t.strays() { v.push(Item { ico: .Back, text: "Back to ${cut(host_of(t.home), 22)}", msg: .GoHome { id } }) }
+    v.push(Item { ico: .Twin, text: "Duplicate", msg: .Twin { id } })
+    if sp.beside == id { v.push(Item { ico: .Split, text: "End split view", msg: .Unsplit }) }
+    else if sp.at != 0 && sp.at != id { v.push(Item { ico: .Split, text: "Open beside this page", msg: .Split { id } }) }
+    v.push(Item { ico: .Copy, text: "Copy address", msg: .CopyText { text: t.url.clone(), said: "Address copied" } })
+    if t.live || !t.pinned { v.push(Item { ico: .Close, text: if t.pinned { "Put to sleep" } else { "Close tab" }, msg: .Close { id }, rule: true }) }
+    v
+}
+
+/// The row of colours lies between the two.
+priv fn space_items(s: St, id: u64) -> Vec<Item> {
+    let v: Vec<Item> = []
+    let .Some(k) = s.space_ix(id) else { return v }
+    v.push(Item { ico: .Pen, text: "Rename", msg: .NameSpace { id } })
+    let n: u64 = 0
+    for t in s.tabs { if t.space == id { n += 1 } }
+    let to = match s.heir(k) { .Some(x) => s.spaces[x].name.clone(), .None => "" }
+    let where = if n == 0 || to == "" { "" } else if n == 1 { "1 tab goes to ${cut(to, 12)}" } else { "$n tabs go to ${cut(to, 12)}" }
+    v.push(Item { ico: .Trash, text: "Remove", msg: .DropSpace { id }, keys: where, off: to == "", rule: true })
+    v
+}
+
+priv const ITEM_H: f32 = 34.0
+priv const MENU_W: f32 = 236.0
+priv const BREAK_H: f32 = 9.0
+priv const HUES_H: f32 = 40.0
+
+/// What a menu shows while it fades. By then the tab it was for may be gone, or called something else.
+pub struct MenuRow { ico: Ico, text: str, keys: str, rule: bool, off: bool }
+
+fn menu_rows(s: St, m: Menu) -> Vec<MenuRow> {
+    let v: Vec<MenuRow> = []
+    for i in items(s, m) { v.push(MenuRow { ico: i.ico, text: i.text.clone(), keys: i.keys.clone(), rule: i.rule, off: i.off }) }
+    v
+}
+
+fn menu(s: St, mut v: ui.View<Msg>, pal: Pal) {
+    let open = s.menu is .Some(_)
+    let k = v.spring("menu", if open { 100.0 } else { 0.0 }, POP) / 100.0
+    if !open && k < 0.01 { return }
+    let .Some(m) = (if open { s.menu } else { s.menu_was }) else { return }
+    let list: Vec<Item> = if open { items(s, m) } else { [] }
+    if !open { for r in s.menu_rows { list.push(Item { ico: r.ico, text: r.text.clone(), msg: .Nothing, keys: r.keys.clone(), rule: r.rule, off: r.off }) } }
+    let h = list.len().to_f32() * ITEM_H + 12.0
+    for x in list { if x.rule { h += BREAK_H } }
+    if m.space != 0 { h += HUES_H }
+    let x = std.f32.max(std.f32.min(m.x, s.win.w - MENU_W - 8.0), 0.0)
+    // From a point far down it goes up.
+    let up = m.y + h > s.win.h - 8.0
+    let y = std.f32.max(if up { std.f32.min(m.y - h, s.win.h - h - 8.0) } else { m.y }, 8.0)
+    let over = v.style(ui.Style { overlay: true, blocks_input: open })
+    v.stack("menu", ui.Box { h: .Fill, style: over }) { mut v =>
+        if open {
+            let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+            v.rect("out", ui.Box { h: .Fill, style: clear })
+            v.on_input_masked(ui.InputMask.of(.Down)) { move e => match e.kind { .Down { .. } => .Send(Msg.MenuShut), _ => .Pass } }
+            v.key(.Escape, ui.Mods {}, .MenuShut)
+        }
+        v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let st = v.style(ui.Style {
+                overlay: true, blocks_input: open, radius: 13.0, bg: .Some(pal.sheet), border_w: 1.0, border: .Some(pal.sheet_line), pad: ui.Insets.all(6.0)
+                shadow_blur: 34.0, shadow_dy: 12.0, shadow_alpha: mix(0.20, 0.50, pal.dark)
+                scale: mix(0.90, 1.0, k), anchor_x: 0.0, anchor_y: if up { 1.0 } else { 0.0 }, opacity: ui.clamp01(k), group_opacity: true
+            })
+            v.col("sheet", ui.Box { w: fixed(MENU_W), style: st }) { mut v =>
+                for i in 0..list.len() {
+                    if i == 1 && m.space != 0 {
+                        v.stack("colours", ui.Box { h: fixed(HUES_H) }) { mut v =>
+                            if !open { v.decorative() }
+                            // The space may be gone by now.
+                            hue_row(mut v, pal, m.space, if s.space_ix(m.space) is .Some(at) { s.spaces[at].hue } else { s.menu_hue })
+                        }
+                    }
+                    if list[i].rule {
+                        v.col_at("rule", i, ui.Box { h: fixed(BREAK_H), justify: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                            v.rect("line", ui.Box { h: fixed(1.0), style: v.style(ui.Style { bg: .Some(pal.sheet_line) }) })
+                        }
+                    }
+                    menu_item(mut v, pal, i, list[i])
+                }
+            }
+        }
+    }
+}
+
+priv fn menu_item(mut v: ui.View<Msg>, pal: Pal, i: u64, x: Item) {
+    v.stack_ix(i, ui.Box { h: fixed(ITEM_H) }) { mut v =>
+        if !x.off {
+            let b = v.style(ui.Style {
+                font: font(0.0, 0), radius: 8.0, pad: ui.Insets.zero(), bg: .Some(ui.Color.clear())
+                hover_bg: .Some(pal.accent.with_alpha(mix(0.16, 0.34, pal.dark))), pressed_bg: .Some(pal.accent.with_alpha(0.5))
+            })
+            v.button_box("hit", x.text, .Fill, .Fill, b, x.msg.clone())
+        }
+        let dim = v.style(ui.Style { opacity: if x.off { 0.42 } else { 1.0 } })
+        v.row("face", ui.Box { h: .Fill, align: .Center, gap: 11.0, pad: ui.Insets.xy(10.0, 0.0), style: dim }) { mut v =>
+            v.decorative()
+            icon(mut v, "i", x.ico, 15.0, pal.soft)
+            line(mut v, "t", x.text, 13.0, FACE_MED, pal.ink)
+            if x.keys != "" { word(mut v, "k", chord(x.keys), 11.5, FACE, pal.faint) }
+        }
+    }
+}
+
+/// A word in passing, over the lower edge of the page.
+fn toast(s: St, mut v: ui.View<Msg>, pal: Pal, x: f32) {
+    let k = v.spring("toast", if s.toast != "" { 100.0 } else { 0.0 }, POP) / 100.0
+    if k < 0.01 { return }
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("toast", ui.Box { h: .Fill, align: .Center, justify: .End, style: over, pad: ui.Insets { left: x, top: 0.0, right: PAD, bottom: 22.0 + 14.0 * std.f32.min(k, 1.2) } }) { mut v =>
+        v.decorative()
+        let st = v.style(ui.Style {
+            overlay: true, blocks_input: false, corners: .Capsule, bg: .Some(pal.sheet), border_w: 1.0, border: .Some(pal.sheet_line), pad: ui.Insets.xy(18.0, 10.0)
+            shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.36, opacity: ui.clamp01(k), scale: mix(0.92, 1.0, k), group_opacity: true
+        })
+        v.row("pill", ui.Box { w: .Hug, align: .Center, style: st }) { mut v => word(mut v, "t", s.toast_was, 13.0, FACE_MED, pal.ink) }
+    }
+}
+
+/// Where the link under the pointer leads.
+fn link_mark(s: St, mut v: ui.View<Msg>, pal: Pal, x: f32) {
+    let link = match s.find(s.over) { .Some(i) => s.tabs[i].link != "", .None => false }
+    let k = v.spring("link", if link { 100.0 } else { 0.0 }, QUICK) / 100.0
+    if k < 0.01 { return }
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("link", ui.Box { h: .Fill, justify: .End, style: over, pad: ui.Insets { left: x + 10.0, top: 0.0, right: 0.0, bottom: PAD + 10.0 } }) { mut v =>
+        v.decorative()
+        let st = v.style(ui.Style {
+            overlay: true, blocks_input: false, radius: 9.0, bg: .Some(pal.sheet), border_w: 1.0, border: .Some(pal.sheet_line), pad: ui.Insets.xy(11.0, 6.0)
+            shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.26, opacity: ui.clamp01(k)
+        })
+        v.row("pill", ui.Box { w: .Hug, max_w: 560.0, style: st }) { mut v => word(mut v, "t", s.link_was, 12.0, FACE, pal.soft) }
+    }
+}
+
+priv const HINT_W: f32 = 264.0
+
+/// A look at a tab from its row in the sidebar. From row to row the card goes along, and only what is in it changes.
+fn hint(s: St, mut v: ui.View<Msg>, pal: Pal) {
+    let up = (s.hint_due() && s.has_look(s.hint) || s.hint == 0 && s.now < s.hint_stays) && s.drag is .None && s.menu is .None && !s.bar.open
+    let k = v.spring("hint", if up { 100.0 } else { 0.0 }, POP) / 100.0
+    let y = v.spring("hint-y", s.hint_y, PILL)
+    if k < 0.01 || !s.has_thumb(s.hint_was) { return }
+    let .Some(i) = s.find(s.hint_was) else { return }
+    let t = s.tabs[i]
+    let h = v.spring("hint-h", look_h(t), PILL)
+    let top = std.f32.clamp(y - 10.0, PAD, std.f32.max(s.win.h - h - 74.0, PAD))
+    let (side, _) = s.side_at()
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("hint", ui.Box { h: .Fill, style: over, pad: ui.Insets { left: side + s.side_w + 2.0 + 6.0 * std.f32.min(k, 1.3), top, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.decorative()
+        let st = v.style(ui.Style {
+            overlay: true, blocks_input: false, radius: 13.0, bg: .Some(pal.sheet), border_w: 1.0, border: .Some(pal.sheet_line), pad: ui.Insets.all(6.0)
+            shadow_blur: 34.0, shadow_dy: 12.0, shadow_alpha: 0.45, opacity: ui.clamp01(k), scale: mix(0.94, 1.0, k), anchor_x: 0.0, anchor_y: 0.1, group_opacity: true
+        })
+        v.stack("card", ui.Box { w: fixed(HINT_W + 12.0), h: fixed(h + LOOK_WORDS + 12.0), style: st }) { mut v =>
+            // The last one goes from over the next.
+            let _ = v.spring("look-${t.id}", 100.0, QUICK)
+            let last = if s.hint_before != t.id && s.has_thumb(s.hint_before) { s.find(s.hint_before) } else { Option<u64>.None }
+            let a = if last is .Some(j) { v.spring("look-${s.tabs[j].id}", 0.0, QUICK) / 100.0 } else { 0.0 }
+            look(mut v, pal, t, h, 1.0, 1.0 - a * 2.0)
+            if last is .Some(j) && a > 0.01 { look(mut v, pal, s.tabs[j], h, ui.clamp01(a), a * 2.0 - 1.0) }
+        }
+    }
+}
+
+priv const LOOK_WORDS: f32 = 47.0
+priv fn look_h(t: Tab) -> f32 { std.f32.min(HINT_W * t.thumb_h / t.thumb_w, 190.0) }
+
+/// Picture and words of a preview, each as far as it can be seen.
+priv fn look(mut v: ui.View<Msg>, pal: Pal, t: Tab, h: f32, pic: f32, words: f32) {
+    v.col_ix(t.id, ui.Box { gap: 2.0 }) { mut v =>
+        let clip = v.style(ui.Style { radius: 8.0, clip_children: true, opacity: pic })
+        v.stack("pic", ui.Box { w: fixed(HINT_W), h: fixed(h), style: clip }) { mut v =>
+            v.image("i", ui.Size { w: HINT_W, h: HINT_W * t.thumb_h / t.thumb_w }, t.thumb)
+        }
+        if words <= 0.004 { return }
+        v.col("words", ui.Box { gap: 2.0, pad: ui.Insets { left: 6.0, top: 7.0, right: 6.0, bottom: 4.0 }, style: v.style(ui.Style { opacity: ui.clamp01(words) }) }) { mut v =>
+            line(mut v, "t", t.name(), 12.5, FACE_SEMI, pal.ink)
+            line(mut v, "h", host_of(t.url), 11.5, FACE, pal.soft)
+        }
+    }
+}

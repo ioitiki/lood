@@ -1,0 +1,565 @@
+/// One page and its turns: commands, what the page wishes, a picture, a task, and then rest.
+namespace page
+
+pub struct Tab {
+    /// LOOD_TRACE: say what takes how long.
+    trace: bool = false
+    nav: Option<Nav> = .None
+    frames: Map<u32, FrameNav> = Map.new()
+    /// `<meta>` refreshes that wait for their time, by document.
+    wishes: Map<u32, (u64, str)> = Map.new()
+    /// Those of the page that is kept for a way back, and since when it is.
+    parked: Map<u32, (u64, str)> = Map.new()
+    parked_at: u64 = 0
+    /// Windows a script opened and hasn't sent anywhere yet, and since when.
+    windows: Map<u32, u64> = Map.new()
+    /// How many the window was told of, and since when that is counted.
+    opened: u32 = 0
+    opened_from: u64 = 0
+    /// Of the page shown, for finding it again in the history.
+    loader: str = ""
+    loaders: u64 = 0
+    parkable: bool = false
+    begun: u64 = 0
+    committed: u64 = 0
+    halted: bool = false
+    /// The page asked to be kept, which the window is still to hear, and until when asking again leaves it.
+    stays: bool = false
+    stay_until: u64 = 0
+    /// Why, when it isn't for something that isn't saved.
+    why: str = ""
+    error: str = ""
+    failed: str = ""
+    /// The navigation that failed, for another try, or that was stopped before there was any page.
+    lost: Option<Nav> = .None
+    /// The forms that were sent for pages in the history, by the numbers they have there, and until when asking again
+    /// sends one again.
+    forms: Map<u64, net.Request> = Map.new()
+    form_count: u64 = 0
+    again_until: u64 = 0
+    /// When someone last pressed something in the page.
+    tapped: u64 = 0
+    /// Requests of this page, and answers.
+    asked: u32 = 0
+    answered: u32 = 0
+
+    told: Note = Note {}
+    /// Until when the next one has to wait.
+    tell_after: u64 = 0
+    told_hover: Note = Note { op: "hover", cursor: "default" }
+    told_caret: Note = Note { op: "caret" }
+    told_edit: Note = Note { op: "edit" }
+    title: str = ""
+    /// The menu of a select that the window shows: choice.blood.
+    choice: Note = Note { op: "choices" }
+    choice_at: NodeAt = NodeAt { doc: 0, node: base.NO_NODE }
+    /// The option on each line, `NO_NODE` for what can't be chosen.
+    choice_nodes: Vec<u32> = []
+    /// The page it is in, by when that came, and the state of the document its lines are from.
+    choice_page: u64 = 0
+    choice_version: u64 = 0
+    /// The page that questions were counted for, by when it came.
+    asks_page: u64 = 0
+    theme: Option<u32> = .None
+    edge: Option<u32> = .None
+    bg: u32 = 0xFFFFFF
+    look_version: u64 = 0
+    look_after: u64 = 0
+    look_due: u64 = std.u64.MAX
+
+    icon_due: bool = false
+    icon_url: str = ""
+    icon_req: u64 = 0
+    icon_body: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    /// Find in page: what for, in which page, by when that came, and the state of that. `find_due`: when to look again.
+    /// `find_until`: how long the place on show is held in view.
+    find_text: str = ""
+    find_page: u64 = 0
+    find_key: u64 = 0
+    find_due: u64 = 0
+    find_until: u64 = 0
+
+    pointer: base.Point = base.Point { x: 0.0, y: 0.0 }
+    inside: bool = false
+    held: u32 = 0
+    /// The document the pointer was over last, and the node.
+    over: u32 = 0
+    under: NodeAt = NodeAt { doc: 0, node: base.NO_NODE }
+    /// The document that a button went down in, while one is held.
+    grip: Option<u32> = .None
+    /// What was pressed last, and in which page, by when that came.
+    pressed: NodeAt = NodeAt { doc: 0, node: base.NO_NODE }
+    pressed_for: u64 = 0
+    /// When to look again at what is under the pointer: things have moved.
+    rehover: u64 = std.u64.MAX
+    /// The last click asked for a tab in the background.
+    aside: bool = false
+    /// What is left of a scroll that a key began, and when it last went on.
+    glide: f32 = 0.0
+    glided: u64 = 0
+    glider: Option<web.KeyScroll> = .None
+    /// What the wheel began to turn over, and where the pointer was. The roll stays with that until it rests.
+    rolled: NodeAt = NodeAt { doc: 0, node: base.NO_NODE }
+    rolled_at: base.Point = base.Point { x: 0.0, y: 0.0 }
+    roll_until: u64 = 0
+    /// When the page hears that the scrolling is over.
+    roll_ends: u64 = std.u64.MAX
+    /// When a selection that is drawn past the edge scrolls on.
+    pull_due: u64 = std.u64.MAX
+
+    visible: bool = true
+    /// No picture of this document has gone out yet, and one was held back because it was empty.
+    first: bool = true
+    holding: bool = false
+    /// When enough of it may be there to show, if nothing else happens.
+    part: u64 = std.u64.MAX
+    /// Pictures in a row that were like the one before.
+    still: u32 = 0
+    /// A picture is on its way to the screen; another is owed when it gets there.
+    waiting: bool = false
+    owed: bool = false
+    seq: u32 = 0
+    /// The last picture as it was sent, or painted, and how it was made.
+    kept: Option<Kept> = .None
+    /// The page scrolls by moving its pixels, for these marks.
+    plain: bool = false
+    /// Something that moves by itself is in sight.
+    lively: bool = true
+    /// When the next picture of an animated file in sight is due, and when the next animation begins.
+    reel: u64 = std.u64.MAX
+    begins: u64 = std.u64.MAX
+    plain_for: u64 = 0
+    redone: u64 = 0
+    /// When to paint the next part of it after a change that was patched in, which part, and since when it waits for that.
+    heal: u64 = std.u64.MAX
+    mending: u32 = MENDS
+    unmended: u64 = 0
+    /// revise.blood: what there was to be seen in and around the last picture, for what marks and where, and what else
+    /// must be as it was for that to mean anything.
+    things: Vec<u64> = []
+    pinned: Vec<u64> = []
+    pin_names: Vec<u64> = []
+    things_for: u64 = 0
+    things_epoch: u64 = 0
+    things_fonts: u64 = 0
+    listed: base.Rect = base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    /// pane.blood: rows of the page around the picture, which part of it they show and which of them are painted, for
+    /// what marks. Where they aren't right: something changed, an animated picture is, or something that moves.
+    pane: Option<raster.Bitmap> = .None
+    pane_at: base.Rect = base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    pane_scale: f32 = 1.0
+    pane_from: u32 = 0
+    pane_to: u32 = 0
+    pane_for: u64 = 0
+    /// How often an image had come larger when the picture was painted.
+    grown: u64 = 0
+    pane_spots: Vec<base.Rect> = []
+    pane_films: Vec<base.Rect> = []
+    pane_moving: Vec<(u32, base.Rect)> = []
+    /// When what changed in it is worth painting, and which way the page was scrolled last.
+    pane_due: u64 = 0
+    pane_next: u64 = 0
+    upwards: bool = false
+    /// glass.blood: how many commands were taken, up to which one the window shows without the page, how often the page
+    /// didn't catch up with that, and which picture was lent.
+    heard: u64 = 0
+    outrun: u64 = 0
+    behind: u32 = 0
+    painted: u64 = 0
+    lent_for: u64 = 0
+    lends: bool = false
+    /// Why the last picture couldn't be patched, for LOOD_TRACE.
+    cause: str = ""
+    /// LOOD_CHECK: compare patched pictures with whole ones.
+    check: bool = false
+    last: Option<raster.Bitmap> = .None
+    last_at: base.Point = base.Point { x: 0.0, y: 0.0 }
+    pictures: u64 = 0
+    thumb_due: u64 = std.u64.MAX
+    thumb_first: u64 = std.u64.MAX
+
+    /// Someone did something: show it now. `sure`: it need not show in the marks.
+    fresh: bool = false
+    sure: bool = false
+    /// The page did something: show it when the next frame is due.
+    moved: bool = true
+    drawn: u64 = 0
+    /// When the page last had its turn, and when someone last scrolled it.
+    turned: u64 = 0
+    scrolled: u64 = 0
+    /// What was left of its turn below a whole pixel.
+    left_over: base.Point = base.Point { x: 0.0, y: 0.0 }
+    /// While it loads: no picture of the page's own doing before this. And when someone last did anything to it.
+    patient: u64 = 0
+    touched: u64 = 0
+    /// For the trace.
+    report: u64 = 0
+    turns: u64 = 0
+    pump_ns: u64 = 0
+    looks: u64 = 0
+    look_ns: u64 = 0
+    /// How busy the page's own scripts were lately, and since when that is counted.
+    busy: u64 = 0
+    busy_from: u64 = 0
+}
+
+/// Scripts that draw every frame get fewer frames when each takes long, so that some time is left for scrolling
+/// and the computer stays cool.
+fn Tab.pace(mut t: Tab, mut p: web.Page, now: u64) {
+    if t.busy_from == 0 || now < t.busy_from { t.busy_from = now; t.busy = 0; return }
+    if !t.visible { return }
+    let past = now - t.busy_from
+    if past < 400_000_000 { return }
+    let share = t.busy.to_f64() / past.to_f64()
+    t.busy_from = now
+    t.busy = 0
+    let every = p.host.o.frame_ns
+    let loaded = p.host.view.scripts.loaded
+    if loaded && share > 0.45 { p.host.o.frame_ns = std.num.min(every + every / 2, 150_000_000) }
+    else if !loaded || share < 0.2 { p.host.o.frame_ns = std.num.max(every - every / 4, 16_666_667) }
+}
+
+fn Tab.fail(mut t: Tab, url: str, why: str) {
+    t.error = base.own(why)
+    t.failed = base.own(url)
+}
+
+fn Tab.nav_failed(mut t: Tab, nav: Nav, why: str) {
+    t.nav = .None
+    t.lost = .Some(nav.clone())
+    t.fail(nav.req.url, why)
+}
+
+fn Tab.next_loader(mut t: Tab) -> str {
+    t.loaders += 1
+    "L${t.loaders}"
+}
+
+/// Commands as they came, without those that later ones make pointless.
+fn take_commands(todo: std.sync.Channel<Cmd>, mut heard: u64) -> Vec<Cmd> {
+    let all: Vec<Cmd> = []
+    loop {
+        match move todo.try_recv() {
+            .Ok(c) => all.push(c.clone())
+            .Err(_) => break
+        }
+    }
+    heard += all.len()
+    if all.len() < 2 { return all }
+    let out: Vec<Cmd> = []
+    for i in 0..all.len() {
+        let c = all[i].clone()
+        let drop = false
+        if c.op is "move" | "wheel" | "size" {
+            let j = i + 1
+            while j < all.len() && all[j].op is "move" | "wheel" | "size" | "shown" {
+                if all[j].op == c.op && (c.op == "size" || (all[j].mods == c.mods && all[j].buttons == c.buttons)) {
+                    if c.op == "wheel" { all[j].dx += c.dx; all[j].dy += c.dy }
+                    drop = true
+                    break
+                }
+                j += 1
+            }
+        }
+        if !drop { out.push(move c) }
+    }
+    out
+}
+
+/// When the next step of the page's own is shown.
+fn Tab.due(t: Tab, p: web.Page) -> u64 { if p.host.view.scripts.loaded || t.glide != 0.0 { t.drawn } else { std.num.max(t.drawn, t.patient) } }
+
+/// A turn of the wheel as whole pixels of the screen: only by those can a picture be moved, any other place means
+/// painting all of it. What is left over counts with the next turn. The window sends a notch in many small parts.
+fn Tab.whole_turn(mut t: Tab, c: Cmd, scale: f32) -> Cmd {
+    if std.perf.now_ns() > t.scrolled + 500_000_000 { t.left_over = base.Point { x: 0.0, y: 0.0 } }
+    let out = c.clone()
+    let k = if scale > 0.05 { scale } else { 1.0 }
+    let (x, y) = (c.dx + t.left_over.x, c.dy + t.left_over.y)
+    out.dx = (x * k).round() / k
+    out.dy = (y * k).round() / k
+    t.left_over = base.Point { x: x - out.dx, y: y - out.dy }
+    out
+}
+
+/// False when the window has gone.
+fn obey(mut t: Tab, mut p: web.Page, fd: std.os.Fd, c: Cmd) -> bool needs { std.os.Libc } {
+    let was = p.host.view.scroll
+    if c.op is "down" | "up" | "key" | "text" { t.tapped = std.perf.now_ns() }
+    if c.op is "move" | "down" | "up" | "wheel" | "key" | "text" | "paste" | "find" | "scroll" { t.touched = std.perf.now_ns() }
+    if c.op == "shown" {
+        if c.seq == t.seq {
+            t.waiting = false
+            if t.owed { t.owed = false; t.fresh = true }
+        }
+        return true
+    }
+    if ends_page(c.op) { p.host.tools.ended += 1 }
+    if c.op is "wheel" | "key" | "down" | "scroll" { t.find_until = 0 }
+    match c.op {
+        "quit" => return false
+        "go" => go(mut t, mut p, c.url)
+        "reload" => reload(mut t, mut p)
+        "stop" => stop(mut t, mut p)
+        "close" => {
+            // As with leaving for another page: it can only ask to be kept when someone has done something in it.
+            p.host.enter(p.top)
+            let touched = p.host.html_api.activated != 0
+            let free = p.may_leave(p.top)
+            send_note(fd, if free || !touched { Note { op: "close" } } else { Note { op: "stay", kind: "close" } })
+        }
+        "back" => travel(mut t, mut p, true)
+        "forward" => travel(mut t, mut p, false)
+        "size" => resize(mut p, c.w, c.h, c.scale)
+        "move" => { mouse(mut t, mut p, c); t.sure = t.sure || c.buttons != 0 }
+        "down" | "up" => {
+            mouse(mut t, mut p, c)
+            t.sure = true
+            // The window's menu waits for this: what link it is on comes first.
+            if c.seq != 0 { tell_hover(mut t, mut p, fd); tell_edit(mut t, mut p, fd, c.seq) }
+        }
+        "leave" => leave(mut t, mut p)
+        "wheel" => {
+            let whole = t.whole_turn(c, p.host.o.scale)
+            t.scrolled = std.perf.now_ns()
+            if whole.dx == 0.0 && whole.dy == 0.0 { t.fresh = t.fresh || t.outrun != 0; return true }
+            wheel(mut t, mut p, whole)
+        }
+        "key" => { press(mut t, mut p, key_of(c.key, c.code, c.vk, c.text, c.mods)); t.sure = true }
+        "text" => { type_text(mut p, c.text); t.sure = true }
+        "copy" | "cut" => {
+            send_note(fd, Note { op: "copied", text: copy(mut p, c.op == "cut") })
+            t.sure = true
+        }
+        "paste" => { paste(mut p, c.text); t.sure = true }
+        "visible" => if t.visible != c.on {
+            t.visible = c.on
+            if p.open_heap(p.top) is .Some(h) { web.user_shown(mut p.runtimes[h.ix], c.on); p.close_heap(h) }
+            // Out of sight there are no frames to speak of.
+            p.host.o.frame_ns = if c.on { 16_666_667 } else { 1_000_000_000 }
+            if c.on { t.kept = .None } else { t.drop_pane() }
+        }
+        "dark" => if p.host.o.dark != c.on { p.host.o.dark = c.on; dark_changed(mut p); t.look_version = 0 }
+        "find" => { find(mut t, mut p, c); tell_found(p, fd); t.sure = true }
+        "pick" => { choose(mut t, mut p, c); t.sure = true }
+        "scroll" => {
+            t.glide = 0.0
+            p.host.enter(p.top)
+            p.host.ensure_layout()
+            let x = p.host.view.scroll.x
+            if web.scroll_to(mut p.host, .Viewport, base.Point { x, y: c.y }) { p.wake(p.top) }
+        }
+        _ => {}
+    }
+    p.host.enter(p.top)
+    if c.op is "wheel" | "scroll" | "find" && p.host.view.scroll != was { p.host.hands_on() }
+    t.fresh = true
+    true
+}
+
+/// What the network and the page's scripts left for us.
+fn settle(mut t: Tab, mut p: web.Page, fd: std.os.Fd) needs { std.os.Libc } {
+    p.host.enter(p.top)
+    for note in std.mem.take(mut p.host.io.tap.notes) {
+        match note {
+            .Start { .. } => t.asked = t.asked.saturating_add(1)
+            .Head { id, head, .. } => {
+                if t.nav is .Some(n) && n.raw == id.raw { arrived(mut t, mut p, head) }
+                else if frame_of(t, id.raw) is .Some(d) { frame_arrived(mut t, mut p, d, id, head) }
+            }
+            .Data { id, bytes, .. } => if id.raw == t.icon_req && t.icon_req != 0 { icon_data(mut t, bytes) }
+            .Done { id, bytes, .. } => {
+                t.answered = t.answered.saturating_add(1)
+                if id.raw == t.icon_req && t.icon_req != 0 { icon_data(mut t, bytes); icon_done(mut t, mut p, fd, true) }
+            }
+            .Failed { id, kind, message, .. } => {
+                t.answered = t.answered.saturating_add(1)
+                if id.raw == t.icon_req && t.icon_req != 0 { icon_done(mut t, mut p, fd, false) }
+                if t.nav is .Some(n) && n.raw == id.raw {
+                    let nav = n.clone()
+                    p.host.view.arrival = .Auto
+                    // It never got there: there is no harm in sending a form again.
+                    if kind is .BadUrl | .Dns | .Connect { nav.raw = 0 }
+                    t.nav_failed(nav, reason(kind, message, nav.req.url))
+                }
+                if frame_of(t, id.raw) is .Some(d) { let _ = t.frames.remove(d) }
+            }
+            _ => {}
+        }
+    }
+    if p.host.tools.picker.is_some() {
+        let at = NodeAt { doc: p.host.tools.picker_doc, node: p.host.tools.picker }
+        p.host.tools.picker = base.NO_NODE
+        t.open_choice(mut p, fd, at)
+    }
+    for ev in std.mem.take(mut p.host.tools.events) {
+        match ev {
+            // These hold values of the page's scripts for us. Nobody reads them.
+            .Console { doc, args, .. } => for r in args { p.unroot(doc, r) }
+            .Exception { doc, value, .. } => p.unroot(doc, value)
+            _ => {}
+        }
+    }
+    new_windows(mut t, mut p, fd)
+    wishes(mut t, mut p)
+    unbind(t, mut p)
+    // For another reason than the usual one it says which.
+    if t.stays && t.why != "" { t.stays = false; send_note(fd, Note { op: "stay", text: t.why.clone() }) }
+    want_icon(mut t, mut p)
+    p.host.enter(p.top)
+}
+
+const FRAME: u64 = 8_000_000
+
+/// Let the page do the next of what it has to do. In the meantime the picture is lent.
+fn pump(mut t: Tab, mut p: web.Page, glass: std.sync.Mutex<Glass>, nudges: std.sync.Channel<u64>) -> u64 {
+    t.lend(mut p, glass, nudges)
+    let wake = p.pump_ready(std.u64.MAX)
+    t.take_back(glass)
+    wake
+}
+
+fn turns(mut t: Tab, mut p: web.Page, fd: std.os.Fd, glass: std.sync.Mutex<Glass>, nudges: std.sync.Channel<u64>, todo: std.sync.Channel<Cmd>, mut poller: std.sys.Poller, bell: net.Bell)
+    needs { std.os.Libc, std.sys.Poll, std.tasks.Tasks } {
+    let ready: Vec<std.sys.PollEvent> = []
+    loop {
+        for c in take_commands(todo, mut t.heard) { if !obey(mut t, mut p, fd, c) { return } }
+        settle(mut t, mut p, fd)
+        if t.stays { t.stays = false; send_note(fd, Note { op: "stay" }) }
+        if t.asks_page != t.committed { t.asks_page = t.committed; p.host.new_talk() }
+        let look = std.u64.MAX
+        let now = std.perf.now_ns()
+        let lent: u64 = 0
+        if t.rehover <= now {
+            t.rehover = std.u64.MAX
+            if t.inside && t.held == 0 {
+                mouse(mut t, mut p, Cmd { op: "move", x: t.pointer.x, y: t.pointer.y })
+                t.moved = true
+            }
+        }
+        // While it loads, a page is looked at when something comes. A server may take its time with that.
+        if t.part <= now { t.part = if t.part < t.committed + PATIENCE { t.committed + PATIENCE + 1_000_000 } else { std.u64.MAX }; if t.first { t.moved = true } }
+        if t.heal <= now { t.heal = std.u64.MAX; if t.mending >= MENDS { t.mending = 0; p.host.put_in_order() }; t.moved = true }
+        if t.reel <= now { t.reel = std.u64.MAX; t.moved = true }
+        if t.begins <= now { t.moved = true }
+        if t.pull_due <= now { pull(mut t, mut p, now) }
+        if t.roll_ends <= now { t.roll_ends = std.u64.MAX; p.end_rolls(); t.moved = true }
+        keep_found(mut t, mut p, fd, now)
+        if t.fresh || (t.moved && now >= t.due(p)) {
+            let asked = t.fresh
+            let sure = t.sure
+            t.fresh = false
+            t.sure = false
+            t.moved = false
+            let was = p.host.view.scroll
+            if glide(mut t, mut p) { t.moved = true }
+            if p.host.view.scroll != was { p.host.hands_on() }
+            // Animations go by the clock of the frame.
+            let moving = t.visible && (t.begins <= now || t.lively && p.host.in_motion())
+            if moving { web.tick(mut p.host, true) }
+            // Up to the end of this turn what is made is for the window.
+            p.host.doze(true)
+            // Styles, frame sizes, and what only styles ask for.
+            t.lend(mut p, glass, nudges)
+            if p.present() { t.moved = true }
+            p.host.enter(p.top)
+            picture(mut t, mut p, fd, glass, sure)
+            t.take_back(glass)
+            tell_state(mut t, mut p, fd)
+            tell_hover(mut t, mut p, fd)
+            tell_caret(mut t, mut p, fd)
+            tell_said(mut p, fd)
+            if asked { tell_edit(mut t, mut p, fd, 0) }
+            keep_choice(mut t, mut p, fd)
+            t.keep_list(mut p)
+            // Someone is scrolling, or may begin to while the page is busy: some more rows for the way.
+            let rolls = now < t.scrolled + 1_000_000_000
+            let spent: u64 = 0
+            if t.pane_wanted(p, now) && (rolls || now >= t.pane_next) {
+                let from = std.perf.now_ns()
+                let until = from + (if rolls { 10_000_000 } else { 30_000_000 })
+                while todo.len() == 0 && std.perf.now_ns() < until && t.prepare(mut p, true) {}
+                if !rolls { spent = std.perf.now_ns() - from; t.pane_next = from + spent * 5 }
+            }
+            p.host.doze(false)
+            let after = std.perf.now_ns() - spent
+            // A page that is slow to draw is drawn less often: scripts need their time too. Still less often when it has
+            // changed again and again with nothing to see of it, until someone touches it.
+            let vain = t.still > 3 && after > t.touched + 1_000_000_000
+            t.drawn = if asked { after } else if vain { after + std.num.clamp((after - now) * 4, FRAME, 250_000_000) } else { after + std.num.clamp(after - now, FRAME, 60_000_000) }
+            // Only the picture tells that something moves in it.
+            let motion = moving || t.visible && t.lively && p.host.in_motion()
+            if motion || t.holding {
+                t.moved = true
+                // Something turns out of sight, or too slowly to see: look now and then.
+                if t.still > 12 { t.drawn = after + (if t.still > 40 { 250_000_000 } else { 100_000_000 }) } else { t.drawn = std.num.max(t.drawn, now + 15_000_000) }
+            }
+            // While it loads, what comes next matters more than each step on the way. Not so when someone set the steps
+            // going, and some pages never end loading.
+            let wanted = after < t.tapped + 1_000_000_000 || motion && after < t.touched + 1_000_000_000
+            t.patient = if t.first || wanted || after >= t.committed + 5_000_000_000 { 0 } else { after + std.num.clamp((after - now) * 3, FRAME, 200_000_000) }
+            t.begins = if t.visible { p.host.next_motion() } else { std.u64.MAX }
+            t.looks += 1
+            t.look_ns += after - now
+            // More may have come while we painted. A pointer on the move always sends more: the page gets a part of the time
+            // all the same, or it would see no answers and run no scripts until the pointer rests. Not while someone
+            // scrolls: one long task of the page would show as a jerk.
+            if todo.len() > 0 {
+                if after < std.num.max(t.turned + 100_000_000, t.scrolled + 300_000_000) { continue }
+                lent = after + 25_000_000
+            }
+        }
+        if t.look_due <= now { tell_state(mut t, mut p, fd) }
+        thumbnail(mut t, fd, now)
+        look = std.num.min(std.num.min(std.num.min(t.rehover, t.look_due), t.heal), std.num.min(t.thumb_due, next_wish(t)))
+        if t.moved { look = std.num.min(look, t.due(p)) } else { look = std.num.min(look, std.num.min(t.reel, t.begins)) }
+        if !t.windows.is_empty() { look = std.num.min(look, now + 100_000_000) }
+        look = std.num.min(std.num.min(look, t.part), std.num.min(t.roll_ends, t.pull_due))
+        if t.find_text != "" && t.visible && t.find_due > now { look = std.num.min(look, t.find_due) }
+        if t.find_until != 0 { look = std.num.min(look, now + 50_000_000) }
+        if !t.pane_spots.is_empty() { look = std.num.min(look, std.num.max(t.pane_due, now + 20_000_000)) }
+        if t.trace && now > t.report + 1_000_000_000 {
+            std.os.write_stderr("turns ${t.turns} (pump ${t.pump_ns / 1000000} ms), looks ${t.looks} (${t.look_ns / 1000000} ms), moving ${p.host.in_motion()} active ${p.host.active} repainted ${t.redone / 1000} kpx, ahead ${t.pane_to - t.pane_from} rows\n")
+            t.redone = 0
+            t.report = now
+            t.turns = 0
+            t.pump_ns = 0
+            t.looks = 0
+            t.look_ns = 0
+        }
+        let pumped = std.perf.now_ns()
+        let stood = p.host.tools.stood
+        let wake = pump(mut t, mut p, glass, nudges)
+        let more = wake == 0 && std.perf.now_ns() < lent
+        while wake == 0 && std.perf.now_ns() < lent { settle(mut t, mut p, fd); wake = pump(mut t, mut p, glass, nudges) }
+        t.turns += 1
+        // Waiting for someone's answer is no work.
+        let worked = (std.perf.now_ns() - pumped).saturating_sub(p.host.tools.stood - stood)
+        t.pump_ns += worked
+        t.busy += worked
+        t.turned = pumped + worked
+        t.pace(mut p, t.turned)
+        if wake == 0 || more { t.moved = true; continue }
+        if !p.host.io.tap.notes.is_empty() || !p.host.tools.events.is_empty() || p.host.tools.picker.is_some() { t.moved = true; continue }
+        if !t.moved && !t.fresh && todo.len() == 0 && t.pane_wanted(p, pumped) {
+            let from = std.perf.now_ns()
+            if t.prepare(mut p, false) { continue }
+            // A page that changes all the time would have it painted all the time.
+            t.pane_due = from + std.num.max((std.perf.now_ns() - from) * 20, 1_000_000_000)
+        }
+        rest(p.host.io, todo, mut poller, bell, mut ready, std.num.min(std.num.min(wake, look), p.host.io.due()))
+    }
+}
+
+/// Sleep until the network, the window or the clock has something.
+fn rest(io: net.Handle, todo: std.sync.Channel<Cmd>, mut poller: std.sys.Poller, bell: net.Bell, mut ready: Vec<std.sys.PollEvent>, until: u64) needs { std.sys.Poll } {
+    ready.clear()
+    bell.arm()
+    let now = std.perf.now_ns()
+    if io.rx.len() == 0 && todo.len() == 0 && until > now {
+        let time: Option<u64> = if until == std.u64.MAX { .None } else { .Some(until - now) }
+        let _ = try std.sys.Poll.wait(mut poller, mut ready, time)
+    }
+    bell.disarm()
+}

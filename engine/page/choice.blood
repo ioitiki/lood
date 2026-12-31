@@ -1,0 +1,118 @@
+/// The menu of a `<select>`, for as long as the window shows it. The window draws it and says what was chosen;
+/// here is what each of its lines stands for.
+namespace page
+
+/// Nobody reads a longer list, or longer lines.
+const CHOICES: u64 = 4000
+const CHOICE_LABEL: u64 = 240
+
+/// Its field may be this far from where it was. Beyond that the page has scrolled, or is another.
+const CHOICE_SLACK: f32 = 3.0
+
+fn Tab.open_choice(mut t: Tab, mut p: web.Page, fd: std.os.Fd, at: NodeAt) needs { std.os.Libc } {
+    let place = choice_place(mut p, at)
+    // One that opens takes the place of the one before.
+    if place.is_none() { t.end_choice(fd); return }
+    t.choice_at = at
+    t.choice_page = t.committed
+    let seq = t.choice.seq.wrapping_add(1)
+    let n = fill_choice(mut t, mut p, seq, place ?? base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    if n.text == "" { t.end_choice(fd); return }
+    t.choice = n.clone()
+    send_note(fd, n)
+}
+
+fn Tab.end_choice(mut t: Tab, fd: std.os.Fd) needs { std.os.Libc } {
+    if !t.choice.on { return }
+    t.choice.on = false
+    send_note(fd, Note { op: "choices", seq: t.choice.seq, at: -1 })
+}
+
+/// Where the select is in the viewport, or nothing when it can have no menu any more.
+fn choice_place(mut p: web.Page, at: NodeAt) -> Option<base.Rect> {
+    if at.doc >= p.host.documents() { return .None }
+    p.host.enter(at.doc)
+    let there = !p.host.view.gone && p.host.picker_stays(at.node)
+    p.host.enter(p.top)
+    if there { place_of(mut p, at) } else { .None }
+}
+
+/// Where a box of any document is in the window, when some of it is.
+fn place_of(mut p: web.Page, at: NodeAt) -> Option<base.Rect> {
+    if !p.has_node(at.doc, at.node) { return .None }
+    p.host.enter(at.doc)
+    let r = web.bounding_rect(mut p.host, at.node)
+    p.host.enter(p.top)
+    if r.w < 1.0 || r.h < 1.0 { return .None }
+    let m = doc_matrix(mut p, at.doc)
+    let a = m.apply(r.x, r.y)
+    let b = m.apply(r.x + r.w, r.y + r.h)
+    let size = p.host.view.size
+    let x = std.num.min(a.x, b.x)
+    let y = std.num.min(a.y, b.y)
+    let w = std.num.max(a.x, b.x) - x
+    let h = std.num.max(a.y, b.y) - y
+    if x >= size.w || y >= size.h || x + w <= 0.0 || y + h <= 0.0 { return .None }
+    .Some(base.Rect { x, y, w, h })
+}
+
+/// A form that can't be sent says why, at the control that is wrong.
+fn tell_said(mut p: web.Page, fd: std.os.Fd) needs { std.os.Libc } {
+    if p.host.said == "" { return }
+    let text = std.mem.replace(mut p.host.said, "")
+    let at = NodeAt { doc: p.host.said_doc, node: p.host.said_at }
+    let .Some(r) = place_of(mut p, at) else { return }
+    send_note(fd, Note { op: "say", text: clipped(text, 400), x: r.x, y: r.y, w: r.w, h: r.h })
+}
+
+/// What the window is to show. Without text there is nothing to choose from.
+fn fill_choice(mut t: Tab, mut p: web.Page, seq: u32, r: base.Rect) -> Note {
+    p.host.enter(t.choice_at.doc)
+    t.choice_version = p.host.doc.version
+    let (rows, chosen) = p.host.picker_rows(t.choice_at.node, CHOICES)
+    p.host.enter(p.top)
+    let at: i32 = -1
+    let text = ""
+    t.choice_nodes.clear()
+    for i in 0..rows.len() {
+        if i > 0 { text.push("\n") }
+        text.push(match rows[i].kind { .Option => " ", .Disabled => "-", .Group => "#", .Rule => "=" })
+        for ch in clipped(rows[i].label.trim(), CHOICE_LABEL).chars() { if ch < ' ' { text.push(" ") } else { text.push_char(ch) } }
+        t.choice_nodes.push(if rows[i].kind is .Option { rows[i].node.ix } else { base.NO_NODE.ix })
+        if rows[i].node.is_some() && rows[i].node == chosen { at = i.to_i32() }
+    }
+    Note { op: "choices", on: true, seq, at, text, x: r.x, y: r.y, w: r.w, h: r.h }
+}
+
+/// The menu goes along with its field: what is in it may change, and when the field moves or goes it closes.
+fn keep_choice(mut t: Tab, mut p: web.Page, fd: std.os.Fd) needs { std.os.Libc } {
+    if !t.choice.on { return }
+    let place: Option<base.Rect> = if t.choice_page == t.committed && t.error == "" { choice_place(mut p, t.choice_at) } else { .None }
+    let .Some(r) = place else { t.end_choice(fd); return }
+    let was = base.Rect { x: t.choice.x, y: t.choice.y, w: t.choice.w, h: t.choice.h }
+    let still = std.f32.abs(r.x - was.x) < CHOICE_SLACK && std.f32.abs(r.y - was.y) < CHOICE_SLACK
+    if !still { t.end_choice(fd); return }
+    p.host.enter(t.choice_at.doc)
+    let same = p.host.doc.version == t.choice_version
+    p.host.enter(p.top)
+    if same { return }
+    let seq = t.choice.seq
+    let n = fill_choice(mut t, mut p, seq, was)
+    if n.text == "" { t.end_choice(fd); return }
+    if n == t.choice { return }
+    t.choice = n.clone()
+    send_note(fd, n)
+}
+
+/// The window says what was chosen from menu `c.seq`, or that nothing was.
+fn choose(mut t: Tab, mut p: web.Page, c: Cmd) {
+    if !t.choice.on || t.choice.seq != c.seq { return }
+    t.choice.on = false
+    if c.at < 0 || t.choice_page != t.committed { return }
+    let n = base.NodeId { ix: t.choice_nodes.get(c.at.to_u64()) ?? base.NO_NODE.ix }
+    if n.is_none() { return }
+    let h = p.open_heap(t.choice_at.doc) ?? return
+    let _ = web.user_choose(mut p.runtimes[h.ix], t.choice_at.node, n)
+    p.close_heap(h)
+    p.host.enter(p.top)
+}

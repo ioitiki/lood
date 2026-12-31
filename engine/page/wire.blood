@@ -1,0 +1,190 @@
+/// The two kinds of messages of docs/protocol.md, and how they go over the socket.
+namespace page
+
+/// What the window tells the page. Flat, told apart by `op`.
+@derive(std.Json)
+pub struct Cmd {
+    op: str = ""
+    url: str = ""
+    text: str = ""
+    key: str = ""
+    code: str = ""
+    vk: u32 = 0
+    buttons: u32 = 0
+    mods: u32 = 0
+    seq: u32 = 0
+    button: i32 = 0
+    count: i32 = 0
+    at: i32 = 0
+    x: f32 = 0.0
+    y: f32 = 0.0
+    dx: f32 = 0.0
+    dy: f32 = 0.0
+    w: f32 = 0.0
+    h: f32 = 0.0
+    scale: f32 = 1.0
+    value: f32 = 0.0
+    on: bool = false
+    hush: bool = false
+}
+
+/// What the page tells the window.
+@derive(std.Json, Eq)
+pub struct Note {
+    op: str = ""
+    kind: str = ""
+    url: str = ""
+    title: str = ""
+    text: str = ""
+    error: str = ""
+    cursor: str = ""
+    loading: bool = false
+    can_back: bool = false
+    can_forward: bool = false
+    secure: bool = false
+    on: bool = false
+    progress: f32 = 0.0
+    x: f32 = 0.0
+    y: f32 = 0.0
+    w: f32 = 0.0
+    h: f32 = 0.0
+    tint: u32 = 0
+    bg: u32 = 0
+    seq: u32 = 0
+    at: i32 = 0
+}
+
+const KIND_JSON: u8 = 1
+const KIND_PICTURE: u8 = 2
+const KIND_ICON: u8 = 3
+const KIND_THUMB: u8 = 4
+
+const MOD_SHIFT: u32 = 1
+const MOD_CTRL: u32 = 2
+const MOD_ALT: u32 = 4
+const MOD_SUPER: u32 = 8
+
+/// No command is longer than this: a paste is the longest there is.
+const MAX_COMMAND: u64 = 67_108_864
+
+fn push_f32(mut b: std.bytes.Bytes, v: f32) { b.push_u32_le(v.to_bits()) }
+
+/// A frame starts with the length of what follows the kind.
+fn frame_head(kind: u8, length: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_u32_le(length.to_u32())
+    b.push_byte(kind)
+    b
+}
+
+/// A picture is some 10 MB. A Mac gives a socket 8 kB unless it is asked for more, and then the two programs have to
+/// take turns a thousand times. Asked on both sides: each has its own half.
+fn widen(raw: i32) needs { std.os.Libc } {
+    if !(std.os.target() is .MacOs) { return }
+    // SOL_SOCKET with SO_SNDBUF and SO_RCVBUF, in Apple's numbers.
+    for name in [0x1001i32, 0x1002] { let _ = try std.os.Libc.setsockopt(raw, 0xffff, name, std.os.SockOpt { value: 524_288 }, 4) }
+}
+
+/// Everything goes out from the page thread, or while that one is away from another that holds the glass for as long, so
+/// messages can't mix. A window that has gone shows in the reader, which ends the process.
+fn send(fd: std.os.Fd, head: [u8], body: [u8]) needs { std.os.Libc } {
+    let _ = try std.os.send_all(fd, head)
+    if !body.is_empty() { let _ = try std.os.send_all(fd, body) }
+}
+
+fn send_note(fd: std.os.Fd, n: Note) needs { std.os.Libc } {
+    let text = std.json.encode(n)
+    let b = frame_head(KIND_JSON, text.len())
+    b.push_str(text)
+    send(fd, b, [])
+}
+
+/// What comes before the pixels of a picture.
+fn picture_head(w: u32, h: u32, at: base.Point, page: base.Size, seq: u32, scale: f32) -> std.bytes.Bytes {
+    let head = frame_head(KIND_PICTURE, 32 + w.to_u64() * h.to_u64() * 4)
+    head.push_u32_le(w)
+    head.push_u32_le(h)
+    push_f32(mut head, at.x)
+    push_f32(mut head, at.y)
+    push_f32(mut head, page.w)
+    push_f32(mut head, page.h)
+    head.push_u32_le(seq)
+    push_f32(mut head, scale)
+    head
+}
+
+/// A small picture: the page's icon or its thumbnail.
+fn send_image(fd: std.os.Fd, kind: u8, w: u32, h: u32, px: [u8]) needs { std.os.Libc } {
+    let b = frame_head(kind, px.len() + 8)
+    b.push_u32_le(w)
+    b.push_u32_le(h)
+    send(fd, b, px)
+}
+
+/// Send what scripts ask, from a thread of its own: the page thread stands inside that script and can't. It waits until
+/// it hears that all of the question is out.
+fn speak(fd: std.os.Fd, glass: std.sync.Mutex<Glass>, questions: std.sync.Channel<Vec<u8>>, words: std.sync.Sink<net.Event>) needs { std.os.Libc } {
+    while move (try questions.recv()) is .Ok(b) {
+        match try std.json.decode_bytes<web.Question>(b) {
+            .Ok(q) => {
+                glass.with { mut _g => send_note(fd, Note { op: "ask", seq: q.id, kind: q.kind.clone(), text: clipped(q.message, MAX_QUESTION), title: clipped(q.fallback, MAX_QUESTION), url: clipped(q.url, 2048), at: if q.framed { 1 } else { 0 }, on: q.again }) }
+                let _ = words.send(web.Word { said: true }.event())
+            }
+            .Err(_) => {}
+        }
+    }
+}
+
+const MAX_QUESTION: u64 = 16_384
+
+/// What makes the page as it is end. A question that waits for its answer then waits no more.
+fn ends_page(op: str) -> bool { op is "go" | "reload" | "stop" | "back" | "forward" | "quit" }
+
+/// Read commands until the window goes, then see to it that the page goes too: at once if it can, and
+/// soon even when a script holds it up.
+fn read_commands(fd: std.os.Fd, glass: std.sync.Mutex<Glass>, nudges: std.sync.Channel<u64>, todo: std.sync.Sink<Cmd>, words: std.sync.Sink<net.Event>, bells: std.sync.Channel<net.Bell>)
+    needs { std.os.Libc, std.sys.Clock } {
+    let .Ok(bell) = move (try bells.recv()) else { std.os.exit(1); return }
+    let b = std.bytes.Bytes.new()
+    let used: u64 = 0
+    let ends: u32 = 0
+    let open = true
+    while open {
+        let n = b.read_from_fd(fd, 65536) catch { _ => 0 }
+        if n == 0 { break }
+        while b.len() >= used + 5 {
+            let bytes: [u8] = b
+            let length = std.bytes.load_u32_le(bytes, used).to_u64()
+            if length > MAX_COMMAND { open = false; break }
+            if b.len() < used + 5 + length { break }
+            if bytes[used + 4] == KIND_JSON {
+                match try std.json.decode_bytes<Cmd>(bytes[used + 5..used + 5 + length]) {
+                    .Ok(c) => if c.op == "answer" { let _ = words.send(web.Word { id: c.seq, yes: c.on, text: c.text.clone(), hush: c.hush }.event()) }
+                    else {
+                        // The order counts: a script that asks hears of this before the page can have obeyed it.
+                        if ends_page(c.op) { ends += 1; let _ = words.send(web.Word { ends }.event()) }
+                        // Before the page can: it is told how many of them the page has obeyed.
+                        let turned = glass.with { mut g => g.hear(c) }
+                        if turned { let _ = nudges.try_send(if c.op == "wheel" { std.perf.now_ns() } else { 0 }) }
+                        if !(c.op == "shown" && c.seq & AHEAD_SEQ != 0) { let _ = todo.send(c.clone()) }
+                    }
+                    .Err(_) => {}
+                }
+            }
+            used += 5 + length
+        }
+        if used > 0 {
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(b.view_of()[used..])
+            b = move rest
+            used = 0
+        }
+        bell.ring()
+    }
+    let _ = words.send(web.Word { ends: ends + 1 }.event())
+    let _ = todo.send(Cmd { op: "quit" })
+    bell.ring()
+    bell.release()
+    std.sys.Clock.sleep(std.time.millis(1500))
+    std.os.exit(0)
+}

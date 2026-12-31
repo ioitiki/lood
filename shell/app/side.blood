@@ -1,0 +1,130 @@
+/// The sidebar: where you are, what is pinned, what is open.
+namespace lood
+
+priv const LIGHTS_W: f32 = 66.0
+
+/// `w` wide. The same thing whether it stands beside the page or looks in over it.
+fn side(s: St, mut v: ui.View<Msg>, pal: Pal, w: f32, shelves: Vec<Shelf>) {
+    v.col("tools", ui.Box { pad: ui.Insets { left: 8.0, top: side_pad(), right: 8.0, bottom: 0.0 }, gap: 8.0 }) { mut v =>
+        tools(s, mut v, pal)
+        address(s, mut v, pal)
+    }
+    v.spacer("air", .Fill, fixed(8.0))
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("deck", ui.Box { h: .Fill, style: clip }) { mut v =>
+        for h in shelves {
+            v.stack_at("space", s.spaces[h.at].key(), ui.Box { h: .Fill }) { mut v =>
+                shifted(mut v, "slide", w, h.off * w) { mut v => v.stack("shelf", ui.Box { h: .Fill }) { mut v => shelf(s, mut v, pal, h, w) } }
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e =>
+        match e.kind { .Wheel { dy, precise, .. } => .Send(Msg.Roll { dy, how: if precise { .Finger } else { .Wheel } }), _ => .Pass }
+    }
+    foot(s, mut v, pal)
+}
+
+priv fn tools(s: St, mut v: ui.View<Msg>, pal: Pal) {
+    let t = s.focused_ix()
+    let back = match t { .Some(i) => s.tabs[i].can_back, .None => false }
+    let forward = match t { .Some(i) => s.tabs[i].can_forward, .None => false }
+    let busy = match t { .Some(i) => s.tabs[i].loading, .None => false }
+    // The window's own buttons are at the left on a Mac.
+    v.row("bar", ui.Box { align: .Center, gap: 2.0, pad: ui.Insets { left: if on_mac() { LIGHTS_W } else { 0.0 }, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        tool(mut v, "side", "Hide sidebar", .Side, TOOL, pal, pal.soft, .Side)
+        v.space()
+        tool(mut v, "back", "Back", .Back, 30.0, pal, if back { pal.ink } else { pal.faint.with_alpha(0.45) }, .Back)
+        tool(mut v, "forward", "Forward", .Forward, 30.0, pal, if forward { pal.ink } else { pal.faint.with_alpha(0.45) }, .Forward)
+        tool(mut v, "again", if busy { "Stop" } else { "Reload" }, if busy { .Stop } else { .Reload }, 30.0, pal,
+            if t is .None { pal.faint.with_alpha(0.45) } else { pal.ink }, if busy { Msg.Stop } else { Msg.Reload })
+    }
+}
+
+/// A tide only rises.
+priv const RISE: motion.Token = motion.Token { enter: TIDE.enter, exit: motion.Spring { duration: 0.001, bounce: 0.0 } }
+
+/// The address. A tide of the accent rises in it while the page loads.
+priv fn address(s: St, mut v: ui.View<Msg>, pal: Pal) {
+    let body = v.style(ui.Style { radius: 10.0, clip_children: true, bg: .Some(pal.well) })
+    v.stack("address", ui.Box { h: fixed(FIELD_H), style: body }) { mut v =>
+        let here = s.focused_ix()
+        // The last tide ebbs while the next one rises.
+        for k in 0..2u64 {
+            let tide = if k == s.tide_at { s.tide } else { s.ebb }
+            let show = v.spring("tide-on-$k", if tide.on { 100.0 } else { 0.0 }, GLIDE) / 100.0
+            // Back to nothing only once it can't be seen.
+            let level = v.spring("tide-$k", if tide.on || show > 0.004 { tide.level * 100.0 } else { 0.0 }, RISE) / 100.0
+            if show <= 0.004 { continue }
+            let wash = v.style(ui.Style {
+                gradient: .Some(ui.Gradient { from: pal.accent.with_alpha(0.10), to: pal.accent.with_alpha(0.55) }), opacity: ui.clamp01(show)
+            })
+            v.stack_at("tide", k, ui.Box { h: .Fill }) { mut v =>
+                v.rect("wash", ui.Box { w: fixed(std.f32.max(level * (s.side_w - 16.0), 0.0)), h: .Fill, style: wash })
+                v.decorative()
+            }
+        }
+        let st = v.style(ui.Style {
+            font: font(0.0, 0), radius: 10.0, pad: ui.Insets.zero()
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(pal.well), pressed_bg: .Some(pal.hover)
+        })
+        v.button_box("hit", "Address", .Fill, .Fill, st, .BarOpen { edit: true })
+        v.row("face", ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets { left: 11.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+            match here {
+                .Some(i) => {
+                    let t = s.tabs[i]
+                    icon(mut v, "lock", if t.secure { .Lock } else { .Globe }, 13.0, pal.soft)
+                    line(mut v, "host", host_of(t.url), 13.0, FACE_MED, pal.ink)
+                }
+                .None => {
+                    icon(mut v, "lens", .Search, 13.0, pal.soft)
+                    line(mut v, "hint", "Search or enter address", 13.0, FACE, pal.soft)
+                }
+            }
+        }
+    }
+}
+
+fn new_row(mut v: ui.View<Msg>, pal: Pal) {
+    v.stack("row", ui.Box { h: fixed(ROW_H) }) { mut v =>
+        let st = v.style(ui.Style {
+            font: font(0.0, 0), radius: 9.0, pad: ui.Insets.zero()
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(pal.well), pressed_bg: .Some(pal.hover)
+        })
+        v.button_box("hit", "New tab", .Fill, .Fill, st, .BarOpen { edit: false })
+        v.row("face", ui.Box { h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            v.decorative()
+            icon(mut v, "i", .Plus, 16.0, pal.soft)
+            line(mut v, "t", "New tab", 13.0, FACE_MED, pal.soft)
+        }
+    }
+}
+
+priv fn foot(s: St, mut v: ui.View<Msg>, pal: Pal) {
+    v.row("foot", ui.Box { h: fixed(FOOT_H), align: .Center, pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 4.0 } }) { mut v =>
+        tool(mut v, "theme", "Light or dark", if s.dark { .Moon } else { .Sun }, 30.0, pal, pal.soft, .Theme)
+        v.row("spaces", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 2.0 }) { mut v =>
+            for i in 0..s.spaces.len() { dot(s, mut v, pal, i) }
+        }
+        tool(mut v, "more", "New space", .Plus, 30.0, pal, pal.soft, .NewSpace)
+    }
+}
+
+/// A space in the footer: a bead, drawn out to a capsule for the one on show.
+priv fn dot(s: St, mut v: ui.View<Msg>, pal: Pal, i: u64) {
+    v.stack_ix(s.spaces[i].id, ui.Box { w: .Hug, h: fixed(28.0) }) { mut v =>
+        let on = v.spring("on", if s.space == i { 100.0 } else { 0.0 }, PILL) / 100.0
+        let w = std.f32.max(8.0 + 14.0 * on, 6.0)
+        let st = v.style(ui.Style {
+            font: font(0.0, 0), radius: 8.0, pad: ui.Insets.zero()
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(pal.well), pressed_bg: .Some(pal.hover)
+        })
+        v.button_box("hit", s.spaces[i].name, fixed(w + 14.0), .Fill, st, .ToSpace { at: i })
+        v.row("face", ui.Box { w: fixed(w + 14.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            let (a, b) = hue(s.spaces[i].hue, 0.15)
+            let bead = v.style(ui.Style { corners: .Capsule, bg: .Some(lab(mix(0.60, 0.68, pal.dark), a, b, mix(0.55, 1.0, ui.clamp01(on)))) })
+            v.rect("bead", ui.Box { w: fixed(w), h: fixed(8.0), style: bead })
+        }
+    }
+    space_catch(mut v, s.spaces[i].id, false)
+}

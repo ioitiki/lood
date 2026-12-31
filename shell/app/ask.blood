@@ -1,0 +1,267 @@
+/// What a page's script asks with `alert`, `confirm` or `prompt`. The script stands still until it has an answer, so
+/// there is one question to a tab. It lies over that tab's card and leaves everything else to go on.
+namespace lood
+
+pub struct Ask {
+    id: u32 = 0
+    /// `alert`, `confirm` or `prompt`.
+    kind: str = ""
+    text: str = ""
+    /// The site that asks, and the one a frame in it is from, when it's that one.
+    site: str = ""
+    guest: str = ""
+    /// It asked only just before: the way out for a page that never stops.
+    again: bool = false
+    /// Nobody has answered yet. After that it only fades.
+    open: bool = false
+    since: u64 = 0
+    field: ui.TextField = ui.TextField {}
+    /// What Enter does, and whether someone has moved that with a key.
+    pick: Reply = .Yes
+    moved: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Reply { Yes, No, Hush }
+
+/// A key that was meant for the page must not answer what has only just come up.
+const HASTE_NS: u64 = 350_000_000
+priv const MOST_ASKED: u64 = 6000
+
+fn St.asking(s: St, id: u64) -> bool { match s.find(id) { .Some(i) => s.tabs[i].ask.open, .None => false } }
+
+/// The page asks, or a question is over without an answer.
+fn hear_ask(mut s: St, i: u64, n: Note) {
+    let id = s.tabs[i].id
+    if n.kind == "" {
+        if s.tabs[i].ask.id == n.seq && s.tabs[i].ask.open { s.tabs[i].ask.open = false; s.refocus = true }
+        return
+    }
+    if !(n.kind == "alert" || n.kind == "confirm" || n.kind == "prompt") { s.tell(id, Cmd { op: "answer", seq: n.seq }); return }
+    if s.choice.open && s.choice.tab == id { s.shut_choice() }
+    let field = ui.TextField {}
+    if n.kind == "prompt" {
+        field.set(cut(n.title, MOST_ASKED))
+        field.select_all()
+    }
+    // A page can ask before it has said where it is.
+    let own = host_of(s.tabs[i].url)
+    let from = if n.url == "" || n.url.starts_with("about:") { own } else { host_of(n.url) }
+    let guest = if n.at != 0 && from != own { from.clone() } else { "" }
+    s.tabs[i].ask = Ask {
+        id: n.seq, kind: n.kind.clone(), text: cut(n.text.trim(), MOST_ASKED), again: n.on, open: true, since: s.now, field
+        site: if n.at != 0 { own } else { from }, guest
+    }
+    if id == s.focused() { s.refocus = true }
+}
+
+fn St.answer(mut s: St, id: u64, how: Reply) {
+    let .Some(i) = s.find(id) else { return }
+    if !s.tabs[i].ask.open { return }
+    s.tabs[i].ask.open = false
+    s.tabs[i].touched = s.now
+    let a = s.tabs[i].ask
+    let yes = how == .Yes
+    s.tell(id, Cmd { op: "answer", seq: a.id, on: yes, hush: how == .Hush, text: if yes && a.kind == "prompt" { a.field.value.clone() } else { "" } })
+}
+
+/// Which answers there are, from left to right.
+priv fn Ask.ways(a: Ask) -> Vec<Reply> {
+    let v: Vec<Reply> = []
+    if a.again { v.push(.Hush) }
+    if a.kind != "alert" { v.push(.No) }
+    v.push(.Yes)
+    v
+}
+
+fn St.ask_step(mut s: St, id: u64, by: i64) {
+    let .Some(i) = s.find(id) else { return }
+    let v = s.tabs[i].ask.ways()
+    let n = v.len().to_i64()
+    let at = v.find_index({ x => x == s.tabs[i].ask.pick }) ?? 0
+    s.tabs[i].ask.pick = v[((at.to_i64() + by + n) % n).to_u64()]
+    s.tabs[i].ask.moved = n > 1
+}
+
+/// Enter and Escape, wherever the keyboard is in it.
+fn St.ask_key(mut s: St, id: u64, yes: bool) {
+    let .Some(i) = s.find(id) else { return }
+    if s.now < s.tabs[i].ask.since + HASTE_NS { return }
+    let a = s.tabs[i].ask
+    // There is nothing to say no to.
+    let no: Reply = if a.kind == "alert" { .Yes } else { .No }
+    s.answer(id, if yes { a.pick } else { no })
+}
+
+/// What the page would get goes to its question. Letting go of a button is still the page's.
+fn ask_input(mut s: St, id: u64, e: ui.InputEvent) -> bool {
+    match e.kind {
+        .Key { key, repeat } => {
+            // A key held down since before is no answer.
+            if repeat && !(key is .Left | .Right | .Tab) { return true }
+            match key {
+                .Enter => s.ask_key(id, true)
+                .Escape => s.ask_key(id, false)
+                // The first is on the right.
+                .Tab => s.ask_step(id, if e.mods.shift { 1 } else { -1 })
+                .Left => s.ask_step(id, -1)
+                .Right => s.ask_step(id, 1)
+                _ => {}
+            }
+            true
+        }
+        .Up { .. } | .Cancel | .Leave => false
+        _ => true
+    }
+}
+
+fn ask_field_key(s: St) -> ui.Id { s.page_key().child("ask").child("place").child("sheet").child("words").child("answer").child("field") }
+
+priv const ASK_W: f32 = 420.0
+priv const ASK_PAD: f32 = 22.0
+/// Around the answers, for the ring that marks one.
+priv const ASK_RING: f32 = 3.0
+
+/// `parted`: the tab of a half that is closed. Its question goes with it.
+fn ask_over(s: St, mut v: ui.View<Msg>, pal: Pal, at: Option<u64>, parted: Option<Tab>, w: f32) {
+    let open = match at { .Some(i) => s.tabs[i].ask.open, .None => false }
+    let k = v.spring("asks", if open { 100.0 } else { 0.0 }, POP) / 100.0
+    if at is .Some(i) { ask_sheet(s, mut v, pal, s.tabs[i], open, k, w) }
+    else if parted is .Some(t) { ask_sheet(s, mut v, pal, t, false, k, w) }
+}
+
+priv fn ask_sheet(s: St, mut v: ui.View<Msg>, pal: Pal, t: Tab, open: bool, k: f32, w: f32) {
+    if !open && (k < 0.01 || t.ask.kind == "") { return }
+    let a = std.f32.max(ui.clamp01(k), 0.02)
+    let h = s.win.h - s.card_top() - PAD
+    v.stack("ask", ui.Box { h: .Fill }) { mut v =>
+        let veil = v.style(ui.Style { bg: .Some(black(mix(0.16, 0.34, pal.dark) * a)) })
+        v.rect("veil", ui.Box { h: .Fill, style: veil })
+        // The page under it gets nothing, and a click beside the sheet doesn't answer it.
+        if open {
+            let id = t.id
+            v.on_input({ move e => match e.kind { .Key { .. } | .Text { .. } | .Composing { .. } | .Wheel { .. } => .Pass, .Down { .. } => .Send(Msg.AskFocus { id }), _ => .Take } })
+        }
+        v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { left: 16.0, top: 16.0, right: 16.0, bottom: 16.0 + h * 0.14 + 10.0 * (1.0 - a) } }) { mut v =>
+            let st = v.style(ui.Style {
+                radius: 18.0, bg: .Some(pal.sheet), border_w: 1.0, border: .Some(pal.sheet_line), pad: ui.Insets { left: ASK_PAD - ASK_RING, top: ASK_PAD, right: ASK_PAD - ASK_RING, bottom: ASK_PAD - ASK_RING }
+                shadow_blur: 60.0, shadow_dy: 22.0, shadow_alpha: mix(0.26, 0.55, pal.dark)
+                scale: mix(0.94, 1.0, k), anchor_y: 0.3, opacity: a, group_opacity: true
+            })
+            let wide = std.f32.min(ASK_W, w - 32.0)
+            v.col("sheet", ui.Box { w: fixed(wide), style: st }) { mut v =>
+                v.col("words", ui.Box { pad: ui.Insets { left: ASK_RING, top: 0.0, right: ASK_RING, bottom: 18.0 } }) { mut v =>
+                    ask_head(mut v, pal, t)
+                    ask_text(mut v, pal, t.ask, wide - ASK_PAD * 2.0, std.f32.max(h * 0.5 - 90.0, 60.0))
+                    if t.ask.kind == "prompt" { ask_field(mut v, pal, t) }
+                }
+                ask_ways(mut v, pal, t)
+            }
+            if open { v.on_input_masked(ui.InputMask.of(.Down)) { move e => match e.kind { .Down { .. } => .Send(Msg.AskFocus { id: t.id }), _ => .Pass } } }
+        }
+    }
+}
+
+/// Who is asking. That comes first: the words below it are the page's own.
+priv fn ask_head(mut v: ui.View<Msg>, pal: Pal, t: Tab) {
+    v.row("head", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
+        v.decorative()
+        let site = t.ask.site
+        let said = if t.ask.kind == "alert" { "says" } else { "asks" }
+        if t.ask.guest != "" {
+            monogram(mut v, "b", t.ask.guest, t.ask.guest, 18.0, pal)
+            word(mut v, "w", t.ask.guest, 13.0, FACE_SEMI, pal.ink)
+            line(mut v, "s", "in $site $said", 13.0, FACE, pal.soft)
+        } else {
+            if site == host_of(t.url) { badge(mut v, "b", Tab { loading: false, ..t.clone() }, 18.0, pal) } else { monogram(mut v, "b", site, site, 18.0, pal) }
+            word(mut v, "w", site, 13.0, FACE_SEMI, pal.ink)
+            line(mut v, "s", said, 13.0, FACE, pal.soft)
+        }
+    }
+}
+
+/// The page's words, as many lines as they take. Beyond `most` they scroll.
+priv fn ask_text(mut v: ui.View<Msg>, pal: Pal, a: Ask, w: f32, most: f32) {
+    if a.text == "" { return }
+    let face = font(15.0, FACE)
+    let tall: f32 = 0.0
+    for l in a.text.split("\n") { tall += LINE_H * std.f32.ceil(std.f32.max(v.measure_text(l, face) * 1.04 / w, 0.5)) }
+    let st = v.style(ui.Style { font: face, color: .Some(pal.ink) })
+    if tall <= most {
+        v.spacer("above", .Fill, fixed(15.0))
+        v.text_box("text", a.text, .Fill, .Hug, st)
+        return
+    }
+    v.stack("much", ui.Box { h: fixed(most) }) { mut v =>
+        v.scroll("long", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: 15.0, right: 0.0, bottom: ASK_FADE } }) { mut v => v.text_box("text", a.text, .Fill, .Hug, st) }
+        // What goes on above or below fades away there. The first and the last line stop beside it.
+        let up = v.style(ui.Style { gradient: .Some(ui.Gradient { from: pal.sheet, to: pal.sheet.with_alpha(0.0), vertical: true }) })
+        v.rect("up", ui.Box { h: fixed(15.0), style: up })
+        v.col("low", ui.Box { h: .Fill, justify: .End }) { mut v =>
+            let down = v.style(ui.Style { gradient: .Some(ui.Gradient { from: pal.sheet.with_alpha(0.0), to: pal.sheet, vertical: true }) })
+            v.rect("down", ui.Box { h: fixed(ASK_FADE), style: down })
+        }
+    }
+}
+priv const LINE_H: f32 = 20.0
+priv const ASK_FADE: f32 = 26.0
+
+priv fn ask_field(mut v: ui.View<Msg>, pal: Pal, t: Tab) {
+    let id = t.id
+    v.spacer("before", .Fill, fixed(15.0))
+    let well = v.style(ui.Style {
+        radius: 11.0, bg: .Some(if pal.dark > 0.5 { black(0.20) } else { white(0.85) }), border_w: 1.5, border: .Some(pal.accent.with_alpha(0.85)), pad: ui.Insets.xy(13.0, 0.0)
+    })
+    v.row("answer", ui.Box { h: fixed(42.0), align: .Center, style: well }) { mut v =>
+        let st = v.style(ui.Style {
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear())
+            pad: ui.Insets.zero(), color: .Some(pal.ink), font: font(15.0, FACE), caret_ink: .Some(pal.accent)
+        })
+        v.text_field("field", "Answer", t.ask.field, ui.FieldSpec { h: fixed(39.0), style: st }, { move c => Msg.AskEdit { id, change: move c } })
+        v.on_key(.Enter, ui.Mods {}, .AskKey { id, yes: true })
+        v.on_key(.Escape, ui.Mods {}, .AskKey { id, yes: false })
+        v.on_key(.Tab, ui.Mods {}, .AskStep { id, by: -1 })
+        v.on_key(.Tab, ui.Mods { shift: true }, .AskStep { id, by: 1 })
+    }
+}
+
+priv fn ask_ways(mut v: ui.View<Msg>, pal: Pal, t: Tab) {
+    let a = t.ask
+    v.row("ways", ui.Box { h: fixed(36.0), align: .Center, gap: 8.0 }) { mut v =>
+        if a.again { ask_button(mut v, pal, t.id, "hush", "No more dialogs", .Hush, a) }
+        v.spacer("room", .Fill, fixed(1.0))
+        if a.kind != "alert" { ask_button(mut v, pal, t.id, "no", "Cancel", .No, a) }
+        ask_button(mut v, pal, t.id, "yes", "OK", .Yes, a)
+    }
+}
+
+priv fn ask_button(mut v: ui.View<Msg>, pal: Pal, id: u64, key: str, name: str, how: Reply, a: Ask) {
+    let main = how == .Yes
+    let lit = a.moved && a.pick == how
+    let ring = v.spring("$key-ring", if lit { 100.0 } else { 0.0 }, QUICK) / 100.0
+    let edge = v.style(ui.Style { radius: 13.0, border_w: 2.0, border: .Some(pal.accent.with_alpha(0.9 * ui.clamp01(ring))), pad: ui.Insets.all(ASK_RING) })
+    v.row(key, ui.Box { w: .Hug, align: .Center, style: edge }) { mut v =>
+        let st = if main {
+            v.style(ui.Style {
+                font: font(13.5, FACE_SEMI), radius: 10.0, pad: ui.Insets.xy(20.0, 8.0), color: .Some(pal.on_accent)
+                bg: .Some(pal.accent), hover_bg: .Some(ui.Color.mix_srgb(pal.accent, white(1.0), 0.10)), pressed_bg: .Some(ui.Color.mix_srgb(pal.accent, black(1.0), 0.12))
+            })
+        } else {
+            let quiet = how == .Hush
+            v.style(ui.Style {
+                font: font(13.5, FACE_MED), radius: 10.0, pad: ui.Insets.xy(if quiet { 10.0 } else { 16.0 }, 8.0), color: .Some(if quiet { pal.soft } else { pal.ink })
+                bg: .Some(if quiet { ui.Color.clear() } else { ask_ghost(pal, 0.10) }), hover_bg: .Some(ask_ghost(pal, 0.16)), pressed_bg: .Some(ask_ghost(pal, 0.24))
+            })
+        }
+        v.button_styled("hit", name, st, .Answer { id, how })
+    }
+}
+
+/// The surfaces of the backdrop are too pale for a sheet by day.
+priv fn ask_ghost(pal: Pal, a: f32) -> ui.Color { ui.Color.mix_srgb(pal.sheet, pal.ink, a) }
+
+/// Beside a tab's name while its page waits for an answer and nobody looks.
+fn ask_dot(mut v: ui.View<Msg>, pal: Pal) {
+    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(pal.accent) })
+    v.rect("asks", ui.Box { w: fixed(8.0), h: fixed(8.0), style: st })
+}

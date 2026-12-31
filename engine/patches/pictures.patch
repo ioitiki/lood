@@ -1,0 +1,862 @@
+--- a/fonts/match.blood
++++ b/fonts/match.blood
+@@ -126,6 +126,12 @@
+     web_changed(mut db, i)
+ }
+ 
++/// Whether `wanted_web` has something for the document `scope`.
++pub fn FontDb.wants_web(db: FontDb, scope: u32) -> bool {
++    for w in db.web { if w.scope == scope && w.wanted && w.entry.is_none() && !w.failed { return true } }
++    false
++}
++
+ /// The rules that text already asked for and that still have no font. Asking clears the list.
+ pub fn FontDb.wanted_web(mut db: FontDb) -> Vec<WebId> {
+     let out: Vec<WebId> = []
+@@ -618,7 +624,12 @@
+     let found = NO_FACE
+     if !private_use(ch) {
+         ensure_order(mut db, stack, q)
++        // Arrows, ticks, stars and other signs: fontconfig puts DejaVu Sans before the fonts that have only such things.
++        if ch >= 0x2190 && ch < 0x2C00 && db.nearest("dejavu sans", q.weight.to_f32(), q.slant, q.stretch) is .Some(e) && db.entries[e].info.covers(ch) {
++            found = db.styled(e, q.weight.to_f32(), q.slant, q.stretch)
++        }
+         for j in 0..db.stacks[stack].order.len() {
++            if found != NO_FACE { break }
+             let e = db.stacks[stack].order[j]
+             if db.entries[e].info.covers(ch) {
+                 found = db.styled(e, q.weight.to_f32(), q.slant, q.stretch)
+--- a/fonts/offers.blood
++++ b/fonts/offers.blood
+@@ -0,0 +1,14 @@
++/// Whether a font has glyphs of its own for a feature, such as small capitals. Added by lood.
++namespace fonts
++
++/// In any script: a font that has a feature for one of them nearly always has it for the letters it's asked about.
++pub fn FontDb.offers(mut db: FontDb, f: FaceId, tag: str) -> bool {
++    if !db_ready(mut db,f) { return false }
++    let i = f.ix.to_u64()
++    let t = db.faces[i].font.tabs.gsub
++    if t.len < 10 { return false }
++    let d: [u8] = db.files[db.faces[i].file.to_u64()].data
++    let list = t.at + off16(d,t.at + 6)
++    for k in 0u64..rd16(d,list).to_u64() { if rd32(d,list + 2 + k * 6) == tag4(tag) { return true } }
++    false
++}
+--- a/fonts/plan.blood
++++ b/fonts/plan.blood
+@@ -331,7 +331,7 @@
+ 
+ /// Features whose place in a word decides who gets them; asking for them on a page changes nothing.
+ priv fn is_positional(t: u32) -> bool {
+-    for x in ["isol", "init", "medi", "fina", "fin2", "fin3", "med2", "numr", "dnom"] { if tag4(x) == t { return true } }
++    for x in ["isol", "init", "medi", "fina", "fin2", "fin3", "med2"] { if tag4(x) == t { return true } }
+     false
+ }
+ 
+--- a/image/animate.blood
++++ b/image/animate.blood
+@@ -0,0 +1,243 @@
++/// Playing animated files, GIF and WebP: which pictures there are, how long each stays, and one after the other
++/// what it changes on the canvas. Added by lood.
++namespace image
++
++@derive(Copy)
++priv struct WebpShot {
++    frame: WebpFrame,
++    lossless: bool,
++    x: u32,
++    y: u32,
++    blends: bool,
++    /// Its place is cleared before the next one comes.
++    wipes: bool,
++}
++
++pub struct Player {
++    /// How long each picture stays, in ms.
++    delays: Vec<u32>,
++    /// How often all of them are shown. 0: for ever.
++    plays: u32,
++    /// The picture drawn last. As many as there are: none yet.
++    at: u64,
++    priv rounds: u32 = 0,
++    priv gif: Option<GifReader> = .None,
++    priv shots: Vec<WebpShot> = [],
++}
++
++/// What the next picture does to the canvas: clear a part of it, then lay these pixels, not premultiplied, over it
++/// or in the place of what is there.
++pub struct Still {
++    x: u32,
++    y: u32,
++    w: u32,
++    h: u32,
++    pixels: Vec<u8>,
++    blends: bool,
++    wiped: Option<[u32; 4]>,
++}
++
++/// As in Chrome: a file that asks for no time at all doesn't mean it.
++priv fn stay(ms: u32) -> u32 { if ms <= 10 { 100 } else { ms } }
++
++/// The delays of the first `most` pictures that are whole, and how often the file wants them again.
++priv fn gif_film(data: [u8], caps: Caps, most: u64) -> (Vec<u32>, Option<u32>) {
++    let delays: Vec<u32> = []
++    let again: Option<u32> = .None
++    let n = data.len()
++    if n < 13 { return (move delays, again) }
++    let at: u64 = 13
++    if data[10] & 0x80 != 0 { at += 3 * (1u64 << ((data[10] & 7) + 1)) }
++    let delay: u32 = 0
++    let blocks: u64 = 0
++    while at < n && delays.len() < most {
++        blocks += 1
++        if blocks > caps.max_chunks { break }
++        let kind = data[at]
++        at += 1
++        if kind == 0x21 {
++            if at + 8 > n { break }
++            let label = data[at]
++            at += 1
++            if label == 0xf9 {
++                if data[at] != 4 || data[at + 5] != 0 { break }
++                delay = le16(data, at + 2) * 10
++                at += 6
++                continue
++            }
++            if label == 0xff && data[at] == 11 && at + 16 <= n && data[at + 12] >= 3 && data[at + 13] == 1 &&
++                (std.bytes.eq(data[at + 1..at + 12], b"NETSCAPE2.0") || std.bytes.eq(data[at + 1..at + 12], b"ANIMEXTS1.0")) {
++                again = .Some(le16(data, at + 14))
++            }
++            if label == 0x01 { delay = 0 }
++            let .Some(next) = after_blocks(data, at) else { break }
++            at = next
++            continue
++        }
++        if kind != 0x2c || at + 10 > n { break }
++        let packed = data[at + 8]
++        at += 10
++        if packed & 0x80 != 0 { at += 3 * (1u64 << ((packed & 7) + 1)) }
++        // `gif_next` wants something to follow.
++        let .Some(next) = after_blocks(data, at) else { break }
++        if next >= n || (data[next] != 0x3b && data[next] != 0x21 && data[next] != 0x2c) { break }
++        at = next
++        delays.push(stay(delay))
++        delay = 0
++    }
++    (move delays, again)
++}
++
++/// Where the sub-blocks that begin at `from` end. `None`: the file breaks off before.
++priv fn after_blocks(data: [u8], from: u64) -> Option<u64> {
++    let at = from
++    while at < data.len() {
++        let len = data[at].to_u64()
++        at += 1 + len
++        if len == 0 { return .Some(at) }
++    }
++    .None
++}
++
++/// The first `most` pictures of an animated WebP, their delays, and how often they are shown.
++priv fn webp_film(data: [u8], most: u64) -> (Vec<WebpShot>, Vec<u32>, u32) {
++    let shots: Vec<WebpShot> = []
++    let delays: Vec<u32> = []
++    let plays: u32 = 1
++    if data.len() < 30 || !is_webp(data) || !std.bytes.eq(data[12..16], b"VP8X") || data[20] & 2 == 0 { return (move shots, move delays, plays) }
++    let wide = le24(data, 24) + 1
++    let high = le24(data, 27) + 1
++    let end = std.num.min<u64>(8 + le32(data, 4).to_u64(), data.len())
++    let at: u64 = 30
++    while at + 8 <= end && shots.len() < most {
++        let len = le32(data, at + 4).to_u64()
++        let body = at + 8
++        if len > end - body { break }
++        if std.bytes.eq(data[at..at + 4], b"ANIM") && len >= 6 { plays = le16(data, body + 4) }
++        if std.bytes.eq(data[at..at + 4], b"ANMF") {
++            if len < 24 { break }
++            let x = le24(data, body) * 2
++            let y = le24(data, body + 3) * 2
++            let w = le24(data, body + 6) + 1
++            let h = le24(data, body + 9) + 1
++            if x > wide || y > high || w > wide - x || h > high - y { break }
++            let flags = data[body + 15]
++            let frame = WebpFrame { at: 0, len: 0, alpha_at: 0, alpha_len: 0, left: 0, top: 0, w, h, blend: false }
++            let lossless = false
++            let k = body + 16
++            while k + 8 <= body + len && frame.at == 0 {
++                let size = le32(data, k + 4).to_u64()
++                if size > body + len - k - 8 { break }
++                if std.bytes.eq(data[k..k + 4], b"ALPH") { frame.alpha_at = k + 8; frame.alpha_len = size }
++                lossless = std.bytes.eq(data[k..k + 4], b"VP8L")
++                if lossless || std.bytes.eq(data[k..k + 4], b"VP8 ") { frame.at = k + 8; frame.len = size }
++                k += 8 + size + (size & 1)
++            }
++            if frame.at == 0 { break }
++            shots.push(WebpShot { frame, lossless, x, y, blends: flags & 2 == 0, wipes: flags & 1 != 0 })
++            delays.push(stay(le24(data, body + 12)))
++        }
++        at = body + len + (len & 1)
++    }
++    (move shots, move delays, plays)
++}
++
++priv fn is_gif(data: [u8]) -> bool { data.len() > 13 && data[0] == 'G' && data[1] == 'I' && data[2] == 'F' }
++
++/// Is there more than one picture in the file? Reads no further than it takes to know.
++pub fn animated(data: [u8], caps: Caps) -> bool {
++    if is_gif(data) { return gif_film(data, caps, 2).0.len() > 1 }
++    webp_film(data, 2).1.len() > 1
++}
++
++/// `None` when there is nothing to play. Nothing is drawn yet: `next` begins with the first picture.
++pub fn play(data: [u8], caps: Caps) -> Option<Player> {
++    if is_gif(data) {
++        let (delays, again) = gif_film(data, caps, std.u64.MAX)
++        if delays.len() < 2 { return .None }
++        // The number in the file is how often it comes again.
++        let plays = if again is .Some(n) { if n == 0 { 0u32 } else { n + 1 } } else { 1u32 }
++        let at = delays.len()
++        return .Some(Player { delays: move delays, plays, at })
++    }
++    let (shots, delays, plays) = webp_film(data, std.u64.MAX)
++    if delays.len() < 2 { return .None }
++    let at = delays.len()
++    .Some(Player { delays: move delays, plays, at, shots: move shots })
++}
++
++/// Has the last picture come for the last time?
++pub fn Player.over(p: Player) -> bool { p.at + 1 == p.delays.len() && p.plays != 0 && p.rounds + 1 >= p.plays }
++
++/// Go on to the next picture, and after the last one to the first. `data` is the file it was made from. `None`: it
++/// can't be decoded.
++pub fn Player.next(mut p: Player, data: [u8], caps: Caps) -> Option<Still> {
++    let to = p.at + 1
++    if to >= p.delays.len() {
++        if p.at < p.delays.len() { p.rounds = p.rounds.saturating_add(1) }
++        to = 0
++    }
++    let still = (try p.draw(data, caps, to)).ok()
++    if still.is_some() { p.at = to }
++    still
++}
++
++priv fn Player.draw(mut p: Player, data: [u8], caps: Caps, to: u64) -> Still fails { Error } {
++    if !p.shots.is_empty() {
++        let s = p.shots[to]
++        let header = new_header(.Webp, s.frame.w, s.frame.h, 4, true, caps)?
++        let img = if s.lossless { webp_lossless(data, header, s.frame)? } else { vp8_decode(data, header, s.frame, .Fancy)? }
++        let wiped: Option<[u32; 4]> = if to == 0 { .Some([0, 0, 0xffff_ffff, 0xffff_ffff]) } else {
++            let last = p.shots[to - 1]
++            if last.wipes { .Some([last.x, last.y, last.frame.w, last.frame.h]) } else { .None }
++        }
++        return Still { x: s.x, y: s.y, w: img.w, h: img.h, pixels: move img.pixels, blends: s.blends, wiped }
++    }
++    if to == 0 {
++        let r = gif_open(data, caps)?
++        r.web = true
++        p.gif = .Some(move r)
++    }
++    let .Some(r) = std.mem.replace(mut p.gif, .None) else { fail Error.Malformed }
++    let _ = gif_next(data, mut r)?
++    let out = Still { x: 0, y: 0, w: r.frame.w, h: r.frame.h, pixels: r.frame.pixels.clone(), blends: false, wiped: .None }
++    p.gif = .Some(move r)
++    out
++}
++
++/// Lay `s`, whose pixels are premultiplied by now, on a premultiplied canvas `wide` pixels wide.
++@overflow(wrap)
++pub fn lay(mut canvas: Vec<u8>, wide: u32, s: Still) {
++    let stride = wide.to_u64() * 4
++    if stride == 0 { return }
++    let rows = canvas.len() / stride
++    if s.wiped is .Some(q) {
++        let dst = canvas.view_of_mut()
++        let x = std.num.min<u64>(q[0].to_u64() * 4, stride)
++        let n = std.num.min<u64>(q[2].to_u64() * 4, stride - x)
++        for y in q[1].to_u64()..std.num.min<u64>(q[1].to_u64() + q[3].to_u64(), rows) {
++            for i in 0..n / 4 { std.bytes.store_u32_le_slice(mut dst, y * stride + x + i * 4, 0) }
++        }
++    }
++    let x = s.x.to_u64() * 4
++    let n = s.w.to_u64() * 4
++    if x + n > stride || s.y.to_u64() + s.h.to_u64() > rows || s.pixels.len() < n * s.h.to_u64() { return }
++    let src = s.pixels.view_of()
++    for y in 0..s.h.to_u64() {
++        let from = y * n
++        let to = (s.y.to_u64() + y) * stride + x
++        if !s.blends { canvas.copy_from_slice(to, src, from, n); continue }
++        let dst = canvas.view_of_mut()
++        for i in 0..s.w.to_u64() {
++            let k = from + i * 4
++            let d = to + i * 4
++            let a = src[k + 3].to_u32()
++            if a == 255 { std.bytes.store_u32_le_slice(mut dst, d, std.bytes.load_u32_le(src, k)); continue }
++            if a == 0 { continue }
++            for c in 0u64..4 {
++                let t = dst[d + c].to_u32() * (255 - a) + 128
++                dst[d + c] = (src[k + c].to_u32() + ((t + (t >> 8)) >> 8)).to_u8()
++            }
++        }
++    }
++}
+--- a/image/gif.blood
++++ b/image/gif.blood
+@@ -48,6 +48,8 @@
+     priv done: bool,
+     priv compressed: Vec<u8>,
+     priv indices: Vec<u8>,
++    /// Dispose of frames as browsers do: what is cleared is transparent, whatever the background colour says.
++    priv web: bool = false,
+ }
+ 
+ priv fn gif_interlaced_row(y: u32, h: u32) -> u32 {
+@@ -368,7 +370,7 @@
+     // The first frame determines whether the logical canvas stores alpha.
+     // A later frame can still mask pixels on an RGB canvas, but clearing
+     // them restores its palette RGB with an opaque alpha byte.
+-    let fill = colors[transparent_index] | (if r.canvas_alpha { 0 } else { 0xff000000 })
++    let fill = if r.web { 0u32 } else { colors[transparent_index] | (if r.canvas_alpha { 0 } else { 0xff000000 }) }
+     let filled_bg = first && (rect.w < w || rect.h < h) && fill != 0
+     // An offset first image leaves the initial palette index visible. Preserve
+     // even an invisible RGB triplet when the transparent entry isn't black.
+@@ -378,9 +380,9 @@
+     if disposal == .Previous {
+         // On the first opaque frame there is no previous image to restore.
+         if !first { r.pending = gif_save(r.frame, rect) }
+-        else if transparent >= 0 { r.pending = .Clear { rect, rgba: fill } }
++        else if transparent >= 0 || r.web { r.pending = .Clear { rect, rgba: fill } }
+     } else if disposal == .Background {
+-        let clear = if transparent >= 0 {
++        let clear = if transparent >= 0 || r.web {
+             fill
+         } else if packed & 0x80 == 0 {
+             let bg = if r.background.to_u32() < entries { r.background } else { 0 }
+@@ -548,7 +550,7 @@
+         gif_dispose(mut r)
+         // As in Pillow, disposal 0 inherits the last explicit mode.
+         if disposal != .Unspecified { r.disposal = disposal }
+-        let mode = r.disposal
++        let mode = if r.web { disposal } else { r.disposal }
+         gif_draw(mut r, left, top, frame_w, frame_h, packed, local, entries, transparent, mode)
+         r.frames += 1
+         r.blocks = blocks
+--- a/raster/canvas.blood
++++ b/raster/canvas.blood
+@@ -33,6 +33,12 @@
+     priv most: u64 = 0xffff_ffff_ffff_ffff
+     priv scan: Scan
+     priv line: Vec<u8>
++    /// Layers of earlier pictures (filtered.blood), when `keeps`.
++    pub filtered: Filtered = Filtered {}
++    pub keeps: bool = false
++    /// The dither pattern of gradients begins in this row of its eight. A part of a page has to have the one that it has
++    /// in the whole, or its rows can't be moved.
++    pub row: i32 = 0
+ }
+ 
+ @derive(Copy)
+@@ -321,6 +327,7 @@
+ 
+ pub fn Canvas.fill(mut c: Canvas, p: Path, rule: FillRule, s: Source, blend: Blend) {
+     let ink = Ink { sh: shader(s, c.m), tex: Texture {}, alpha: 255, blend }
++    ink.sh.row = c.row
+     c.fill_ink(p, c.m, rule, ink, no_image())
+ }
+ 
+@@ -672,12 +679,23 @@
+             }
+         }
+     }
+-    for f in filters { top = apply_filter(move top, f, tx, ty) }
++    let key: Option<(u64, u64)> = .None
++    let again = false
++    if c.keeps { key = filtered_key(top, filters) }
++    if key is .Some(k) {
++        if move c.filtered.take(k) is .Some(done) {
++            again = true
++            let raw = std.mem.replace(mut top, move done)
++            c.reuse(move raw, used, tx, ty)
++        }
++    }
++    if !again { for f in filters { top = apply_filter(move top, f, tx, ty) } }
+     let ink = Ink {
+         sh: Shader { kind: .Image, inv: base.Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0 - tx.to_f32(), f: 0.0 - ty.to_f32() } }
+         tex: Texture { x0: 0, y0: 0, x1: top.w.to_i32(), y1: top.h.to_i32(), clamp: false }
+         alpha, blend, tint
+     }
+     c.box_ink(Box { x0: part.x0.to_f32(), y0: part.y0.to_f32(), x1: part.x1.to_f32(), y1: part.y1.to_f32() }, ink, top)
+-    if plain { c.reuse(move top, used, tx, ty) }
++    if plain { c.reuse(move top, used, tx, ty); return }
++    if key is .Some(k) { c.filtered.put(k, move top, again) }
+ }
+--- a/raster/fill.blood
++++ b/raster/fill.blood
+@@ -31,6 +31,9 @@
+     events: Vec<Seg> = []
+     crossings: Vec<Crossing> = []
+     segs: Vec<Seg>
++    /// Where the edges of each contour begin, and how far it goes across, the least in `x` and the most in `y`.
++    cuts: Vec<u32> = []
++    spans: Vec<base.Point> = []
+     order: Vec<u32>
+     starts: Vec<u32>
+     active: Vec<u32>
+@@ -57,6 +60,8 @@
+     s.w = w
+     s.h = h
+     s.segs.clear()
++    s.cuts.clear()
++    s.spans.clear()
+     s.stride = (w + 2 + 7) & ~7
+     s.words = (s.stride / 8 + 63) / 64
+ }
+@@ -155,6 +160,8 @@
+     let cx: f32 = 0.0
+     let cy: f32 = 0.0
+     let inv = 1.0 / tol
++    let first = s.segs.len().to_u32()
++    let span = base.Point { x: 0.0, y: 0.0 }
+     for v in p.verbs {
+         if s.segs.len() > 1000000 { return false }
+         match v {
+@@ -163,9 +170,12 @@
+                 let a = m.apply(p.pts[at].x, p.pts[at].y)
+                 at += 1
+                 s.line(cx, cy, sx, sy)
++                s.contour(first, span)
++                first = s.segs.len().to_u32()
+                 sx = a.x - ox
+                 sy = a.y - oy
+                 if !finite2(sx, sy) { return false }
++                span = base.Point { x: sx, y: sx }
+                 cx = sx
+                 cy = sy
+             }
+@@ -177,6 +187,7 @@
+                 let y = a.y - oy
+                 if !finite2(x, y) { return false }
+                 s.line(cx, cy, x, y)
++                span = spread(span, x)
+                 cx = x
+                 cy = y
+             }
+@@ -189,6 +200,7 @@
+                 let y = b.y - oy
+                 if !finite2(a.x, a.y) || !finite2(x, y) { return false }
+                 s.quad(cx, cy, a.x - ox, a.y - oy, x, y, inv)
++                span = spread(spread(span, a.x - ox), x)
+                 cx = x
+                 cy = y
+             }
+@@ -202,6 +214,7 @@
+                 let y = e.y - oy
+                 if !finite2(a.x, a.y) || !finite2(b.x, b.y) || !finite2(x, y) { return false }
+                 s.cubic(cx, cy, a.x - ox, a.y - oy, b.x - ox, b.y - oy, x, y, inv)
++                span = spread(spread(spread(span, a.x - ox), b.x - ox), x)
+                 cx = x
+                 cy = y
+             }
+@@ -213,9 +226,20 @@
+         }
+     }
+     s.line(cx, cy, sx, sy)
++    s.contour(first, span)
+     true
+ }
+ 
++/// The edges from `first` on are one closed contour.
++fn Scan.contour(mut s: Scan, first: u32, span: base.Point) {
++    if s.segs.len() <= first.to_u64() { return }
++    s.cuts.push(first)
++    s.spans.push(span)
++}
++
++@inline
++priv fn spread(a: base.Point, x: f32) -> base.Point { base.Point { x: min32(a.x, x), y: max32(a.y, x) } }
++
+ @inline
+ priv fn finite2(x: f32, y: f32) -> bool {
+     // Beyond this, differences of coordinates can overflow; nothing drawn on purpose is there.
+@@ -428,10 +452,70 @@
+     }
+ }
+ 
++/// A contour's edges in the band, `active[from..to]`, and what it takes across.
++@derive(Copy)
++priv struct Part { x0: f32, x1: f32, from: u64, to: u64 }
++
++/// A path may be thousands of small contours side by side, the dots of a dotted line. Every one of their vertices
++/// would begin a strip in which all of them are looked at. Those that no other reaches are swept by themselves: a
++/// closed contour adds nothing to the winding outside what it takes across.
++priv fn sweep_apart(mut s: Scan, top: u32, end: u32, rule: FillRule) {
++    s.active.sort()
++    let parts: Vec<Part> = []
++    let c: u64 = 0
++    let from: u64 = 0
++    while from < s.active.len() {
++        while c + 1 < s.cuts.len() && s.cuts[c + 1] <= s.active[from] { c += 1 }
++        let to = from + 1
++        while to < s.active.len() && (c + 1 >= s.cuts.len() || s.active[to] < s.cuts[c + 1]) { to += 1 }
++        parts.push(Part { x0: s.spans[c].x, x1: s.spans[c].y, from, to })
++        from = to
++    }
++    parts.sort_by { a, b =>
++        if a.x0 < b.x0 { .Less } else if a.x0 > b.x0 { .Greater } else { .Equal }
++    }
++    let i: u64 = 0
++    while i < parts.len() {
++        // What is left of the window was moved onto its edge.
++        let right = max32(parts[i].x1, 0.0)
++        s.events.clear()
++        while i < parts.len() && parts[i].x0 <= right {
++            right = max32(right, parts[i].x1)
++            for k in parts[i].from..parts[i].to { s.events.push(s.segs[s.active[k]]) }
++            i += 1
++        }
++        sweep_events(mut s, top, end, rule)
++    }
++}
++
++priv fn sweep_events(mut s: Scan, top: u32, end: u32, rule: FillRule) {
++    s.events.sort_by { a, b =>
++        if a.y0 < b.y0 { .Less } else if a.y0 > b.y0 { .Greater } else { .Equal }
++    }
++    sweep_band(mut s, top, end, rule)
++}
++
++/// Below this many edges in a band one sweep is as good.
++priv const APART: u64 = 48
++
+ fn Scan.band(mut s: Scan, b: u32, rule: FillRule) {
+     let top = b * BAND
+     let end = if top + BAND < s.h { top + BAND } else { s.h }
+     s.events.clear()
++    let apart = s.cuts.len() > 1 && s.cuts[0] == 0
++    if apart && s.starts.is_empty() && s.segs.len() > APART {
++        for i in 0..s.segs.len() { s.active.push(i.to_u32()) }
++        sweep_apart(mut s, top, end, rule)
++        s.active.clear()
++        return
++    }
++    if apart && !s.starts.is_empty() && s.active.len() + (s.starts[b + 1] - s.starts[b]).to_u64() > APART {
++        for i in s.starts[b]..s.starts[b + 1] { s.active.push(s.order[i]) }
++        sweep_apart(mut s, top, end, rule)
++        let segs = s.segs.view_of()
++        s.active.retain { ix => segs[ix].y1 > end.to_f32() }
++        return
++    }
+     if s.starts.is_empty() {
+         s.events.append_copy(s.segs)
+     } else {
+@@ -449,10 +533,7 @@
+         for e in s.events { accumulate(mut s.acc, mut s.marks, s.stride, s.words, e, top, end) }
+         return
+     }
+-    s.events.sort_by { a, b =>
+-        if a.y0 < b.y0 { .Less } else if a.y0 > b.y0 { .Greater } else { .Equal }
+-    }
+-    sweep_band(mut s, top, end, rule)
++    sweep_events(mut s, top, end, rule)
+ }
+ 
+ @overflow(wrap)
+--- a/raster/filtered.blood
++++ b/raster/filtered.blood
+@@ -0,0 +1,108 @@
++/// Layers that went through their filters, by what went in. Added by lood: scrolling and what moves elsewhere paint
++/// the same shadows and glows again and again, and nothing takes longer than a large blur.
++namespace raster
++
++pub struct Filtered {
++    priv items: Vec<Done> = []
++    /// What was filtered once lately. Pixels are only kept from the second time on: most never come again.
++    priv seen: Vec<(u64, u64)> = []
++    priv bytes: u64 = 0
++    priv turn: u64 = 0
++}
++
++priv struct Done { key: (u64, u64), turn: u64, bm: Bitmap }
++
++priv const FILTERED_BYTES: u64 = 67_108_864
++/// After so many pictures without it a layer goes.
++priv const FILTERED_TURNS: u64 = 60
++
++pub fn Filtered.new() -> Filtered { Filtered {} }
++
++/// A picture begins: what the last ones didn't need goes.
++pub fn Filtered.next(mut f: Filtered) {
++    f.turn += 1
++    let i: u64 = 0
++    while i < f.items.len() {
++        if f.items[i].turn + FILTERED_TURNS < f.turn { f.drop_at(i) } else { i += 1 }
++    }
++}
++
++priv fn Filtered.drop_at(mut f: Filtered, i: u64) {
++    f.bytes -= f.items[i].bm.px.len()
++    let _ = try f.items.swap_remove(i)
++}
++
++/// The layer with this key, to be given back with `put`.
++fn Filtered.take(mut f: Filtered, key: (u64, u64)) -> Option<Bitmap> {
++    for i in 0..f.items.len() {
++        if f.items[i].key == key {
++            let bm = std.mem.replace(mut f.items[i].bm, no_image())
++            f.bytes -= bm.px.len()
++            // It has no pixels now.
++            f.drop_at(i)
++            return .Some(move bm)
++        }
++    }
++    .None
++}
++
++/// `again`: it was here before.
++fn Filtered.put(mut f: Filtered, key: (u64, u64), move bm: Bitmap, again: bool) {
++    if !again && !f.seen.contains(key) {
++        if f.seen.len() >= 64 { f.seen.clear() }
++        f.seen.push(key)
++        return
++    }
++    let need = bm.px.len()
++    if need > FILTERED_BYTES / 2 { return }
++    while f.bytes + need > FILTERED_BYTES && !f.items.is_empty() {
++        let old: u64 = 0
++        for i in 1..f.items.len() { if f.items[i].turn < f.items[old].turn { old = i } }
++        f.drop_at(old)
++    }
++    f.bytes += need
++    f.items.push(Done { key, turn: f.turn, bm: move bm })
++}
++
++/// A number for these pixels and filters, or nothing when filtering them is cheap or depends on where they are.
++fn filtered_key(b: Bitmap, fs: Vec<Filter>) -> Option<(u64, u64)> {
++    if b.w.to_u64() * b.h.to_u64() < 16384 { return .None }
++    let slow = false
++    let (p, q) = (b.w.to_u64() << 32 | b.h.to_u64(), 0x9E37_79B9_7F4A_7C15u64)
++    for f in fs {
++        match f {
++            .Blur { x, y } => {
++                if x > 0.0 || y > 0.0 { slow = true }
++                p = stir(p, 1, two(x, y))
++            }
++            .DropShadow { dx, dy, sigma, color } => {
++                if sigma > 0.0 { slow = true }
++                p = stir(stir(p, 2, two(dx, dy)), two(sigma, 0.0), premul(color).to_u64())
++            }
++            .Offset { dx, dy } => p = stir(p, 3, two(dx, dy))
++            .Matrix(m) => { for v in m { p = stir(p, 4, v.to_bits().to_u64()) } }
++            .LinearMatrix(m) => { for v in m { p = stir(p, 5, v.to_bits().to_u64()) } }
++            .Noise(_) => return .None
++        }
++    }
++    if !slow { return .None }
++    // Four at a time, so that none waits for the other.
++    let (r, s) = (p ^ 0xD6E8_FEB8_6659_FD93, q ^ 0xA076_1D64_78BD_642F)
++    let px: [u8] = b.px
++    let at: u64 = 0
++    while at + 32 <= px.len() {
++        p = stir(p, 0, std.bytes.load_u64_le(px, at))
++        q = stir(q, 0, std.bytes.load_u64_le(px, at + 8))
++        r = stir(r, 0, std.bytes.load_u64_le(px, at + 16))
++        s = stir(s, 0, std.bytes.load_u64_le(px, at + 24))
++        at += 32
++    }
++    while at + 4 <= px.len() { p = stir(p, 0, std.bytes.load_u32_le(px, at).to_u64()); at += 4 }
++    .Some((stir(stir(p, 6, q), r, s), stir(stir(s, 7, r), q, p)))
++}
++
++@inline
++priv fn two(a: f32, b: f32) -> u64 { a.to_bits().to_u64() << 32 | b.to_bits().to_u64() }
++
++@inline
++priv fn stir(h: u64, a: u64, b: u64) -> u64 { (h ^ b).wrapping_add(a).wrapping_mul(0xE703_7ED1_A0B4_28DB).rotate_left(31) }
+--- a/raster/shade.blood
++++ b/raster/shade.blood
+@@ -14,6 +14,8 @@
+     at: Vec<f32> = []
+     f: Vec<Rgba> = []
+     b: Vec<Rgba> = []
++    /// Which row of the dither pattern the first of the canvas has.
++    row: i32 = 0
+     /// Geometry left after `inv`; see each kind.
+     p0: f32 = 0.0
+     p1: f32 = 0.0
+@@ -155,7 +157,7 @@
+     let step = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+     let sx = step * splat8(s.inv.a)
+     let sy = step * splat8(s.inv.b)
+-    let dith = dither8(x.to_u32(), y.to_u32())
++    let dith = dither8(x.to_u32(), (y + s.row).to_u32())
+     let at: u64 = 0
+     let near: u64 = 0
+     while at < n {
+--- a/raster/shadow.blood
++++ b/raster/shadow.blood
+@@ -50,52 +50,81 @@
+     .Some((r, rs))
+ }
+ 
+-/// Integrate only the part of one corner that can reach this scanline.
+-/// Each thin horizontal slice removes an interval from the square corner.
+-/// Split at source pixel boundaries for small sigmas.
+-priv fn wedge(k: Kernel, mut row: [f32], origin: i32, y: i32, x0: f32, y0: f32, sx: f32, sy: f32, rad: base.Size, stride: i32) {
+-    let w = rad.w * sx
+-    let h = rad.h * sy
+-    if w == 0.0 || h == 0.0 { return }
++/// What rounding a corner takes away from the blur of the square one. Each thin horizontal slice of the corner lacks an
++/// interval: how much of that every column sees is the same for all rows, and how much of a slice a row sees the same
++/// for all columns. Slices and columns are counted from the corner itself, so that a part looks like it does in the whole.
++priv struct Corner {
++    top: f32
++    high: f32
++    step: f32
++    /// The first slice kept, and the first column.
++    slice: i32
++    x: i32
++    stride: i32
++    /// How many columns one slice has, and all of them.
++    n: u64
++    cols: Vec<f32>
++    sum: Vec<f32>
++}
++
++/// For the window `wx0`..`wx1` and `wy0`..`wy1`. Slices are fine enough for small sigmas.
++priv fn corner(k: Kernel, wx0: i32, wy0: i32, wx1: i32, wy1: i32, x0: f32, y0: f32, w: f32, h: f32, stride: i32) -> Option<Corner> {
++    if w == 0.0 || h == 0.0 { return .None }
+     let reach = k.r.to_f32()
+-    let fy = y.to_f32()
+-    let lo = max32(fy - reach, min32(y0, y0 + h))
+-    let hi = min32(fy + reach + 1.0, max32(y0, y0 + h))
+-    if hi <= lo { return }
+-    let end = origin + row.len().to_i32()
+-    let a = imax(origin, to_px(min32(x0, x0 + w).floor()) - k.r)
+-    let b = imin(end, to_px(max32(x0, x0 + w).ceil()) + k.r)
+-    if a >= b { return }
+-    let step = max32(0.25, (hi - lo) / 32.0)
+-    let sparse: Vec<f32> = if stride > 1 { Vec.filled(((b - a - 1) / stride + 2).to_u64(), 0.0) } else { [] }
+-    let from = lo
+-    for _ in 0..34 {
+-        if from >= hi { break }
+-        let to = min32(hi, from + step)
+-        let weight = 255.0 * (k.cdf(to - fy) - k.cdf(from - fy))
+-        let v = 1.0 - ((from + to) * 0.5 - y0) / h
++    let top = min32(y0, y0 + h)
++    let high = h.abs()
++    let step = max32(0.25, min32(high, reach * 2.0 + 1.0) / 32.0)
++    let first = imax(0, to_px(((wy0.to_f32() - reach - top) / step).floor()))
++    let last = imin(to_px((high / step).ceil()), to_px(((wy1.to_f32() + reach + 1.0 - top) / step).ceil()))
++    let left = to_px(min32(x0, x0 + w).floor()) - k.r
++    let all = (to_px(max32(x0, x0 + w).ceil()) + k.r - left - 1) / stride + 2
++    let from = imax(0, (wx0 - left) / stride)
++    let to = imin(all, (wx1 - 1 - left) / stride + 2)
++    if first >= last || wx1 <= left || from >= to { return .None }
++    let x = left + from * stride
++    let n = (to - from).to_u64()
++    let square: Vec<f32> = [k.cdf(x0 - (x + i.to_i32() * stride).to_f32()) for i in 0..n]
++    let cols: Vec<f32> = Vec.with_capacity((last - first).to_u64() * n)
++    for i in first..last {
++        let a = top + i.to_f32() * step
++        let v = 1.0 - ((a + min32(top + high, a + step)) * 0.5 - y0) / h
+         let edge = x0 + w * (1.0 - max32(0.0, 1.0 - v * v).sqrt())
+-        let l = min32(edge, x0)
+-        let r = max32(edge, x0)
+-        if stride > 1 {
+-            for i in 0..sparse.len() {
+-                let x = (a + i.to_i32() * stride).to_f32()
+-                sparse[i] += weight * (k.cdf(r - x) - k.cdf(l - x))
+-            }
+-        } else {
+-            for i in 0..(b - a).to_u32() {
+-                let x = a + i.to_i32()
+-                row[(x - origin).to_u64()] -= weight * (k.cdf(r - x.to_f32()) - k.cdf(l - x.to_f32()))
+-            }
+-        }
++        for j in 0..n { cols.push((k.cdf(edge - (x + j.to_i32() * stride).to_f32()) - square[j]).abs()) }
++    }
++    .Some(Corner { top, high, step, slice: first, x, stride, n, cols, sum: Vec.filled(n, 0.0) })
++}
++
++priv fn add_row(mut sum: [f32], cols: [f32], by: f32) { for i in 0..std.num.min(sum.len(), cols.len()) { sum[i] += by * cols[i] } }
++
++/// Take it from row `y`, which begins at `origin`.
++priv fn Corner.cut(mut q: Corner, k: Kernel, mut row: [f32], origin: i32, y: i32) {
++    let fy = y.to_f32()
++    let reach = k.r.to_f32()
++    if q.top + q.high <= fy - reach || q.top >= fy + reach + 1.0 { return }
++    let count = (q.cols.len() / q.n).to_i32()
++    let i = imax(0, to_px(((fy - reach - q.top) / q.step).floor()) - q.slice)
++    let from = q.top + (q.slice + i).to_f32() * q.step
++    let seen = k.cdf(from - fy)
++    for s in mut q.sum { s = 0.0 }
++    while i < count && from < fy + reach + 1.0 {
++        let to = min32(q.top + q.high, q.top + (q.slice + i + 1).to_f32() * q.step)
++        let more = k.cdf(to - fy)
++        let weight = 255.0 * (more - seen)
++        let at = i.to_u64() * q.n
++        add_row(mut q.sum, q.cols[at..at + q.n], weight)
++        seen = more
+         from = to
++        i += 1
++    }
++    if q.stride == 1 {
++        let a = imax(q.x, origin)
++        for x in a..imin(q.x + q.n.to_i32() - 1, origin + row.len().to_i32()) { row[(x - origin).to_u64()] -= q.sum[(x - q.x).to_u64()] }
++        return
+     }
+-    if stride > 1 {
+-        for i in 0..(b - a).to_u64() {
+-            let at = i / stride.to_u64()
+-            let part = (i % stride.to_u64()).to_f32() / stride.to_f32()
+-            row[(a - origin).to_u64() + i] -= sparse[at] + (sparse[at + 1] - sparse[at]) * part
+-        }
++    for x in imax(q.x, origin)..imin(q.x + (q.n.to_i32() - 1) * q.stride, origin + row.len().to_i32()) {
++        let at = ((x - q.x) / q.stride).to_u64()
++        let part = ((x - q.x) % q.stride).to_f32() / q.stride.to_f32()
++        row[(x - origin).to_u64()] -= q.sum[at] + (q.sum[at + 1] - q.sum[at]) * part
+     }
+ }
+ 
+@@ -147,6 +176,11 @@
+         cols.push(255.0 * (k.cdf(b.x1 - x) - k.cdf(b.x0 - x)))
+     }
+     let row: Vec<f32> = Vec.filled(n, 0.0)
++    let rounded: Vec<Corner> = []
++    if corner(k, x0, y0, x1, y1, a.x, a.y, rs.tl.w * m.a, rs.tl.h * m.d, stride) is .Some(q) { rounded.push(move q) }
++    if corner(k, x0, y0, x1, y1, z.x, a.y, -rs.tr.w * m.a, rs.tr.h * m.d, stride) is .Some(q) { rounded.push(move q) }
++    if corner(k, x0, y0, x1, y1, a.x, z.y, rs.bl.w * m.a, -rs.bl.h * m.d, stride) is .Some(q) { rounded.push(move q) }
++    if corner(k, x0, y0, x1, y1, z.x, z.y, -rs.br.w * m.a, -rs.br.h * m.d, stride) is .Some(q) { rounded.push(move q) }
+     let ink = Ink { sh: Shader { kind: .Solid, solid: premul(color) }, tex: Texture {}, alpha: 255, blend: .SrcOver }
+     let none = no_image()
+     c.touch(x0, y0, x1, y1)
+@@ -157,10 +191,7 @@
+         let v = k.cdf(b.y1 - y.to_f32()) - k.cdf(b.y0 - y.to_f32())
+         if v < 0.001 { continue }
+         for i in 0..n { row[i] = cols[i] * v }
+-        wedge(k, mut row, x0, y, a.x, a.y, m.a, m.d, rs.tl, stride)
+-        wedge(k, mut row, x0, y, z.x, a.y, -m.a, m.d, rs.tr, stride)
+-        wedge(k, mut row, x0, y, a.x, z.y, m.a, -m.d, rs.bl, stride)
+-        wedge(k, mut row, x0, y, z.x, z.y, -m.a, -m.d, rs.br, stride)
++        for q in mut rounded { q.cut(k, mut row, x0, y) }
+         for i in 0..n { c.scan.cov[i] = (row[i] + 0.5).to_u8() }
+         c.scan.runs.clear()
+         c.scan.runs.push(Run { x0: 0, x1: n.to_u32(), v: FROM_COV })
+--- a/raster/stroke.blood
++++ b/raster/stroke.blood
+@@ -453,6 +453,7 @@
+ pub fn Canvas.stroke(mut c: Canvas, p: Path, st: Stroke, s: Source, blend: Blend) {
+     if c.clip.is_empty() { return }
+     let ink = Ink { sh: shader(s, c.m), tex: Texture {}, alpha: 255, blend }
++    ink.sh.row = c.row
+     if st.width == 0.0 {
+         // The width stays a device pixel; dashes still scale with the path.
+         let scale = stretch(c.m)
+@@ -473,6 +474,7 @@
+     if c.clip.is_empty() { return }
+     let .Some(back) = invert(host) else { return }
+     let ink = Ink { sh: shader(s, c.m), tex: Texture {}, alpha: 255, blend }
++    ink.sh.row = c.row
+     let o = outline(p.transformed(back.mul(c.m)), st, stretch(host))
+     c.fill_ink(o, host, .NonZero, ink, no_image())
+ }

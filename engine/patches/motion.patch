@@ -1,0 +1,1710 @@
+--- a/engine/web/anim_api.blood
++++ b/engine/web/anim_api.blood
+@@ -244,7 +244,14 @@
+     begin_pending(mut rt.host)
+     let doc = rt.host.at
+     for a in 0..rt.host.cssom.anims.len().to_u32() {
+-        if rt.host.cssom.anims[a].doc == doc && (!rt.host.cssom.anims[a].ended || rt.host.cssom.anims[a].scroll.is_some()) && rt.host.cssom.anims[a].start is .Some(_) { update_finished(mut rt.host, a, false, false) }
++        if rt.host.cssom.anims[a].doc == doc && (!rt.host.cssom.anims[a].ended || rt.host.cssom.anims[a].scroll.is_some()) && rt.host.cssom.anims[a].start is .Some(_) {
++            let dirty = rt.host.cssom.motion_dirty
++            let hold = rt.host.cssom.anims[a].hold
++            let start = rt.host.cssom.anims[a].start
++            update_finished(mut rt.host, a, false, false)
++            // That time went on isn't a change: samples go by the clock.
++            if rt.host.cssom.anims[a].hold == hold && rt.host.cssom.anims[a].start == start { rt.host.cssom.motion_dirty = dirty }
++        }
+     }
+     replace_covered(mut rt)
+     notice_phases(mut rt.host)
+@@ -254,6 +261,11 @@
+     send_events(mut rt, asked, css)
+     release_ended(mut rt)
+ }
++/// Would `begin_pending` begin something by the clock?
++pub fn waits_to_begin(h: Host) -> bool {
++    for a in h.cssom.anims { if a.doc == h.at && !(a.pending is .None) && a.timeline && a.scroll.is_none() { return true } }
++    false
++}
+ pub fn begin_pending(mut h: Host, scrolled: bool = true) {
+     let doc = h.at
+     let clock = h.cssom.clock
+@@ -292,7 +304,16 @@
+     if done.len() < 2 { return }
+     let place = places(rt.host, done.len())
+     done.sort_by { a, b => anim_before(rt.host, a, b, place) }
++    // Those with another after them on the same element. A page can have hundreds of finished ones, and most have none.
++    let after: Set<(u32, css.Pseudo)> = Set.new()
++    let covered: Set<u32> = Set.new()
++    for k in 0..done.len() {
++        let a = done[done.len() - 1 - k]
++        let e: view Effect = rt.host.cssom.effects[rt.host.cssom.anims[a].effect]
++        if !after.insert((e.target.ix, e.pseudo)) || !e.keys.any({ k => !k.decls.items.is_empty() }) { let _ = covered.insert(a) }
++    }
+     for i in 0..done.len() {
++        if !covered.contains(done[i]) { continue }
+         let e = rt.host.cssom.anims[done[i]].effect
+         let props = effect_props(rt.host.cssom.effects[e])
+         for j in i + 1..done.len() {
+@@ -317,21 +338,16 @@
+     out
+ }
+ 
+-/// Size and intersection observers cannot see a fade or a colour change.
+-/// Visibility tracking can, and unknown properties (including variables)
+-/// may change geometry, so keep sampling those conservatively.
++/// Size and intersection observers cannot see a fade or a colour change, nor
++/// what moves when they look at something else. Visibility tracking can, and
++/// unknown properties (including variables) may change geometry, so keep
++/// sampling those conservatively.
+ priv fn observable_motion(rt: js.Runtime, e: Effect) -> bool {
+     if e.target.is_none() { return false }
+     for w in rt.host.cssom.watchers {
+         if w.doc == rt.host.at && w.kind is .Intersection && rt.host.slots.intersection_observer.at[w.handle.ix].track { return true }
+     }
+-    for k in e.keys {
+-        for d in k.decls.items {
+-            if !(d.id is css.prop.OPACITY | css.prop.COLOR | css.prop.BACKGROUND_COLOR |
+-                css.prop.BORDER_TOP_COLOR | css.prop.BORDER_RIGHT_COLOR | css.prop.BORDER_BOTTOM_COLOR | css.prop.BORDER_LEFT_COLOR) { return true }
+-        }
+-    }
+-    false
++    moves_watched(rt.host, rt.host.at, e)
+ }
+ 
+ /// Milliseconds until something will happen to an animation of this document; `None` for never.
+@@ -417,6 +433,7 @@
+     if old != NO_SLOT { rt.host.cssom.effects[old].anim = NO_SLOT }
+     if e != NO_SLOT { detach(mut rt.host, e); rt.host.cssom.effects[e].anim = a }
+     rt.host.cssom.anims[a].effect = e
++    restage(mut rt.host)
+     update_finished(mut rt.host, a, false, false)
+     flush_notes(mut rt)
+ }
+@@ -608,7 +625,7 @@
+     let decls = css.Decls.parse(match rt.host.doc.attr(n, base.atom.STYLE) { .Some(t) => base.own(t), .None => "" })
+     let any = false
+     for v in values { if decls.set(v.0, v.1, false) { any = true } }
+-    if any { hook_change_attribute(mut rt, n, base.atom.STYLE, .Some(decls.serialize())) }
++    if any { style_by_hand(mut rt, n, decls.serialize()) }
+ }
+ 
+ // -- Timing -----------------------------------------------------------------------------------------------------
+@@ -678,7 +695,7 @@
+     rt.host.cssom.effects[id].taken |= 2
+     let a = rt.host.cssom.effects[id].anim
+     if a != NO_SLOT { update_finished(mut rt.host, a, false, false) }
+-    rt.host.cssom.motion_dirty = true
++    effect_changed(mut rt)
+     flush_notes(mut rt)
+ }
+ 
+@@ -716,7 +733,7 @@
+     let id = new_effect(mut rt.host, move e)
+     effect_handle(mut rt, id)
+ }
+-priv fn effect_changed(mut rt: js.Runtime) { rt.host.cssom.motion_dirty = true }
++priv fn effect_changed(mut rt: js.Runtime) { rt.host.cssom.motion_dirty = true; restage(mut rt.host) }
+ pub fn KeyframeEffect_target(rt: js.Runtime, this: Handle) -> base.NodeId { rt.host.cssom.effects[eid(rt, this)].target }
+ pub fn KeyframeEffect_set_target(mut rt: js.Runtime, this: Handle, v: base.NodeId) {
+     rt.host.cssom.effects[eid(rt, this)].target = v
+@@ -978,6 +995,7 @@
+     for a in 0..rt.host.cssom.anims.len().to_u32() {
+         let x: view Anim = rt.host.cssom.anims[a]
+         if x.doc != doc || x.effect == NO_SLOT || !anim_relevant(rt.host, a) { continue }
++        if x.kind is .Css { name, .. } && own_motion(name) { continue }
+         if keep(rt.host.cssom.effects[x.effect]) { ids.push(a) }
+     }
+     let place = places(rt.host, ids.len())
+--- a/engine/web/anim_css.blood
++++ b/engine/web/anim_css.blood
+@@ -111,6 +111,7 @@
+         let gone = id == css.NO_STYLE || !connected(h.doc, w.0) || hidden(h, w.0) || !(h.cssom.anims[a].kind is .Transition { .. }) && !css.has_animation(h.view.styles, id)
+         if gone { let_go(mut h, a) }
+     }
++    bind_timelines(mut h)
+     retained
+ }
+ /// CSS takes its animation back.
+@@ -258,6 +259,7 @@
+         .None => .None, .Before => .Some("::before"), .After => .Some("::after"), .Marker => .Some("::marker"), .FirstLine => .Some("::first-line"), .FirstLetter => .Some("::first-letter")
+         .DetailsContent => .Some("::details-content")
+         .Placeholder => .Some("::placeholder"), .Selection => .Some("::selection"), .Backdrop => .Some("::backdrop"), .FileSelectorButton => .Some("::file-selector-button")
++        _ => css.part_name(p)
+     }
+ }
+ 
+@@ -296,18 +298,22 @@
+ /// One item of the `animation-*` lists: change the animation it has, or begin one.
+ priv fn animation_item(mut h: Host, node: base.NodeId, pseudo: css.Pseudo, id: u32, i: u64, name: str, old: Option<u32>) -> Option<u32> {
+     let timeline = nth(h.view.styles, id, css.prop.ANIMATION_TIMELINE, i)
+-    let scroll = anonymous_scroll(h, node, timeline)
++    let scroll = if timeline == "auto" || timeline == "none" { Option<ScrollSource>.None } else { css_timeline(mut h, node, pseudo, i, timeline) }
+     if timeline != "auto" && timeline != "none" && scroll.is_none() { return .None }
+     let ease = nth(h.view.styles, id, css.prop.ANIMATION_TIMING_FUNCTION, i)
+     let how = nth(h.view.styles, id, css.prop.ANIMATION_COMPOSITION, i)
+     let rule = h.view.css.keyframes(name)
+     let .Some(r) = rule else { return .None }
+     let keys = css_frames(r, css.ease_named(ease))
+-    let d = nth(h.view.styles, id, css.prop.ANIMATION_DURATION, i)
++    let d = ms_of(nth(h.view.styles, id, css.prop.ANIMATION_DURATION, i))
++    // Along a scroller only the parts have a meaning, not the seconds. Styles say 0s also where nobody wrote a duration,
++    // and then the animation takes all of the way.
++    let whole = scroll.is_some() && d == 0.0
+     let count = nth(h.view.styles, id, css.prop.ANIMATION_ITERATION_COUNT, i)
+     let e = Effect {
+         target: node, pseudo, pseudo_text: pseudo_text(pseudo), keys: move keys, composite: composite_of(how)
+-        delay: ms_of(nth(h.view.styles, id, css.prop.ANIMATION_DELAY, i)), duration: .Some(if scroll.is_some() { 100.0 } else if d == "auto" { 0.0 } else { ms_of(d) })
++        delay: if whole { 0.0 } else { ms_of(nth(h.view.styles, id, css.prop.ANIMATION_DELAY, i)) }
++        duration: .Some(if whole { 100.0 } else { d })
+         iterations: if count == "infinite" { std.f64.INFINITY } else { std.num.parse_f64(count) ?? 1.0 }
+         direction: PlaybackDirection.parse(nth(h.view.styles, id, css.prop.ANIMATION_DIRECTION, i)) ?? PlaybackDirection.Normal
+         fill: FillMode.parse(nth(h.view.styles, id, css.prop.ANIMATION_FILL_MODE, i)) ?? FillMode.None
+@@ -328,6 +334,7 @@
+                 h.cssom.effects[at].fill = e.fill
+             }
+             h.cssom.motion_dirty = true
++            restage(mut h)
+         }
+         if !h.cssom.anims[a].ruled {
+             let state = play_state(h, a)
+@@ -343,6 +350,8 @@
+     if paused { anim_pause(mut h, a) catch { AnimError { .. } => {} } } else { anim_play(mut h, a, true) catch { AnimError { .. } => {} } }
+     .Some(a)
+ }
++/// Whether an animation is of the browser's own style, such as that of a bar without a value: pages don't hear of it.
++priv fn own_motion(name: str) -> bool { name.starts_with("-lood-") }
+ pub fn composite_of(t: str) -> u8 { if t == "add" { 1 } else if t == "accumulate" { 2 } else { 0 } }
+ /// The frames of an `@keyframes` rule by offset. A frame's own `animation-timing-function` and
+ /// `animation-composition` are its easing and composite, not values.
+@@ -442,7 +451,12 @@
+         let transition = false
+         match rt.host.cssom.anims[m.anim].kind {
+             .Script => continue
+-            .Css { name, node, pseudo: q } => { what = name.clone(); target = node; pseudo = q }
++            .Css { name, node, pseudo: q } => {
++                if own_motion(name) { continue }
++                what = name.clone()
++                target = node
++                pseudo = q
++            }
+             .Transition { prop, node, pseudo: q } => { what = css.prop_name(prop); target = node; pseudo = q; transition = true }
+         }
+         let where = pseudo_text(pseudo) ?? ""
+--- a/engine/web/anim_model.blood
++++ b/engine/web/anim_model.blood
+@@ -84,6 +84,19 @@
+     pub ended: bool = false
+     pub obj: Handle = NO_HANDLE
+     pub keep: Option<js.Root> = .None
++    /// It was under way when styles were last sampled.
++    pub going: bool = false
++    /// Where it can be seen, whatever the time (anim_sight.blood), if that was found out: the box in the document shown
++    /// that changes, 0 for maybe everything, and its area on the page, or in the window when it is `fixed` there.
++    pub placed: bool = false
++    pub box: u32 = 0
++    pub area: base.Rect = base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
++    pub fixed: bool = false
++    /// An observer looks at something in it.
++    pub watched: bool = false
++    /// It sets a variable, and so what it does is unknown.
++    pub vague: bool = false
++    pub asleep: bool = false
+ }
+ /// Something script objects have to hear of, kept until a script can.
+ @derive(Copy)
+@@ -172,6 +185,8 @@
+ }
+ pub fn current_time(h: Host, a: u32) -> Option<f64> {
+     if h.cssom.anims[a].scroll.is_some() && h.cssom.anims[a].pending is .Play { return timeline_time(h, a) }
++    // One that had ended goes on as soon as the page is scrolled back.
++    if h.cssom.anims[a].scroll.is_some() && h.cssom.anims[a].kind is .Css { .. } && h.cssom.anims[a].start.is_some() { return raw_time(h, a) }
+     if h.cssom.anims[a].hold is .Some(t) { return .Some(t) }
+     raw_time(h, a)
+ }
+@@ -413,6 +428,7 @@
+         h.cssom.anims_of.insert((doc, node.ix), move mine)
+     }
+     h.cssom.anims.push(Anim { doc, kind: move kind, effect, seq })
++    restage(mut h)
+     if effect != NO_SLOT { h.cssom.effects[effect].anim = id }
+     id
+ }
+@@ -503,6 +519,13 @@
+     for k in e.keys { out.push(css.AnimFrame { offset: k.at, ease: k.easing.clone(), composite: k.composite ?? e.composite, decls: k.decls.clone() }) }
+     out
+ }
++/// A keyframe may name a picture or a font that has to be fetched.
++priv fn names_files(e: Effect) -> bool {
++    for k in e.keys { for d in k.decls.items {
++        if d.id == 0 || d.id is css.prop.BACKGROUND_IMAGE | css.prop.MASK_IMAGE | css.prop.BORDER_IMAGE_SOURCE | css.prop.LIST_STYLE_IMAGE | css.prop.CONTENT | css.prop.FONT_FAMILY | css.prop.FONT_WEIGHT | css.prop.FONT_STYLE | css.prop.FONT_STRETCH { return true }
++    } }
++    false
++}
+ /// Bring animated styles up to the clock. The caller has made styles for the document itself.
+ pub fn sample_motion(mut h: Host) {
+     if h.cssom.motion_dirty {
+@@ -511,19 +534,33 @@
+     }
+     let doc = h.at
+     let edition = h.cssom.motion_edition
++    let scrolls = scroll_stand(h)
++    // Those out of sight keep the style they have until they come near, or a script looks.
++    let dozing = h.cssom.dozing && h.cssom.napping && h.cssom.motion is .Run && h.cssom.committing == NO_SLOT
+     // The same effects at the same point give the same style: waiting, paused and filled ones.
+     let steady = false
+     if h.cssom.sampled.get_view(doc) is .Some(last) {
+-        if last.edition == edition && last.clock == h.cssom.clock { return }
++        if last.edition == edition && last.clock == h.cssom.clock && (!last.behind || dozing && last.naps == h.cssom.naps) { return }
+         steady = last.edition == edition
+     }
+     let old: Map<(u32, css.Pseudo), Vec<(u32, f64, f64, bool)>> = Map.new()
+     if steady && move h.cssom.sampled.remove(doc) is .Some(last) { old = move last.points }
+     let live: Vec<u32> = []
++    // By element: under way before, and left as it is.
++    let before: Set<(u32, css.Pseudo)> = Set.new()
++    let left: Set<(u32, css.Pseudo)> = Set.new()
+     for i in 0..h.cssom.anims.len().to_u32() {
+         let x: view Anim = h.cssom.anims[i]
+-        if x.doc == doc && x.effect != NO_SLOT && x.replaced != 1 && h.cssom.effects[x.effect].target.is_some() { live.push(i) }
++        if x.doc == doc && x.effect != NO_SLOT && x.replaced != 1 && h.cssom.effects[x.effect].target.is_some() {
++            live.push(i)
++            let key = (h.cssom.effects[x.effect].target.ix, h.cssom.effects[x.effect].pseudo)
++            let goes = moves_now(h, i)
++            if x.going { let _ = before.insert(key) }
++            if dozing && goes && x.asleep { let _ = left.insert(key) }
++            h.cssom.anims[i].going = goes
++        }
+     }
++    if !left.is_empty() { live.retain { i => !left.contains((h.cssom.effects[h.cssom.anims[i].effect].target.ix, h.cssom.effects[h.cssom.anims[i].effect].pseudo)) } }
+     let place = places(h, live.len())
+     live.sort_by { a, b => anim_before(h, a, b, place) }
+     let only = h.cssom.committing
+@@ -539,40 +576,50 @@
+         }
+         live = move kept
+     }
+-    let made: Map<(u32, css.Pseudo), Vec<css.AnimSample>> = Map.new()
++    let made: Map<(u32, css.Pseudo), Vec<(u32, Computed)>> = Map.new()
+     let order: Vec<(u32, css.Pseudo)> = []
+     let points: Map<(u32, css.Pseudo), Vec<(u32, f64, f64, bool)>> = Map.new()
+     for a in live {
+         let e: view Effect = h.cssom.effects[h.cssom.anims[a].effect]
+-        let c = if a == only {
++        let c = if a == only || ends_with_scroll(h, a) {
+             let filled: Effect = e.to_owned()
+             filled.fill = .Both
+             compute_timing(filled, current_time(h, a), h.cssom.anims[a].rate < 0.0)
+         } else { compute_timing(e, shown_time(h, a), h.cssom.anims[a].rate < 0.0) }
+         let .Some(p) = c.progress else { continue }
+         let key = (e.target.ix, e.pseudo)
+-        let s = css.AnimSample { frames: frames_of(e), progress: p, iteration: c.iteration ?? 0.0, accumulate: e.accumulate, before: c.before, transition: h.cssom.anims[a].kind is .Transition { .. } && !h.cssom.anims[a].loose }
+         if !made.contains(key) { order.push(key) }
+         points.push_entry(key, (a, p, c.iteration ?? 0.0, c.before))
+-        made.push_entry(key, move s)
++        made.push_entry(key, (a, c))
+     }
+     let touched: Vec<base.NodeId> = []
+-    for k in h.cssom.moving { if k.0 == doc && !made.contains((k.1, k.2)) {
++    // Nothing happened but that time went on for what was under way, and no new picture or font has a name now.
++    let goes_on = steady
++    let quiet = true
++    for k in h.cssom.moving { if k.0 == doc && !made.contains((k.1, k.2)) && !left.contains((k.1, k.2)) {
+         touched.push(base.NodeId { ix: k.1 })
+         h.view.css.set_samples(base.NodeId { ix: k.1 }, k.2, [])
++        if !before.contains((k.1, k.2)) { goes_on = false }
++        quiet = false
+     } }
+-    h.cssom.moving.retain { k => k.0 != doc }
++    h.cssom.moving.retain { k => k.0 != doc || left.contains((k.1, k.2)) }
+     for k in order {
+         if steady && points.get_view(k) is .Some(x) && old.get_view(k) is .Some(y) && x == y {
+             h.cssom.moving.push((doc, k.0, k.1))
+             continue
+         }
+-        let list = made.remove(k) ?? []
++        let list: Vec<css.AnimSample> = []
++        for m in made.remove(k) ?? [] {
++            let e: view Effect = h.cssom.effects[h.cssom.anims[m.0].effect]
++            if names_files(e) { quiet = false }
++            list.push(css.AnimSample { frames: frames_of(e), progress: m.1.progress ?? 0.0, iteration: m.1.iteration ?? 0.0, accumulate: e.accumulate, before: m.1.before, transition: h.cssom.anims[m.0].kind is .Transition { .. } && !h.cssom.anims[m.0].loose })
++        }
++        if !before.contains(k) { goes_on = false }
+         h.view.css.set_samples(base.NodeId { ix: k.0 }, k.1, move list)
+         touched.push(base.NodeId { ix: k.0 })
+         h.cssom.moving.push((doc, k.0, k.1))
+     }
+-    h.cssom.sampled.insert(doc, Sampled { clock: h.cssom.clock, edition, points: move points })
++    h.cssom.sampled.insert(doc, Sampled { clock: h.cssom.clock, edition, points: move points, behind: !left.is_empty(), naps: h.cssom.naps, scrolls })
+     if touched.is_empty() { return }
+     let can_patch = h.o.layout_mode is .Demand | .Batch && !h.view.layout_dirty &&
+         h.view.layout_fonts == h.db.version && h.view.styles.size_parents.is_empty()
+@@ -582,8 +629,12 @@
+     let started = if h.o.timings { now() } else { 0 }
+     h.view.css.restyle_nodes(mut h.doc, mut h.view.styles, touched)
+     if h.o.timings { note_pass(mut h,(now()-started)/1000) }
++    let pass = h.view.style_pass
+     h.view.style_pass += 1
+-    h.view.layout_dirty = !can_patch || h.view.styles.epoch != epoch || h.view.tree.version != h.doc.version || !rebind(mut h, was, pseudos)
++    if quiet && h.view.style_images_at == pass { h.view.style_images_at = h.view.style_pass }
++    if quiet && h.view.svg_fonts_at[1] == pass { h.view.svg_fonts_at[1] = h.view.style_pass }
++    h.view.layout_dirty = !can_patch || h.view.styles.epoch != epoch || h.view.tree.version != h.doc.version || !rebind(mut h, was, pseudos, true)
++    if goes_on && !h.view.layout_dirty { h.view.motions += 1 }
+     if !h.view.layout_dirty && h.o.check_layout { check_pass(h,true) }
+ }
+ /// Local time of an animation, or where a picture asks to see it.
+--- a/engine/web/anim_scroll.blood
++++ b/engine/web/anim_scroll.blood
+@@ -8,6 +8,27 @@
+     pub axis: ScrollAxis
+     /// For scroll(nearest), find the ancestor again after reparenting.
+     pub nearest: bool = false
++    /// A view timeline: how far `source` has come through the nearest scroller.
++    pub view: bool = false
++    /// The insets of that scroller's port as percentages and pixels, or its `scroll-padding`.
++    pub inset_from: f64 = 0.0
++    pub inset_from_px: f64 = 0.0
++    pub inset_to: f64 = 0.0
++    pub inset_to_px: f64 = 0.0
++    pub padded_from: bool = true
++    pub padded_to: bool = true
++    /// The part of the timeline that `animation-range` asks for: of which named range, how much of it, and pixels.
++    pub from_range: u8 = 0
++    pub from: f64 = 0.0
++    pub from_px: f64 = 0.0
++    pub to_range: u8 = 0
++    pub to: f64 = 100.0
++    pub to_px: f64 = 0.0
++    /// The same where it takes `min()`, `max()` or `clamp()`, which only the length of the range decides.
++    pub from_sum: base.Atom = base.NO_ATOM
++    pub to_sum: base.Atom = base.NO_ATOM
++    /// CSS knows the timeline by this name. It is looked up after each style pass.
++    pub name: base.Atom = base.NO_ATOM
+ }
+ 
+ priv fn scroll_source(h: Host, spec: ScrollSource) -> base.NodeId {
+@@ -33,12 +54,14 @@
+     let vertical = id != css.NO_STYLE && !(h.view.styles.texts[h.view.styles.pool[id].text].writing_mode is .HorizontalTb)
+     let x = spec.axis is .X || spec.axis is .Block && vertical || spec.axis is .Inline && !vertical
+     let range = if x { all.w - port.w } else { all.h - port.h }
++    let offset = (if x { pos.x } else { pos.y }).abs().to_f64()
++    if spec.view { return view_progress(h, spec, n, s, x, port, offset) }
+     if !(range > 0.0) { return .None }
+-    let offset = if x { pos.x } else { pos.y }
+-    .Some(std.num.clamp(offset.abs().to_f64() / range.to_f64(), 0.0, 1.0))
++    .Some(progress_between(h, spec, (0.0, range.to_f64()), (0.0, range.to_f64()), offset))
+ }
+ 
+ priv fn anonymous_scroll(h: Host, n: base.NodeId, text: str) -> Option<ScrollSource> {
++    if text.starts_with("view(") && text.ends_with(")") { return view_of(n, text[5..text.len()-1]) }
+     if !text.starts_with("scroll(") || !text.ends_with(")") { return .None }
+     let spec = ScrollSource { source: n, nearest: true, axis: .Block }
+     let args = base.own(text[7..text.len()-1])
+--- a/engine/web/anim_sight.blood
++++ b/engine/web/anim_sight.blood
+@@ -0,0 +1,424 @@
++/// Animations that nobody can see. Most of a page is outside the window, and what turns, slides or pulses out there
++/// needs no new styles, layout or pictures, only the right ones when it comes near or a script asks. Added by lood.
++namespace web
++
++/// Things this near to the window are taken to be in it, in CSS px.
++const SIGHT_MARGIN: f32 = 64.0
++
++/// The keyframes, target or timing of an effect were changed, or it is new: where it goes isn't known any more.
++pub fn restage(mut h: Host) {
++    h.cssom.staged_for = 0
++    if h.cssom.napping { h.cssom.napping = false; h.cssom.naps += 1 }
++}
++
++/// What animating a property can do to where things are.
++@derive(Copy, Eq)
++enum Effectual { Paint, Fade, Ink, Move, Size, Shift, Any }
++
++fn effectual(p: u16) -> Effectual {
++    match p {
++        css.prop.OPACITY | css.prop.VISIBILITY => .Fade
++        css.prop.COLOR | css.prop.BACKGROUND_COLOR | css.prop.BORDER_TOP_COLOR | css.prop.BORDER_RIGHT_COLOR | css.prop.BORDER_BOTTOM_COLOR | css.prop.BORDER_LEFT_COLOR
++            | css.prop.BORDER_TOP_LEFT_RADIUS | css.prop.BORDER_TOP_RIGHT_RADIUS | css.prop.BORDER_BOTTOM_RIGHT_RADIUS | css.prop.BORDER_BOTTOM_LEFT_RADIUS
++            | css.prop.OUTLINE_COLOR | css.prop.TEXT_DECORATION_COLOR | css.prop.BACKDROP_FILTER
++            | css.prop.BACKGROUND_IMAGE | css.prop.BACKGROUND_POSITION_X | css.prop.BACKGROUND_POSITION_Y | css.prop.BACKGROUND_SIZE
++            | css.prop.BACKGROUND_ATTACHMENT | css.prop.BACKGROUND_REPEAT | css.prop.BACKGROUND_ORIGIN | css.prop.BACKGROUND_CLIP | css.prop.BACKGROUND_BLEND_MODE
++            | css.prop.BORDER_IMAGE_SOURCE | css.prop.BORDER_IMAGE_SLICE | css.prop.BORDER_IMAGE_WIDTH | css.prop.BORDER_IMAGE_REPEAT
++            | css.prop.CLIP_PATH | css.prop.MASK_IMAGE | css.prop.MASK_POSITION | css.prop.MASK_SIZE | css.prop.OBJECT_POSITION
++            | css.prop.STOP_COLOR | css.prop.STOP_OPACITY | css.prop.CARET_COLOR | css.prop.ACCENT_COLOR
++            | css.prop.FILL | css.prop.FILL_OPACITY | css.prop.STROKE | css.prop.STROKE_OPACITY | css.prop.STROKE_DASHARRAY | css.prop.STROKE_DASHOFFSET => .Paint
++        css.prop.BOX_SHADOW | css.prop.TEXT_SHADOW | css.prop.FILTER | css.prop.OUTLINE_WIDTH | css.prop.OUTLINE_OFFSET | css.prop.OUTLINE_STYLE
++            | css.prop.TEXT_UNDERLINE_OFFSET | css.prop.TEXT_DECORATION_THICKNESS | css.prop.BORDER_IMAGE_OUTSET => .Ink
++        css.prop.TRANSFORM | css.prop.TRANSLATE | css.prop.ROTATE | css.prop.SCALE => .Move
++        css.prop.WIDTH | css.prop.HEIGHT | css.prop.MIN_WIDTH | css.prop.MIN_HEIGHT | css.prop.MAX_WIDTH | css.prop.MAX_HEIGHT
++            | css.prop.PADDING_TOP | css.prop.PADDING_RIGHT | css.prop.PADDING_BOTTOM | css.prop.PADDING_LEFT
++            | css.prop.BORDER_TOP_WIDTH | css.prop.BORDER_RIGHT_WIDTH | css.prop.BORDER_BOTTOM_WIDTH | css.prop.BORDER_LEFT_WIDTH
++            | css.prop.BORDER_TOP_STYLE | css.prop.BORDER_RIGHT_STYLE | css.prop.BORDER_BOTTOM_STYLE | css.prop.BORDER_LEFT_STYLE
++            | css.prop.LEFT | css.prop.RIGHT | css.prop.MARGIN_LEFT | css.prop.MARGIN_RIGHT | css.prop.LETTER_SPACING | css.prop.WORD_SPACING
++            | css.prop.FONT_SIZE | css.prop.LINE_HEIGHT | css.prop.ROW_GAP | css.prop.COLUMN_GAP | css.prop.FLEX_GROW | css.prop.FLEX_BASIS => .Size
++        css.prop.TOP | css.prop.BOTTOM | css.prop.MARGIN_TOP | css.prop.MARGIN_BOTTOM => .Shift
++        _ => .Any
++    }
++}
++
++/// How far one of `translate`, `rotate`, `scale` and `transform` goes, over all its keyframes.
++@derive(Copy)
++struct Way {
++    x0: f32 = 0.0
++    x1: f32 = 0.0
++    y0: f32 = 0.0
++    y1: f32 = 0.0
++    scale: f32 = 1.0
++    turns: bool = false
++    away: f32 = 0.0
++    /// In depth: nobody can say.
++    lost: bool = false
++}
++
++fn go_along(st: css.Styles, mut w: Way, ops: Vec<css.TransformOp>, wide: f32, high: f32) {
++    let (x, y, away) = (0.0f32, 0.0f32, 0.0f32)
++    let scale: f32 = 1.0
++    let (moves, scales) = (0u32, 0u32)
++    for op in ops {
++        match op {
++            .Translate(a, b) => {
++                let dx = st.resolve(a, wide)
++                let dy = st.resolve(b, high)
++                x += dx
++                y += dy
++                away += std.f32.hypot(dx, dy)
++                moves += 1
++                if scale != 1.0 { w.turns = true }
++            }
++            .Scale(a, b) => {
++                scale *= std.f32.max(std.f32.max(a.abs(), b.abs()), 1.0)
++                scales += 1
++                if a < 0.0 || b < 0.0 { w.turns = true }
++            }
++            .Rotate(_) => w.turns = true
++            _ => {
++                let m = css.transform_matrix(st, [op.clone()], wide, high)
++                if op is .Matrix3d(q) {
++                    if q[3] != 0.0 || q[7] != 0.0 || q[11] != 0.0 || q[15] != 1.0 { w.lost = true }
++                    away += q[2].abs() + q[6].abs() + q[14].abs()
++                }
++                scale *= std.f32.max(std.f32.sqrt(m.a * m.a + m.b * m.b + m.c * m.c + m.d * m.d), 1.0)
++                away += std.f32.hypot(m.e, m.f)
++                moves += 1
++                scales += 1
++                w.turns = true
++            }
++        }
++    }
++    // Lists are mixed one by one, so what is between two of them may have the most of each.
++    if scales > 1 { scale *= scale }
++    if moves > 1 { away *= 2.0 }
++    w.x0 = std.f32.min(w.x0, x)
++    w.x1 = std.f32.max(w.x1, x)
++    w.y0 = std.f32.min(w.y0, y)
++    w.y1 = std.f32.max(w.y1, y)
++    w.scale = std.f32.max(w.scale, scale)
++    w.away = std.f32.max(w.away, away * scale)
++}
++
++/// All pixels in a value together: no shadow or blur goes further than three times that.
++fn pixels_in(v: css.Val, depth: u32 = 0) -> f32 {
++    if depth > 8 { return 0.0 }
++    let sum: f32 = 0.0
++    match v {
++        .Dim { v: x, .. } => return x.to_f32().abs()
++        .Url(_) | .Calc(_) => return 1024.0
++        .Seq(xs) => for x in xs { sum += pixels_in(x, depth + 1) }
++        .Commas(xs) => for x in xs { sum = std.f32.max(sum, pixels_in(x, depth + 1)) }
++        .Fn { args, .. } => for x in args { sum += pixels_in(x, depth + 1) }
++        _ => {}
++    }
++    sum
++}
++
++/// By how much of the way an easing goes past its ends.
++fn past_ends(e: css.Easing) -> f64 {
++    let most: f64 = 0.0
++    for i in 0..=32 {
++        let y = e.at(i.to_f64() / 32.0, false)
++        most = std.num.max(most, std.num.max(y - 1.0, 0.0 - y))
++    }
++    most
++}
++
++/// The box that shows a target, whether it is that of the target itself, and `layout.NONE` when it isn't rendered.
++/// `used`: ids that something in an SVG refers to.
++fn stage_of(h: Host, n: base.NodeId, pseudo: css.Pseudo, used: Set<str>) -> (u32, bool) {
++    if n.is_none() || n.ix >= h.doc.nodes.len() || pseudo is .Backdrop { return (0, false) }
++    let at = n
++    while at.is_some() && h.doc.at(at).ns is .Svg {
++        if html_tag_any(h.doc, at) is "defs" | "symbol" | "clipPath" | "mask" | "pattern" | "marker" | "linearGradient" | "radialGradient" | "filter" { return (0, false) }
++        if h.doc.attr(at, base.atom.ID) is .Some(id) && used.contains(base.own(id)) { return (0, false) }
++        at = h.doc.at(at).parent
++    }
++    if hidden(h, n) { return (layout.NONE, false) }
++    let b = pseudo_box(h, n, pseudo)
++    if b != layout.NONE { return (b, true) }
++    (box_around(h, n), false)
++}
++fn html_tag_any(d: dom.Document, n: base.NodeId) -> str { base.own(d.atoms.text(d.at(n).name)) }
++
++fn used_ids(d: dom.Document) -> Set<str> {
++    let out: Set<str> = Set.new()
++    for i in 0..d.nodes.len() {
++        if !(d.nodes[i].kind is .Element) || !(d.nodes[i].ns is .Svg) || d.nodes[i].name == base.atom.A { continue }
++        for a in d.nodes[i].attrs { if d.atoms.text(a.name) is "href" | "xlink:href" && a.value.starts_with("#") { let _ = out.insert(base.own(a.value[1..])) } }
++    }
++    out
++}
++
++/// What the effects of one element do to box `b`. `own`: that is the element's.
++fn sweep_of(mut h: Host, n: base.NodeId, pseudo: css.Pseudo, list: Vec<u32>, b: u32, own: bool) -> paint.Sweep {
++    let w = paint.Sweep { box: b }
++    let everything = paint.Sweep { box: 0 }
++    if b == 0 || b == layout.NONE { return w }
++    let id = h.view.styles.bases.lookup((n.ix, pseudo)) ?? css.style_id(h.view.styles, n, pseudo)
++    if id >= h.view.styles.pool.len() { return everything }
++    let root = css.style_id(h.view.styles, root_element(h.doc), .None)
++    let rem = if root < h.view.styles.pool.len() { h.view.styles.texts[h.view.styles.pool[root].text].size.to_f64() } else { 16.0 }
++    let movers = [css.prop.TRANSLATE, css.prop.ROTATE, css.prop.SCALE, css.prop.TRANSFORM]
++    let ways: [Way; 4] = [Way {}; 4]
++    let wide = h.view.tree.boxes[b].w
++    let high = h.view.tree.boxes[b].h
++    let past: f64 = 0.0
++    for a in list {
++        let e = h.cssom.anims[a].effect
++        // The way is counted from one keyframe to the next, but the easing of the whole goes over all of them.
++        let gap: f64 = 1.0
++        let last: f64 = 0.0
++        let over: f64 = 0.0
++        for k in h.cssom.effects[e].keys {
++            if k.at - last > 0.0 { gap = std.num.min(gap, k.at - last) }
++            last = k.at
++            over = std.num.max(over, past_ends(k.easing))
++        }
++        if last < 1.0 { gap = std.num.min(gap, 1.0 - last) }
++        let whole = past_ends(h.cssom.effects[e].easing) / gap
++        past = std.num.max(past, whole + over * (1.0 + whole))
++        for i in 0..h.cssom.effects[e].keys.len() {
++            let values = css.frame_values(h.view.css, h.doc, n, h.view.styles, id, h.cssom.effects[e].keys[i].decls, rem)
++            let adds = h.cssom.effects[e].accumulate || (h.cssom.effects[e].keys[i].composite ?? h.cssom.effects[e].composite) != 0
++            for x in values {
++                match effectual(x.0) {
++                    .Paint => {}
++                    .Fade => w.fades = true
++                    .Ink => {
++                        if adds { return everything }
++                        w.grows = std.f32.max(w.grows, pixels_in(x.1) * 3.0)
++                    }
++                    .Move => {
++                        if adds { return everything }
++                        w.moves = true
++                        let ops = css.transform_ops(mut h.view.styles, x.0, x.1)
++                        for j in 0..4 { if movers[j] == x.0 { let one = ways[j]; go_along(h.view.styles, mut one, ops, wide, high); ways[j] = one } }
++                    }
++                    .Size => w.resizes = true
++                    // Up as well as down, but no further than the pixels say.
++                    .Shift => {
++                        w.resizes = true
++                        match x.1 {
++                            .Dim { v, u } if u is .Px || v == 0.0 => w.rises = std.f32.max(w.rises, v.to_f32().abs())
++                            .Num(v) if v == 0.0 => {}
++                            .Kw(css.kw.AUTO) => {}
++                            _ => return everything
++                        }
++                    }
++                    .Any => return everything
++                }
++            }
++        }
++    }
++    // Things in an SVG are drawn inside its box and nowhere else.
++    if !own { return if w.resizes { everything } else { paint.Sweep { box: b } } }
++    if past > 4.0 { return everything }
++    w.grows *= 1.0 + past.to_f32() * 2.0
++    w.rises *= 2.0 + past.to_f32() * 2.0
++    if !w.moves { return w }
++    for j in 0..4 {
++        let ops = css.transform_ops(mut h.view.styles, movers[j], css.computed_value(h.view.styles, id, movers[j]))
++        let one = ways[j]
++        go_along(h.view.styles, mut one, ops, wide, high)
++        ways[j] = one
++    }
++    for j in 0..4 {
++        let k = ways[j]
++        if k.lost { return everything }
++        w.left -= k.x0
++        w.right += k.x1
++        w.up -= k.y0
++        w.down += k.y1
++        w.away += k.away * w.scale
++        w.scale *= k.scale
++        w.turns = w.turns || k.turns
++    }
++    // `scale` comes before the way that `transform` goes.
++    if ways[2].scale != 1.0 && (ways[3].x0 != ways[3].x1 || ways[3].y0 != ways[3].y1) { w.turns = true }
++    if past > 0.0 {
++        let by = past.to_f32()
++        let (x, y) = ((w.left + w.right) * by, (w.up + w.down) * by)
++        w.left += x
++        w.right += x
++        w.up += y
++        w.down += y
++        w.away *= 1.0 + by * 2.0
++        if w.scale != 1.0 { w.scale *= 1.0 + by * 2.0; w.turns = true }
++    }
++    w
++}
++
++/// What of the effects of an element geometry observers could notice.
++fn told_apart(e: Effect) -> Effectual {
++    let most = Effectual.Paint
++    for k in e.keys { for d in k.decls.items {
++        match if d.id == 0 { Effectual.Any } else { effectual(d.id) } {
++            .Move => if most is .Paint { most = .Move }
++            .Size | .Shift | .Any => return .Any
++            _ => {}
++        }
++    } }
++    most
++}
++
++fn sets_variable(e: Effect) -> bool {
++    for k in e.keys { for d in k.decls.items { if d.id == 0 { return true } } }
++    false
++}
++
++/// Could the observers of its document see what this effect does? A fade or a colour none of them can, and that
++/// something moves only those that look at it, or at something inside.
++fn moves_watched(h: Host, doc: u32, e: Effect) -> bool {
++    match told_apart(e) {
++        .Paint => false
++        .Move => frame_view(h, doc).watched_at[1] != h.cssom.watch_edits || frame_view(h, doc).watched_over.contains(e.target.ix)
++        _ => true
++    }
++}
++
++/// The box of the frame in the current document that document `doc` is in, `layout.NONE` when it is in none.
++fn frame_box(h: Host, doc: u32) -> u32 {
++    let at = doc
++    for _i in 0..MAX_FRAME_DEPTH {
++        let v = frame_view(h, at)
++        if v.parent == NO_SLOT { return layout.NONE }
++        if v.parent == h.at { return if v.owner.ix < h.view.tree.of_node.len() { h.view.tree.of_node[v.owner.ix] } else { layout.NONE } }
++        at = v.parent
++    }
++    0
++}
++
++/// Whether `b` stays where it is in the window, or `.None` when that depends on how far the page is scrolled, or isn't
++/// so for all that is in it.
++fn holds_still(h: Host, b: u32) -> Option<bool> {
++    if h.view.tree.pins.is_empty() || b == layout.NONE { return .Some(false) }
++    let at = b
++    let fixed = false
++    while at != layout.NONE {
++        for p in h.view.tree.pins { if p.box == at { if !p.fixed { return .None }; fixed = true } }
++        at = h.view.tree.boxes[at].parent
++    }
++    if fixed { return .Some(true) }
++    for p in h.view.tree.pins {
++        at = p.box
++        while at != layout.NONE { if at == b { return .None }; at = h.view.tree.boxes[at].parent }
++    }
++    .Some(false)
++}
++
++/// Find out which running animations can't be seen in `view`, the part of the current document that shows: they sleep.
++/// `content`: a number that changes when the page does. True when one woke up and styles have to be made again.
++/// Needs a fresh layout.
++pub fn Host.stage(mut h: Host, content: u64, view: base.Rect) -> bool {
++    let (some, known) = (false, h.cssom.staged_for == content)
++    for a in 0..h.cssom.anims.len().to_u32() { if moves_now(h, a) { some = true; known = known && h.cssom.anims[a].placed } }
++    if some && !known { survey(mut h, content) }
++    let napped = h.cssom.napping
++    let (dx, dy) = (view.x - h.cssom.staged_at.x, view.y - h.cssom.staged_at.y)
++    let woke = false
++    h.cssom.napping = false
++    h.cssom.lively = false
++    for a in 0..h.cssom.anims.len().to_u32() {
++        let slept = napped && h.cssom.anims[a].asleep
++        h.cssom.anims[a].asleep = false
++        if !moves_now(h, a) { continue }
++        let x: view Anim = h.cssom.anims[a]
++        let r = if x.fixed { x.area.offset(dx, dy) } else { x.area }
++        let near = !r.is_empty() && r.x < view.right() + SIGHT_MARGIN && r.right() > view.x - SIGHT_MARGIN && r.y < view.bottom() + SIGHT_MARGIN && r.bottom() > view.y - SIGHT_MARGIN
++        // What isn't known to come into view is looked at only while it is there: `picture` knows.
++        if near { if !x.vague { h.cssom.lively = true } }
++        else if !x.watched { h.cssom.anims[a].asleep = true; h.cssom.napping = true; continue }
++        if slept { woke = true }
++    }
++    // It shows as it is now, not as it was when it fell asleep.
++    if woke { h.cssom.naps += 1; tick(mut h, true) }
++    woke
++}
++
++/// Work out where each running animation can be seen.
++fn survey(mut h: Host, content: u64) {
++    tree_for_picture(mut h)
++    // All of one element count together, also those that wait their turn or are held.
++    let groups: Map<(u32, u32, css.Pseudo), Vec<u32>> = Map.new()
++    let keys: Vec<(u32, u32, css.Pseudo)> = []
++    for a in 0..h.cssom.anims.len().to_u32() {
++        h.cssom.anims[a].placed = false
++        if !moves_now(h, a) { continue }
++        let e: view Effect = h.cssom.effects[h.cssom.anims[a].effect]
++        let key = (h.cssom.anims[a].doc, e.target.ix, e.pseudo)
++        if !groups.contains(key) { keys.push(key); groups.insert(key, []) }
++    }
++    for a in 0..h.cssom.anims.len().to_u32() {
++        let x: view Anim = h.cssom.anims[a]
++        if x.effect == NO_SLOT || x.replaced == 1 { continue }
++        let e: view Effect = h.cssom.effects[x.effect]
++        let key = (x.doc, e.target.ix, e.pseudo)
++        if groups.contains(key) { groups.push_entry(key, a) }
++    }
++    let used: Set<str> = Set.new()
++    for k in keys { if k.0 == h.at && k.1 < h.doc.nodes.len() && h.doc.nodes[k.1].ns is .Svg { used = used_ids(h.doc); break } }
++    let root = root_element(h.doc)
++    let body = h.doc.find(h.doc.root, base.atom.BODY)
++    let sweeps: Vec<paint.Sweep> = []
++    for k in keys {
++        let n = base.NodeId { ix: k.1 }
++        let list = groups.get(k) ?? []
++        let (b, own) = if k.0 != h.at { (frame_box(h, k.0), false) } else { stage_of(h, n, k.2, used) }
++        // The background of these is the background of everything.
++        if own && k.2 is .None && (n == root || n == body) { b = 0 }
++        let watched = false
++        if watches(h, k.0) { for a in list { if moves_watched(h, k.0, h.cssom.effects[h.cssom.anims[a].effect]) { watched = true } } }
++        let hold = holds_still(h, b)
++        // One that sticks to the window for a part of the way may be anywhere on it.
++        sweeps.push(if hold is .None { paint.Sweep { box: 0 } } else if k.0 != h.at { paint.Sweep { box: b } } else { sweep_of(mut h, n, k.2, list, b, own) })
++        for a in list { h.cssom.anims[a].box = b; h.cssom.anims[a].fixed = hold ?? false; h.cssom.anims[a].watched = watched }
++    }
++    h.paint_cache.scene_for(h.at, h.view.style_pass)
++    h.paint_cache.calm = true
++    let areas = paint.survey(mut h.paint_cache, h.view.tree, h.doc, h.view.styles, sweeps)
++    for i in 0..keys.len() {
++        let list = groups.get(keys[i]) ?? []
++        let vague = false
++        for a in list { if sets_variable(h.cssom.effects[h.cssom.anims[a].effect]) { vague = true } }
++        for a in list { h.cssom.anims[a].area = areas[i]; h.cssom.anims[a].placed = true; h.cssom.anims[a].vague = vague }
++    }
++    h.cssom.staged_for = content
++    h.cssom.staged_at = h.view.scroll
++}
++fn watches(h: Host, doc: u32) -> bool {
++    for w in h.cssom.watchers { if w.doc == doc { return true } }
++    false
++}
++
++/// Keep `View.watched_over` of the current document up to date: only what moves one of these moves what observers look
++/// at. And only a document's own tasks can ask its observers.
++pub fn note_watched(mut rt: js.Runtime) {
++    if rt.host.cssom.anims.is_empty() || !watched(rt.host) { return }
++    let now = [rt.host.doc.version, rt.host.cssom.watch_edits]
++    if rt.host.view.watched_at == now { return }
++    let nodes: Set<u32> = Set.new()
++    for w in rt.host.cssom.watchers {
++        if w.doc != rt.host.at || !(w.kind is .Intersection) { continue }
++        let o: view IntersectionObserver = rt.host.slots.intersection_observer.at[w.handle.ix]
++        for t in o.targets { climb(rt.host.doc, t.node, mut nodes) }
++        climb(rt.host.doc, o.root, mut nodes)
++    }
++    rt.host.view.watched_over = move nodes
++    rt.host.view.watched_at = now
++}
++fn climb(d: dom.Document, n: base.NodeId, mut nodes: Set<u32>) {
++    let at = n
++    while at.is_some() && at.ix < d.nodes.len() && nodes.insert(at.ix) { at = flat_parent(d, at) }
++}
++
++/// Styles that are made now are for the window, or for something else of the browser's: what sleeps may go on sleeping.
++pub fn Host.doze(mut h: Host, on: bool) { h.cssom.dozing = on }
++
++/// Something that moves by itself is in sight.
++pub fn Host.on_stage(h: Host) -> bool { h.cssom.lively }
++
++/// A number that changes when styles do, but not when that only was an animation going on.
++pub fn Host.restyles(h: Host) -> u64 { h.view.style_pass - h.view.motions }
+--- a/engine/web/anim_view.blood
++++ b/engine/web/anim_view.blood
+@@ -0,0 +1,277 @@
++/// Timelines that CSS ties to scrolling: `view()`, `scroll-timeline`, `view-timeline`, `timeline-scope`, and the parts of
++/// them that `animation-range` names.
++namespace web
++
++/// How far `at` is between two points: below 0 before the first, above 1 after the second. `whole` is the timeline from
++/// 0 to 100 %, `(from, to)` what the names of the range stand for.
++priv fn progress_between(h: Host, spec: ScrollSource, from: (f64, f64), to: (f64, f64), at: f64) -> f64 {
++    let a = from.0 + (if spec.from_sum == base.NO_ATOM { (from.1 - from.0) * spec.from / 100.0 + spec.from_px } else { reckon(h.doc.atoms.text(spec.from_sum), from.1 - from.0) })
++    let b = to.0 + (if spec.to_sum == base.NO_ATOM { (to.1 - to.0) * spec.to / 100.0 + spec.to_px } else { reckon(h.doc.atoms.text(spec.to_sum), to.1 - to.0) })
++    if b <= a { return if at < a { -1.0 } else { 2.0 } }
++    (at - a) / (b - a)
++}
++
++/// Offsets of scroller `n` at which the subject of a view timeline begins and ends to be somewhere, and so how far it is.
++priv fn view_progress(h: Host, spec: ScrollSource, n: base.NodeId, s: Scroller, x: bool, port: base.Size, offset: f64) -> Option<f64> {
++    let whole = (if x { port.w } else { port.h }).to_f64()
++    let sb = if s is .Viewport { 0 } else { h.view.tree.of_node[n.ix] }
++    if sb == layout.NONE || sb >= h.view.tree.boxes.len() { return .None }
++    let r = subject_rect(h, spec.source, sb)?
++    let corner = if s is .Viewport { h.view.scroll } else {
++        let b: view layout.LBox = h.view.tree.boxes[sb]
++        let p = h.view.tree.page_rect(sb)
++        base.Point { x: p.x + b.border.l, y: p.y + b.border.t }
++    }
++    let long = (if x { r.w } else { r.h }).to_f64()
++    let at = (if x { r.x - corner.x } else { r.y - corner.y }).to_f64()
++    // Content that runs over to the left is counted from the right.
++    let back = h.view.tree.boxes[sb].scroll_back & (if x { 1 } else { 2 }) != 0
++    if back { at = whole - at - long }
++    let start = at + offset
++    let pad = if spec.padded_from || spec.padded_to { scroll_padding(h, n, port) } else { base.Edges { t: 0.0, r: 0.0, b: 0.0, l: 0.0 } }
++    let (first, last) = if x && back { (pad.r, pad.l) } else if x { (pad.l, pad.r) } else if back { (pad.b, pad.t) } else { (pad.t, pad.b) }
++    let near = if spec.padded_from { first.to_f64() } else { whole * spec.inset_from / 100.0 + spec.inset_from_px }
++    let far = whole - (if spec.padded_to { last.to_f64() } else { whole * spec.inset_to / 100.0 + spec.inset_to_px })
++    .Some(progress_between(h, spec, named_range(spec.from_range, start, long, near, far), named_range(spec.to_range, start, long, near, far), offset))
++}
++/// Where a named range begins and ends for a box at `start` that is `long`, in a port from `near` to `far`.
++priv fn named_range(k: u8, start: f64, long: f64, near: f64, far: f64) -> (f64, f64) {
++    let (enters, inside, touches, leaves) = (start - far, start + long - far, start - near, start + long - near)
++    let (from, to) = (std.num.min(inside, touches), std.num.max(inside, touches))
++    match k {
++        2 => (from, to)
++        3 => (enters, from)
++        4 => (to, leaves)
++        5 => (enters, inside)
++        6 => (touches, leaves)
++        _ => (enters, leaves)
++    }
++}
++
++/// The box of `n` on the page, where it would be if nothing in scroller `port` were sticky.
++priv fn subject_rect(h: Host, n: base.NodeId, port: u32) -> Option<base.Rect> {
++    if n.ix >= h.view.tree.of_node.len() { return .None }
++    let b = h.view.tree.of_node[n.ix]
++    if b == layout.NONE { return .None }
++    let r = h.view.tree.page_rect(b)
++    let at = b
++    if h.view.tree.boxes[b].kind is .Inline {
++        let owner = line_owner(h, b)
++        if owner == layout.NONE { return .None }
++        let o = h.view.tree.page_rect(owner)
++        r = bounds_of(frag_rects(h, b, owner)).offset(o.x - h.view.tree.boxes[owner].scroll_x, o.y - h.view.tree.boxes[owner].scroll_y)
++        at = owner
++    }
++    while at != layout.NONE && at != port && !h.view.tree.pins.is_empty() {
++        for p in h.view.tree.pins {
++            if p.box == at && !p.fixed { r = r.offset(p.x - h.view.tree.boxes[at].x, p.y - h.view.tree.boxes[at].y) }
++        }
++        at = h.view.tree.boxes[at].origin
++    }
++    .Some(r)
++}
++
++// -- What CSS says --------------------------------------------------------------------------------------------
++
++/// Words at spaces outside parentheses.
++priv fn words_of(text: str) -> Vec<str> {
++    let out: Vec<str> = []
++    let deep: u32 = 0
++    let from: u64 = 0
++    for i in 0..text.len() {
++        let c = text.byte(i)
++        if c == '(' { deep += 1 } else if c == ')' && deep > 0 { deep -= 1 }
++        if c != ' ' || deep != 0 { continue }
++        if i > from { out.push(base.own(text[from..i])) }
++        from = i + 1
++    }
++    if text.len() > from { out.push(base.own(text[from..])) }
++    out
++}
++/// A computed length with a percentage in it, as percent and pixels.
++priv fn portion(text: str) -> (f64, f64) {
++    let t = if text.starts_with("calc(") && text.ends_with(")") { text[5..text.len() - 1] } else { text[..] }
++    let out: (f64, f64) = (0.0, 0.0)
++    let sign: f64 = 1.0
++    for w in words_of(t) {
++        if w == "-" { sign = -1.0 }
++        else if w.ends_with("%") { out.0 += sign * (std.num.parse_f64(w[0..w.len() - 1]) ?? 0.0) }
++        else if w.ends_with("px") { out.1 += sign * (std.num.parse_f64(w[0..w.len() - 2]) ?? 0.0) }
++        if w != "-" { sign = 1.0 }
++    }
++    out
++}
++/// A length in a range that is `whole` long, in pixels.
++priv fn reckon(text: str, whole: f64) -> f64 {
++    let sum: f64 = 0.0
++    let part: f64 = 0.0
++    let op: u8 = '+'
++    for w in words_of(text) {
++        if w == "+" || w == "-" || w == "*" || w == "/" { op = w.byte(0); continue }
++        let v = reckon_word(w, whole)
++        if op == '*' { part *= v } else if op == '/' { part /= v } else { sum += part; part = if op == '-' { 0.0 - v } else { v } }
++        op = '+'
++    }
++    sum + part
++}
++priv fn reckon_word(w: str, whole: f64) -> f64 {
++    let open = w.find("(") ?? w.len()
++    if open < w.len() && w.ends_with(")") {
++        let parts = [reckon(x, whole) for x in css.split_commas(base.own(w[open + 1..w.len() - 1]))]
++        if parts.is_empty() { return 0.0 }
++        if w.starts_with("clamp(") { return if parts.len() == 3 { std.num.max(parts[0], std.num.min(parts[1], parts[2])) } else { parts[0] } }
++        let out = parts[0]
++        for v in parts { if w.starts_with("min(") { out = std.num.min(out, v) } else if w.starts_with("max(") { out = std.num.max(out, v) } }
++        return out
++    }
++    if w.ends_with("%") { return whole * (std.num.parse_f64(w[0..w.len() - 1]) ?? 0.0) / 100.0 }
++    let n = if w.ends_with("px") { w[0..w.len() - 2] } else { w[..] }
++    std.num.parse_f64(n) ?? 0.0
++}
++/// What of an end of a range has to be measured each time.
++priv fn range_sum(mut h: Host, text: str) -> base.Atom {
++    let words = words_of(text)
++    if words.is_empty() { return base.NO_ATOM }
++    let w: view str = words[words.len() - 1]
++    if w.contains("min(") || w.contains("max(") || w.contains("clamp(") { h.doc.atoms.intern(w) } else { base.NO_ATOM }
++}
++/// `view()` with these arguments around element `n`.
++priv fn view_of(n: base.NodeId, args: str) -> Option<ScrollSource> {
++    let spec = ScrollSource { source: n, nearest: true, axis: .Block, view: true }
++    let insets: Vec<str> = []
++    for w in words_of(args) {
++        if ScrollAxis.parse(w) is .Some(x) { spec.axis = x } else { insets.push(w.clone()) }
++    }
++    set_insets(mut spec, insets)
++    .Some(spec)
++}
++priv fn set_insets(mut spec: ScrollSource, words: Vec<str>) {
++    if words.is_empty() { return }
++    let to = words.len() - 1
++    spec.padded_from = words[0] == "auto"
++    spec.padded_to = words[to] == "auto"
++    let (a, b) = (portion(words[0]), portion(words[to]))
++    spec.inset_from = a.0
++    spec.inset_from_px = a.1
++    spec.inset_to = b.0
++    spec.inset_to_px = b.1
++}
++/// Item `i` of a list property with its lengths computed.
++priv fn computed_item(h: Host, n: base.NodeId, pseudo: css.Pseudo, p: u16, i: u64) -> str {
++    let list = css.split_commas(css.computed_text(h.view.styles, n, pseudo, css.PROP_NAMES[p]))
++    base.own(list[i % list.len()].trim())
++}
++/// One end of `animation-range`: the range it names, percent and pixels.
++priv fn range_end(text: str, whole: f64) -> (u8, f64, f64) {
++    let words = words_of(text)
++    if words.is_empty() || words[0] == "normal" { return (0, whole, 0.0) }
++    let k: u8 = match words[0] { "cover" => 1, "contain" => 2, "entry" => 3, "exit" => 4, "entry-crossing" => 5, "exit-crossing" => 6, _ => 0 }
++    if k != 0 && words.len() == 1 { return (k, whole, 0.0) }
++    let (part, px) = portion(words[words.len() - 1])
++    (k, part, px)
++}
++/// The timeline of the `i`th animation, which is neither `auto` nor `none`.
++priv fn css_timeline(mut h: Host, n: base.NodeId, pseudo: css.Pseudo, i: u64, text: str) -> Option<ScrollSource> {
++    let spec = if text.starts_with("--") { ScrollSource { source: base.NO_NODE, axis: .Block, name: h.doc.atoms.intern(text) } }
++        else { anonymous_scroll(h, n, if text.starts_with("view(") { computed_item(h, n, pseudo, css.prop.ANIMATION_TIMELINE, i) } else { base.own(text) })? }
++    let (from, to) = (computed_item(h, n, pseudo, css.prop.ANIMATION_RANGE_START, i), computed_item(h, n, pseudo, css.prop.ANIMATION_RANGE_END, i))
++    let a = range_end(from, 0.0)
++    let b = range_end(to, 100.0)
++    spec.from_sum = range_sum(mut h, from)
++    spec.to_sum = range_sum(mut h, to)
++    spec.from_range = a.0
++    spec.from = a.1
++    spec.from_px = a.2
++    spec.to_range = b.0
++    spec.to = b.1
++    spec.to_px = b.2
++    .Some(spec)
++}
++
++/// The timeline that element `n` itself declares by this name.
++priv fn declared_timeline(h: Host, n: base.NodeId, name: str) -> Option<ScrollSource> {
++    let id = style_of(h, n)
++    if id == css.NO_STYLE { return .None }
++    let names = css.list_of(h.view.styles, id, css.prop.SCROLL_TIMELINE_NAME)
++    for i in 0..names.len() {
++        if names[i] == name { return .Some(ScrollSource { source: n, axis: ScrollAxis.parse(nth(h.view.styles, id, css.prop.SCROLL_TIMELINE_AXIS, i)) ?? ScrollAxis.Block }) }
++    }
++    names = css.list_of(h.view.styles, id, css.prop.VIEW_TIMELINE_NAME)
++    for i in 0..names.len() {
++        if names[i] != name { continue }
++        let spec = ScrollSource { source: n, nearest: true, view: true, axis: ScrollAxis.parse(nth(h.view.styles, id, css.prop.VIEW_TIMELINE_AXIS, i)) ?? ScrollAxis.Block }
++        set_insets(mut spec, words_of(computed_item(h, n, .None, css.prop.VIEW_TIMELINE_INSET, i)))
++        return .Some(spec)
++    }
++    .None
++}
++/// The nearest element up from `n` that declares the timeline, or takes it in with `timeline-scope` from the only one below
++/// it that does.
++priv fn named_timeline(h: Host, n: base.NodeId, name: str) -> Option<ScrollSource> {
++    let at = n
++    while at.is_some() {
++        if declared_timeline(h, at, name) is .Some(spec) { return .Some(spec) }
++        let id = style_of(h, at)
++        if id != css.NO_STYLE && css.list_of(h.view.styles, id, css.prop.TIMELINE_SCOPE).any({ x => x == name || x == "all" }) {
++            let found: Option<ScrollSource> = .None
++            let k = h.doc.next_in(at, at)
++            while k.is_some() {
++                if h.doc.at(k).kind is .Element && declared_timeline(h, k, name) is .Some(spec) {
++                    if found.is_some() { return .None }
++                    found = .Some(spec)
++                }
++                k = h.doc.next_in(k, at)
++            }
++            return found
++        }
++        at = flat_parent(h.doc, at)
++    }
++    .None
++}
++/// After a style pass: another element may have the name of a timeline now.
++priv fn bind_timelines(mut h: Host) {
++    for a in 0..h.cssom.anims.len() {
++        if h.cssom.anims[a].doc != h.at || h.cssom.anims[a].loose { continue }
++        let .Some(old) = h.cssom.anims[a].scroll else { continue }
++        let .Css { node, .. } = h.cssom.anims[a].kind else { continue }
++        if old.name == base.NO_ATOM { continue }
++        let name = base.own(h.doc.atoms.text(old.name))
++        let to = named_timeline(h, node, name) ?? ScrollSource { source: base.NO_NODE, axis: .Block }
++        h.cssom.anims[a].scroll = .Some(ScrollSource {
++            name: old.name, from_range: old.from_range, from: old.from, from_px: old.from_px, to_range: old.to_range, to: old.to, to_px: old.to_px, from_sum: old.from_sum, to_sum: old.to_sum, ..to
++        })
++        h.cssom.motion_dirty = true
++    }
++}
++
++// -- Sampling ------------------------------------------------------------------------------------------------
++
++/// How far the scroll timelines of the document have come in the layout there is, as one number.
++priv fn scroll_stand(h: Host) -> u64 {
++    let out: u64 = 0
++    for a in 0..h.cssom.anims.len().to_u32() {
++        if h.cssom.anims[a].doc != h.at || h.cssom.anims[a].scroll.is_none() { continue }
++        let t: u64 = if timeline_time(h, a) is .Some(x) { x.to_bits() } else { 1 }
++        out = (out ^ t).wrapping_mul(0xBF58_476D_1CE4_E5B9).rotate_left(29)
++    }
++    out
++}
++/// A layout may have moved what scroll timelines look at, and before the first there was nothing to look at. Animate once
++/// more for the picture; what that itself moves counts from the next one on.
++pub fn Host.follow_scroll(mut h: Host) {
++    let last = if h.cssom.sampled.get_view(h.at) is .Some(x) { x.scrolls } else { return }
++    if last == scroll_stand(h) { return }
++    h.cssom.motion_dirty = true
++    h.ensure_layout()
++}
++/// At the very end of what can be scrolled an animation that ends there still holds.
++priv fn ends_with_scroll(h: Host, a: u32) -> bool {
++    let .Some(spec) = h.cssom.anims[a].scroll else { return false }
++    let p = scroll_progress(h, spec) ?? 0.0
++    if p < 1.0 || p > 1.000001 { return false }
++    let n = scroll_source(h, spec)
++    let s = if n == scrolling_element(h) { Scroller.Viewport } else { Scroller.Box(n) }
++    let (all, port) = size_of(h, s)
++    let at = scroll_offset(h, s)
++    at.y.abs() >= all.h - port.h - 0.5 && all.h > port.h || at.x.abs() >= all.w - port.w - 0.5 && all.w > port.w
++}
+--- a/engine/web/css_state.blood
++++ b/engine/web/css_state.blood
+@@ -51,10 +51,29 @@
+     /// What scrolled since the last frame: document and node (the document node for the viewport).
+     pub smooth: Vec<SmoothScroll> = []
+     pub scrolled: Vec<(u32, base.NodeId)> = []
++    /// The wheel is turning, or a key scrolls: `scrollend` waits in `ending` until that is over.
++    pub rolling: bool = false
++    pub ending: Vec<(u32, base.NodeId)> = []
++    /// What the last turn of the wheel moved, no node for the viewport. While `roll_kept` the next ones move only that.
++    pub roll_kept: bool = false
++    pub roll_doc: u32 = NO_SLOT
++    pub roll_box: base.NodeId = base.NO_NODE
+     /// What each scroll container that snaps shows, by document and node.
+     pub holds: Map<(u32, u32), SnapHold> = Map.new()
+     /// Goes up when any document was laid out again or scrolled.
+     pub moves: u64 = 1
++    /// Animations that nobody can see (anim_sight.blood): what the page was like and where it was scrolled to when it was
++    /// found out where the running ones are, whether some of them sleep, and whether another can be seen.
++    pub staged_for: u64 = 0
++    pub staged_at: base.Point = base.Point { x: 0.0, y: 0.0 }
++    pub napping: bool = false
++    pub lively: bool = false
++    /// Goes up when one of them wakes.
++    pub naps: u64 = 0
++    /// Styles are being made for the browser, not for a script: those that sleep are left as they are.
++    pub dozing: bool = false
++    /// Goes up when an observer gets something to look at.
++    pub watch_edits: u64 = 1
+ }
+ 
+ /// What the styles of a document were last sampled for.
+@@ -63,6 +82,11 @@
+     pub edition: u64
+     /// By element: its running effects and where each was.
+     pub points: Map<(u32, css.Pseudo), Vec<(u32, f64, f64, bool)>> = Map.new()
++    /// Some of them slept, and what `Cssom.naps` was.
++    pub behind: bool = false
++    pub naps: u64 = 0
++    /// How far the scroll timelines had come.
++    pub scrolls: u64 = 0
+ }
+ 
+ pub fn Cssom.new() -> Cssom { Cssom { scrolls: Map.new(), by_slot: Map.new(), adopted: Map.new(), frames: Map.new(), font_sets: Map.new(), rule_fonts: Map.new(), timelines: Map.new() } }
+--- a/engine/web/css_style.blood
++++ b/engine/web/css_style.blood
+@@ -49,7 +49,7 @@
+     if t == "details-content" { return .Some(.DetailsContent) }
+     if t == "-webkit-scrollbar" { return .Some(.Scrollbar) }
+     if t == "file-selector-button" { return .Some(.FileSelectorButton) }
+-    .None
++    css.part_named(t)
+ }
+ 
+ pub fn Window_get_computed_style(mut rt: js.Runtime, elt: base.NodeId, pseudo_elt: Option<str>) -> Handle {
+@@ -77,17 +77,21 @@
+         _ => {}
+     }
+ }
++/// Scripts may set styles one by one whatever the policy, and so may who drags the corner of a text area.
++priv fn style_by_hand(mut rt: js.Runtime, n: base.NodeId, text: str) {
++    let rules = std.mem.take(mut rt.host.view.csp)
++    if !rules.is_empty() { let _ = rt.host.doc.scripted.insert(n.ix) }
++    hook_change_attribute(mut rt, n, base.atom.STYLE, .Some(base.own(text)))
++    rt.host.view.csp = move rules
++    if !rt.host.doc.unstyled.is_empty() { let _ = rt.host.doc.unstyled.remove(n.ix) }
++}
+ /// Write the declarations back to where they came from.
+ priv fn store(mut rt: js.Runtime, ix: u32) {
+     let text = rt.host.slots.css_style_declaration.at[ix].decls.serialize()
+     match rt.host.slots.css_style_declaration.at[ix].of {
+         .Inline(n) => {
+             rt.host.slots.css_style_declaration.at[ix].text = text.clone()
+-            // Scripts may set styles one by one whatever the policy.
+-            let rules = std.mem.take(mut rt.host.view.csp)
+-            hook_change_attribute(mut rt, n, base.atom.STYLE, .Some(text))
+-            rt.host.view.csp = move rules
+-            if !rt.host.doc.unstyled.is_empty() { let _ = rt.host.doc.unstyled.remove(n.ix) }
++            style_by_hand(mut rt, n, text)
+         }
+         .Rule(r) => rule_store(mut rt.host, ix, r)
+         _ => {}
+@@ -254,7 +258,7 @@
+ }
+ pub fn CSSStyleProperties_named_keys(this: Handle) -> Vec<str> {
+     let out: Vec<str> = []
+-    for i in 1..css.PROP_NAMES.len() { out.push(script_name(css.PROP_NAMES[i])) }
++    for i in 1..css.PROP_NAMES.len() { if !css.not_laid_out(i.to_u16()) { out.push(script_name(css.PROP_NAMES[i])) } }
+     out
+ }
+ 
+--- a/engine/web/embed_motion.blood
++++ b/engine/web/embed_motion.blood
+@@ -0,0 +1,39 @@
++/// When animations begin, for a window that sleeps in between and paints only what moves. Added by lood.
++namespace web
++
++/// When the next animation that still waits for its time begins, on the clock of `std.perf.now_ns`. `std.u64.MAX`:
++/// none does. Only a page with scripts has frames that would wake it for that.
++pub fn Host.next_motion(h: Host) -> u64 {
++    let best = std.f64.INFINITY
++    for a in 0..h.cssom.anims.len().to_u32() {
++        let x: view Anim = h.cssom.anims[a]
++        if x.effect == NO_SLOT || x.ended || !x.timeline || x.scroll.is_some() || x.replaced == 1 || !(x.pending is .None) || !(x.rate > 0.0) { continue }
++        let .Some(start) = x.start else { continue }
++        if frame_view(h, x.doc).retired { continue }
++        let e: view Effect = h.cssom.effects[x.effect]
++        if compute_timing(e, current_time(h, a), false).phase is .Before { best = std.num.min(best, start + std.num.max(e.delay, 0.0) / x.rate) }
++    }
++    if best.is_infinite() { return std.u64.MAX }
++    let past = (h.page_now().saturating_sub(h.scheduler.epoch)).to_f64() / 1000000.0
++    // A little later, so that it has begun by then.
++    std.perf.now_ns() + (std.num.min(std.num.max(best - past, 0.0), 1.0e9) * 1000000.0).to_u64() + 10_000
++}
++
++/// Boxes whose animations slept when the last picture was made: that shows nothing of them.
++pub fn Host.sleeping_boxes(h: Host) -> Vec<u32> {
++    let out: Vec<u32> = []
++    if !h.cssom.napping { return out }
++    for x in h.cssom.anims { if x.asleep && x.placed && !out.contains(x.box) { out.push(x.box) } }
++    out
++}
++
++/// Something in this document moves, and none of `known` is its box: where it was is anybody's guess.
++pub fn Host.sets_out(h: Host, known: Vec<u32>) -> bool {
++    for a in 0..h.cssom.anims.len().to_u32() {
++        let x: view Anim = h.cssom.anims[a]
++        if x.doc != h.at || !moves_now(h, a) || h.cssom.napping && x.asleep { continue }
++        let b = if x.placed && h.cssom.staged_for != 0 { x.box } else { box_around(h, h.cssom.effects[x.effect].target) }
++        if b != layout.NONE && !known.contains(b) { return true }
++    }
++    false
++}
+--- a/engine/web/geom_hit.blood
++++ b/engine/web/geom_hit.blood
+@@ -37,7 +37,7 @@
+     let s = box_style(h, b)
+     if s >= h.view.styles.pool.len() || hit_inert(h, b) { return false }
+     let t: view css.TextStyle = h.view.styles.texts[h.view.styles.pool[s].text]
+-    t.visibility is .Visible && t.pointer_events
++    t.visibility is .Visible && (t.pointer_events || only_thumb(h, b))
+ }
+ priv fn in_top_layer(h: Host, b: u32) -> bool {
+     if h.doc.top_layer.is_empty() { return false }
+@@ -202,7 +202,9 @@
+     if x.kind is .Inline | .Text | .Break | .WordBreak || x.node.is_none() { return }
+     let dx = w.x - w.at[b].x
+     let dy = w.y - w.at[b].y
+-    if dx >= 0.0 && dy >= 0.0 && dx < x.w && dy < x.h && in_corners(h, b, x.w, x.h, dx, dy) { w.out.push(Hit { box: b, frag: NO_BOX }) }
++    if only_thumb(h, b) {
++        if on_thumb(h, b, dx, dy) { w.out.push(Hit { box: b, frag: NO_BOX }) }
++    } else if dx >= 0.0 && dy >= 0.0 && dx < x.w && dy < x.h && in_corners(h, b, x.w, x.h, dx, dy) || x.kind is .Replaced && on_slider_part(h, b, dx, dy) { w.out.push(Hit { box: b, frag: NO_BOX }) }
+ }
+ priv fn blocked_here(h: Host, b: u32, w: HitWalk) -> bool { b != 0 && clips(h, b) && !in_clip(h, b, w.x - w.at[b].x, w.y - w.at[b].y) }
+ priv fn floats(h: Host, b: u32) -> bool {
+@@ -409,6 +411,8 @@
+             let shape = svg_hit(mut h, n, x, y)
+             if shape != n { out.push(shape); if first { return out } }
+         }
++        let row = list_hit(mut h, n, x, y)
++        if row != n { out.push(row); if first { return out } }
+         out.push(n)
+         if first { return out }
+     }
+@@ -576,6 +580,12 @@
+ }
+ priv fn frag_rtl(h: Host, f: layout.Frag) -> bool { f.run != layout.NONE && f.run < h.view.tree.runs.len() && h.view.tree.runs[f.run].rtl }
+ 
++/// Whether a text node is all that is in its SVG `<text>`.
++priv fn one_svg_text(d: dom.Document, n: base.NodeId) -> bool {
++    let up = d.at(n).parent
++    up.is_some() && d.at(up).ns is .Svg && d.atoms.text(d.at(up).name) == "text" && d.at(up).first == n && d.at(n).next.is_none()
++}
++
+ /// Rectangles of the characters `from..to` (UTF-16 units) of a text node, in client coordinates.
+ pub fn text_rects(mut h: Host, n: base.NodeId, from: u32, to: u32) -> Vec<base.Rect> {
+     let b = fresh_box(mut h, n)
+@@ -584,8 +594,7 @@
+         // range covers the whole run, use its transformed client bounds.
+         if from == 0 && to > 0 && n.is_some() && n.ix < h.doc.nodes.len() {
+             let up = h.doc.at(n).parent
+-            if up.is_some() && h.doc.at(up).ns is .Svg && h.doc.atoms.text(h.doc.at(up).name) == "text"
+-                && h.doc.at(up).first == n && h.doc.at(n).next.is_none() && to >= units(h.doc.at(n).text) {
++            if one_svg_text(h.doc, n) && to >= units(h.doc.at(n).text) {
+                 if inside_rect(mut h, up) is .Some(r) { return [r] }
+             }
+         }
+--- a/engine/web/geom_inside.blood
++++ b/engine/web/geom_inside.blood
+@@ -23,41 +23,35 @@
+     (paint.svg_places(h.doc, h.view.styles, mut h.db, top, area), box_matrix(h, b, layout.NONE))
+ }
+ 
++/// What the shapes from `svg_shapes` that are in `n` cover together.
++priv fn shapes_rect(d: dom.Document, n: base.NodeId, list: Vec<paint.SvgPlace>, m: base.Affine) -> Option<base.Rect> {
++    let rects: Vec<base.Rect> = []
++    for s in list { if d.is_inclusive_ancestor(n, s.node) { rects.push(s.path.transformed(m).bounds()) } }
++    if rects.is_empty() { .None } else { .Some(bounds_of(rects)) }
++}
++
+ /// The rectangle of an element that has no box of its own but shows something.
+ priv fn inside_rect(mut h: Host, n: base.NodeId) -> Option<base.Rect> {
+     let top = svg_top(h.doc, n)
+     if top.is_some() {
+         let (list, m) = svg_shapes(mut h, top)
+-        let rects: Vec<base.Rect> = []
+-        for s in list { if h.doc.is_inclusive_ancestor(n, s.node) { rects.push(s.path.transformed(m).bounds()) } }
+-        return if rects.is_empty() { .None } else { .Some(bounds_of(rects)) }
++        return shapes_rect(h.doc, n, list, m)
+     }
+     if !(html_tag(h.doc, n) is "option" | "optgroup") { return .None }
+     let list = h.doc.at(n).parent
+     while list.is_some() && html_tag(h.doc, list) is "optgroup" | "option" | "div" { list = h.doc.at(list).parent }
+     if html_tag(h.doc, list) != "select" { return .None }
+-    let rows = web.bind.integer(ha(h.doc, list, "size")) ?? (if has_html(h.doc, list, "multiple") { 4 } else { 1 })
+-    if rows <= 1 && !has_html(h.doc, list, "multiple") { return .None }
++    if !is_list(h.doc, list) { return .None }
+     let b = fresh_box(mut h, list)
+     if b == layout.NONE { return .None }
++    let each = list_row(mut h, list)
+     let x: view layout.LBox = h.view.tree.boxes[b]
+     let w = x.w - x.border.l - x.border.r - x.padding.l - x.padding.r
+-    let each = (x.h - x.border.t - x.border.b - x.padding.t - x.padding.b) / std.num.max(rows, 1).to_f32()
+     // Every label and option before it is a row above it, and those inside are its own.
+     let above: u32 = 0
+     let own: u32 = 0
+-    let at = h.doc.at(list).first
+-    while at.is_some() {
+-        let tag = html_tag(h.doc, at)
+-        if tag is "option" | "optgroup" {
+-            if row_hidden(h, at) {
+-                if at == n { return .None }
+-                at = h.doc.next_skipping(at, list)
+-                continue
+-            }
+-            if h.doc.is_inclusive_ancestor(n, at) { own += 1 } else if own == 0 { above += 1 }
+-        }
+-        at = h.doc.next_in(at, list)
++    for at in paint.list_rows(h.doc, h.view.styles, list) {
++        if h.doc.is_inclusive_ancestor(n, at) { own += 1 } else if own == 0 { above += 1 }
+     }
+     if own == 0 { return .None }
+     let r = base.Rect { x: x.border.l + x.padding.l, y: x.border.t + x.padding.t + each * above.to_f32() - x.scroll_y, w, h: each * own.to_f32() }
+--- a/engine/web/geom_scroll.blood
++++ b/engine/web/geom_scroll.blood
+@@ -15,7 +15,7 @@
+     let id = h.view.tree.boxes[b].style
+     if id >= h.view.styles.pool.len() || viewport_takes(h, n) { return false }
+     let s: view css.ComputedStyle = h.view.styles.pool[id]
+-    if input_scrolls(h.doc, n) { return true }
++    if input_scrolls(h.doc, n) || is_list(h.doc, n) { return true }
+     axis(h, s.overflow_x, true) || axis(h, s.overflow_y, false)
+ }
+ priv fn scrolls(h: Host, n: base.NodeId) -> bool { scroll_container(h,n) }
+@@ -58,10 +58,16 @@
+     let my = std.f32.max(whole.h - port.h, 0.0)
+     let b = match s { .Viewport => 0, .Box(n) => h.view.tree.of_node[n.ix] }
+     let back: u8 = if b < h.view.tree.boxes.len() { h.view.tree.boxes[b].scroll_back } else { 0 }
+-    base.Point {
+-        x: if back & 1 != 0 { std.num.clamp(to.x, 0.0 - mx, 0.0) } else { std.num.clamp(to.x, 0.0, mx) }
+-        y: if back & 2 != 0 { std.num.clamp(to.y, 0.0 - my, 0.0) } else { std.num.clamp(to.y, 0.0, my) }
+-    }
++    let x = if back & 1 != 0 { std.num.clamp(to.x, 0.0 - mx, 0.0) } else { std.num.clamp(to.x, 0.0, mx) }
++    let y = if back & 2 != 0 { std.num.clamp(to.y, 0.0 - my, 0.0) } else { std.num.clamp(to.y, 0.0, my) }
++    if s is .Box(_) { return base.Point { x, y } }
++    base.Point { x: on_pixels(x, mx, h.o.scale), y: on_pixels(y, my, h.o.scale) }
++}
++/// The page comes to rest on whole pixels of the screen, as in other browsers. The same line of text then looks the same
++/// wherever it is scrolled to, and a picture of the page can be moved instead of painted again.
++priv fn on_pixels(v: f32, most: f32, scale: f32) -> f32 {
++    let to = (v * scale).round() / scale
++    if to.abs() <= most { to } else { (v * scale).trunc() / scale }
+ }
+ pub fn scroll_offset(h: Host, s: Scroller) -> base.Point {
+     match s {
+@@ -71,7 +77,7 @@
+ }
+ /// Scroll to an offset, kept inside the content. A `scroll` event follows in the next frame.
+ pub fn scroll_to(mut h: Host, s: Scroller, to: base.Point) -> bool {
+-    if s is .Viewport { h.view.scroll_pending = .None }
++    if s is .Viewport { h.view.scroll_pending = .None; h.view.aimed = false }
+     let p = within_range(h, s, base.Point { x: if to.x.is_finite() { to.x } else { 0.0 }, y: if to.y.is_finite() { to.y } else { 0.0 } })
+     let x = p.x
+     let y = p.y
+@@ -88,7 +94,7 @@
+         }
+     }
+     h.view.tree.repin(h.view.scroll)
+-    h.cssom.moves += 1
++    note_moves(mut h)
+     for a in h.cssom.anims {
+         if a.doc == h.at && a.scroll.is_some() { h.cssom.motion_dirty = true; break }
+     }
+@@ -103,7 +109,7 @@
+     if h.view.scroll_pending is .Some(to) { apply_reload_scroll(mut h, to) }
+ }
+ priv fn put_back(mut h: Host) {
+-    h.cssom.moves += 1
++    note_moves(mut h)
+     let zero = base.Point { x: 0.0, y: 0.0 }
+     keep_place(mut h)
+     if h.view.scroll != zero {
+--- a/engine/web/geom_smooth.blood
++++ b/engine/web/geom_smooth.blood
+@@ -80,7 +80,7 @@
+     for step in plan {
+         let s = step.0
+         // Explicitly staying at the current offset overrides a pending reload too.
+-        if s is .Viewport { rt.host.view.scroll_pending = .None }
++        if s is .Viewport { rt.host.view.scroll_pending = .None; rt.host.view.aimed = false }
+         let from = scroll_offset(rt.host, s)
+         let aim = snapped_end(mut rt.host, s, step.1, false)
+         let to = within_range(rt.host, s, aim)
+--- a/engine/web/geom_snap.blood
++++ b/engine/web/geom_snap.blood
+@@ -161,7 +161,8 @@
+ }
+ 
+ /// Where a scroll to `to` ends. `by`: it was asked for relative to where the container is, so its direction counts.
+-priv fn snapped_end(mut h: Host, s: Scroller, to: base.Point, by: bool) -> base.Point {
++/// `from`: where it begins, if that isn't where the container is now.
++priv fn snapped_end(mut h: Host, s: Scroller, to: base.Point, by: bool, from: Option<base.Point> = .None) -> base.Point {
+     learn_snaps(mut h)
+     if h.view.snaps.ports.is_empty() { return to }
+     let me = snap_node(h, s)
+@@ -171,7 +172,7 @@
+     let key = match s { .Viewport => SNAP_VIEWPORT, .Box(n) => n.ix }
+     let all = snap_boxes(h)
+     let boxes = all.lookup(key) ?? return to
+-    let (end, hold) = snap_to(h, s, kind, boxes, scroll_offset(h, s), to, by, SnapHold {})
++    let (end, hold) = snap_to(h, s, kind, boxes, from ?? scroll_offset(h, s), to, by, SnapHold {})
+     h.cssom.holds.insert((h.at, key), hold)
+     end
+ }
+@@ -192,6 +193,8 @@
+         let boxes = all.lookup(key) ?? []
+         let (end, kept) = snap_to(h, s, kind, boxes, now, now, false, hold)
+         h.cssom.holds.insert((h.at, key), kept)
++        // The page rests on whole pixels of the screen, which the place to snap to may lie between.
++        end = within_range(h, s, end)
+         if end == now { continue }
+         match s {
+             .Viewport => h.view.scroll = end
+--- a/engine/web/observe_frame.blood
++++ b/engine/web/observe_frame.blood
+@@ -25,12 +25,26 @@
+ pub struct Watcher { pub doc: u32, pub kind: WatchKind, pub handle: Handle, pub keep: js.Root }
+ 
+ /// Ask for a frame of the current document `ms` from now, unless one is due by then.
+-pub fn Host.request_frame(mut h: Host, ms: f64) {
++pub fn Host.request_frame(mut h: Host, ms: f64) { let doc = h.at; frame_in(mut h, doc, ms) }
++
++/// Things have moved in this document, and with them the frames in it: what waits in those to come into view hears of it
++/// in a frame of its own. No task of theirs ends now that would ask for one.
++priv fn note_moves(mut h: Host) {
++    h.cssom.moves += 1
++    if h.view.frames.is_empty() || h.cssom.watchers.is_empty() { return }
++    let docs: Vec<u32> = []
++    for w in h.cssom.watchers {
++        if w.doc == h.at || !(w.kind is .Intersection) || docs.contains(w.doc) { continue }
++        if !frame_view(h, w.doc).retired && is_under(h, w.doc, h.at) { docs.push(w.doc) }
++    }
++    for d in docs { frame_in(mut h, d, 0.0) }
++}
++
++priv fn frame_in(mut h: Host, doc: u32, ms: f64) {
+     let t = h.page_now()
+     let wait = (std.num.clamp(ms, 0.0, 1.0e9) * 1000000.0).to_u64()
+     let to = t + wait
+     let at = if ms <= 0.0 { frame_slot(h, t) } else { to + h.o.frame_ns - (to - std.num.min(to, h.scheduler.epoch)) % h.o.frame_ns }
+-    let doc = h.at
+     // Nobody watches a screen here. While scripts keep changing a large page,
+     // a frame that only checks styles and observers could take longer than the
+     // scripts between two of them, so a costly one is followed by a pause of
+@@ -109,6 +123,7 @@
+ /// Ask for a frame of the current document if something there waits for one. Also when a script of another
+ /// document has been in this one: no task of its own ends then.
+ pub fn ask_frame(mut rt: js.Runtime) {
++    note_watched(mut rt)
+     if focus_dirty(rt.host) || frame_due(rt) { rt.host.request_frame(0.0); return }
+     if rt.host.cssom.anims.is_empty() { return }
+     if motion_due(rt) is .Some(ms) { rt.host.request_frame(ms) }
+@@ -135,9 +150,13 @@
+     frame_state(mut rt.host)
+     if !rt.host.platform.realm.timing.painted {
+         if rt.host.platform.realm.timing.paint_at == 0.0 && has_content(rt.host.doc, rt.host.doc.root) { rt.host.platform.realm.timing.paint_at = elapsed_ms(rt.host) }
+-        if !rt.host.slots.performance_observer.at.is_empty() { paint_entries(mut rt) }
++        if rt.host.slots.performance_observer.at.len() != 0 { paint_entries(mut rt) }
++    }
++    if rt.host.platform.realm.timing.largest_wanted {
++        rt.host.doze(true)
++        largest_entry(mut rt)
++        rt.host.doze(false)
+     }
+-    if rt.host.platform.realm.timing.largest_wanted { largest_entry(mut rt) }
+     flush_autofocus(mut rt)
+     resize_events(mut rt)
+     smooth_step(mut rt, stamp)
+@@ -153,18 +172,25 @@
+         settle(mut rt)
+     }
+     let calls = now() - called
++    // What is laid out here is for the observers, and what those look at doesn't sleep.
+     if motion_waits(rt) {
++        rt.host.doze(true)
+         rt.host.ensure_style()
++        rt.host.doze(false)
+         flush_notes(mut rt)
+         settle(mut rt)
+     }
++    rt.host.doze(true)
+     resize_frames(mut rt.host)
++    rt.host.doze(false)
+     fonts_step(mut rt, false)
++    rt.host.doze(true)
+     wake_sections(mut rt.host)
+     // A layout restores scroll offsets and bumps moves, even when the only
+     // change was sampling an animation. Record the layout we actually measure,
+     // or a watcher requests another frame just for that bump, forever.
+     if watched(rt.host) { rt.host.layout_for("observers") }
++    rt.host.doze(false)
+     // Consume this frame's dirtiness before any observer callbacks. A
+     // callback may mutate the tree or observe a new target, even without
+     // changing layout. after_task must then schedule another frame.
+@@ -209,6 +235,10 @@
+     for name in ["scroll", "scrollend"] {
+         for n in mine {
+             if name == "scrollend" && still_moving(rt.host, n) { continue }
++            if name == "scrollend" && rt.host.cssom.rolling {
++                if !rt.host.cssom.ending.contains((doc, n)) { rt.host.cssom.ending.push((doc, n)) }
++                continue
++            }
+             let to = node_target(rt.host.doc, n)
+             let _ = fire_event(mut rt, to, name, n == rt.host.doc.root, false, false)
+             settle(mut rt)
+@@ -216,6 +246,25 @@
+     }
+ }
+ 
++/// The wheel rests, or the key that scrolled: now the pages hear of the end.
++pub fn Page.end_rolls(mut p: Page) {
++    p.host.cssom.rolling = false
++    let all = std.mem.take(mut p.host.cssom.ending)
++    let back = p.host.at
++    for e in all {
++        if e.0 >= p.host.documents() { continue }
++        let v = frame_view(p.host, e.0)
++        if v.scripts.realm == NO_SLOT || v.retired || v.gone { continue }
++        let .Some(h) = p.open_heap(e.0) else { continue }
++        if connected(p.runtimes[h.ix].host.doc, e.1) {
++            let to = node_target(p.runtimes[h.ix].host.doc, e.1)
++            let _ = fire_event(mut p.runtimes[h.ix], to, "scrollend", e.1 == p.runtimes[h.ix].host.doc.root, false, false)
++        }
++        p.close_heap(h)
++    }
++    p.host.enter(back)
++}
++
+ /// Keep an observer with targets alive and in the list, or let it go.
+ pub fn watch(mut rt: js.Runtime, kind: WatchKind, handle: Handle, on: bool) {
+     let doc = rt.host.at
+@@ -237,6 +286,7 @@
+     rt.host.cssom.watchers.push(Watcher { doc, kind, handle, keep })
+ }
+ priv fn observed(mut rt: js.Runtime) {
++    rt.host.cssom.watch_edits += 1
+     frame_state(mut rt.host)
+     let doc = rt.host.at
+     if rt.host.cssom.frames.remove(doc) is .Some(f) { rt.host.cssom.frames.insert(doc, FrameWork { version: f.version, moves: f.moves, size: f.size, media: f.media, fresh: true }) }
+--- a/engine/web/observe_intersect.blood
++++ b/engine/web/observe_intersect.blood
+@@ -231,12 +231,14 @@
+ priv fn intersection_step(mut rt: js.Runtime, stamp: f64) {
+     let list = watchers_of(rt.host, .Intersection)
+     if list.is_empty() { return }
++    rt.host.doze(true)
+     rt.host.layout_for("intersection")
+     let framed = rt.host.view.parent != NO_SLOT && !rt.host.o.load_lazy
+     let window: Option<base.Rect> = if framed { seen_window(mut rt.host, 0) } else { .None }
+     for o in list {
+         for i in 0..rt.host.slots.intersection_observer.at[o.ix].targets.len() { look(mut rt, o, i, stamp, framed, window) }
+     }
++    rt.host.doze(false)
+     for o in list {
+         let q = std.mem.take(mut rt.host.slots.intersection_observer.at[o.ix].queue)
+         if q.is_empty() { continue }
+--- a/engine/web/observe_resize.blood
++++ b/engine/web/observe_resize.blood
+@@ -93,7 +93,9 @@
+     if list.is_empty() { return }
+     let above: Option<u32> = .None
+     loop {
++        rt.host.doze(true)
+         rt.host.layout_for("resize")
++        rt.host.doze(false)
+         let next: Option<u32> = .None
+         let skipped = false
+         let calls: Vec<(Handle, js.Value)> = []
+--- a/engine/web/relayout.blood
++++ b/engine/web/relayout.blood
+@@ -41,9 +41,9 @@
+     assert h.view.tree.difference(fresh) == ""
+ }
+ 
+-/// Text is painted in the order of the box arena. After parts of the
++/// Text is written out in the order of the box arena. After parts of the
+ /// tree were made again that isn't document order any more: start over
+-/// before drawing, which is rare next to reading geometry.
++/// before that, which is rare next to reading geometry.
+ priv fn tree_in_order(mut h:Host) {
+     if !h.view.tree.spliced { return }
+     h.view.tree = empty_tree(h.view.size)
+@@ -51,6 +51,29 @@
+     h.layout_for("paint")
+ }
+ 
++/// Pictures go from box to box and don't mind where in the arena those are. Laying the whole page out for each would
++/// cost a page whose scripts always change some text most of its time, and it would be another tree every time.
++priv fn tree_for_picture(mut h:Host) {
++    if h.view.tree.spliced && !paint.holds(h.paint_cache,h.view.tree,h.doc,h.view.styles) { tree_in_order(mut h) }
++}
++
++/// Parts of a layout were made again since the whole of it was.
++pub fn Host.in_pieces(mut h:Host) -> bool {
++    for d in h.living() { if h.peek(d).tree.spliced { return true } }
++    false
++}
++
++/// Lay out from the beginning what is in pieces, so that a mistake can't stay.
++pub fn Host.put_in_order(mut h:Host) {
++    let me = h.at
++    for d in h.living() {
++        if !h.peek(d).tree.spliced { continue }
++        h.enter(d)
++        tree_in_order(mut h)
++    }
++    h.enter(me)
++}
++
+ /// CSS image discovery needs styles, not boxes. Don't force layout on
+ /// every trip through the loader for the sake of an empty consumer list.
+ /// Keep feedback, scroll clamping and animation sampling in their original
+@@ -227,10 +250,10 @@
+ }
+ 
+ /// Keep the boxes if the styles that replaced others can't change one.
+-priv fn rebind(mut h:Host, was:Vec<u32>, pseudos:Map<(u32,css.Pseudo),u32>) -> bool {
++priv fn rebind(mut h:Host, was:Vec<u32>, pseudos:Map<(u32,css.Pseudo),u32>, loosely:bool = false) -> bool {
+     // Lengths in units of the font are estimates until layout has the font.
+     layout.resolve_font_lengths(mut h.view.styles,mut h.db)
+-    h.view.tree.try_styles(h.doc,h.view.styles,was,pseudos)
++    h.view.tree.try_styles(h.doc,h.view.styles,was,pseudos,loosely)
+ }
+ 
+ /// A layout would declare web fonts that it hasn't seen (register_faces).
+--- a/engine/web/win_vitals.blood
++++ b/engine/web/win_vitals.blood
+@@ -79,6 +79,10 @@
+     let most: f64 = rt.host.platform.realm.timing.largest
+     let blocks: Map<u32, f64> = Map.new()
+     let seen: u32 = 0
++    // The shapes of the `<svg>` that the last text was in: finding them takes long, and a chart has many texts.
++    let drawing = base.NO_NODE
++    let shapes: Vec<paint.SvgPlace> = []
++    let way = base.IDENTITY
+     let at = body
+     while at.is_some() && seen < 20_000 {
+         seen += 1
+@@ -89,15 +93,30 @@
+             if area > most { most = area; best = at }
+         } else if e.kind is .Text && !rt.host.doc.text_content(at).trim().is_empty() {
+             // Text counts for the block it is in.
+-            let block = e.parent
++            let up = e.parent
++            let block = up
+             while block.is_some() && block != body {
+                 let id = style_of(rt.host, block)
+                 if id != css.NO_STYLE && !(rt.host.view.styles.pool[id].display is .Inline) { break }
+                 block = rt.host.doc.at(block).parent
+             }
+-            let units = html_units(rt.host.doc.text_content(at))
+             let area = 0.0f64
+-            for r in text_rects(mut rt.host, at, 0, units) { area += seen_area(r, size) }
++            if one_svg_text(rt.host.doc, at) && fresh_box(mut rt.host, at) == layout.NONE {
++                let top = svg_top(rt.host.doc, up)
++                if top != drawing {
++                    drawing = top
++                    shapes.clear()
++                    if top.is_some() {
++                        let (list, m) = svg_shapes(mut rt.host, top)
++                        shapes = move list
++                        way = m
++                    }
++                }
++                if shapes_rect(rt.host.doc, up, shapes, way) is .Some(r) { area = seen_area(r, size) }
++            } else {
++                let units = html_units(rt.host.doc.text_content(at))
++                for r in text_rects(mut rt.host, at, 0, units) { area += seen_area(r, size) }
++            }
+             let sum = (blocks.get(block.ix) ?? 0.0) + area
+             blocks.insert(block.ix, sum)
+             if sum > most { most = sum; best = block }

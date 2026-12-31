@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Stands in for the C compiler. Everything but the final link goes to the real one. The link for a Mac is written down
+# instead, with the files it names, for link.sh on the Mac: $CAPTURE/args (one per line) and $CAPTURE/f/*.
+real=$REAL_CC; link=1
+for a in "$@"; do case $a in -c|-E|-S|-\#\#\#|--version|-v|-dumpmachine|-print-*) link=0;; esac; done
+case " $* " in *apple-macos*) ;; *) link=0;; esac
+[ $link = 1 ] || exec "$real" "$@"
+rm -rf "$CAPTURE"; mkdir -p "$CAPTURE/f"; n=0; : > "$CAPTURE/args"
+put() { # one argument
+  if [ -f "$1" ]; then n=$((n+1)); b=$(printf '%05d-%s' $n "$(basename "$1")"); cp -L "$1" "$CAPTURE/f/$b"; echo "f/$b" >> "$CAPTURE/args"
+  else printf '%s\n' "$1" >> "$CAPTURE/args"; fi
+}
+prev=
+for a in "$@"; do
+  if [ "$prev" = -o ]; then echo OUT >> "$CAPTURE/args"; : > "$a"; chmod +x "$a"; prev=; continue; fi
+  case $a in @*) while IFS= read -r l; do l=${l#\"}; l=${l%\"}; [ -n "$l" ] && put "$l"; done < "${a#@}";; *) put "$a";; esac
+  prev=$a
+done
+echo "captured $n files" >&2
+exit 0

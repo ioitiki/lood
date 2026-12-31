@@ -1,0 +1,618 @@
+--- a/engine/web/canvas_context.blood
++++ b/engine/web/canvas_context.blood
+@@ -205,7 +205,7 @@
+     if rt.host.canvases.placeholders.contains(cv_key(rt.host,this)) { fail cv_error(mut rt,"InvalidStateError") }
+     let bitmap = name == "bitmaprenderer"
+     let gl = name == "webgl" || name == "experimental-webgl" || name == "webgl2"
+-    if name != "2d" && !bitmap && !gl { return js.NULL }
++    if name != "2d" && !bitmap && !gl || gl && !rt.host.o.webgl { return js.NULL }
+     let attrs = gl_attributes(mut rt,gl,name == "webgl2",options)?
+     let settings = if gl { CanvasRenderingContext2DSettings { alpha:attrs.alpha } } else { cv_settings(mut rt, options)? }
+     let key = cv_key(rt.host, this)
+@@ -287,7 +287,7 @@
+     if rt.host.slots.offscreen_canvas.at[this.ix].detached { fail cv_error(mut rt,"InvalidStateError") }
+     let bitmap = name is .Bitmaprenderer
+     let gl = name is .Webgl || name is .Webgl2
+-    if !(name is .N2d) && !bitmap && !gl { return js.NULL }
++    if !(name is .N2d) && !bitmap && !gl || gl && !rt.host.o.webgl { return js.NULL }
+     let attrs = gl_attributes(mut rt,gl,name is .Webgl2,options)?
+     let settings = if gl { CanvasRenderingContext2DSettings { alpha:attrs.alpha } } else { cv_settings(mut rt, options)? }
+     // A settings getter can transfer this canvas or acquire a different context.
+--- a/engine/web/embed.blood
++++ b/engine/web/embed.blood
+@@ -0,0 +1,186 @@
++/// What a window around the engine needs and only the engine can tell. Added by lood.
++namespace web
++
++/// `user_key_down`, telling whether the key was left for the browser: the page neither prevented it
++/// nor took it into a field.
++pub fn user_press(mut rt: js.Runtime, k: Key) -> bool {
++    rt.host.events.input.pointer_focus = false
++    let was_keyboard = rt.host.events.input.keyboard_focus
++    rt.host.events.input.keyboard_focus = true
++    defer { rt.host.events.input.keyboard_focus = was_keyboard }
++    let s = stroke(k)
++    if k.key != "Escape" { activate(mut rt.host) }
++    if k.code != "" {
++        if rt.host.events.input.keys.contains(k.code) { s.repeat = true } else { rt.host.events.input.keys.push(k.code.clone()) }
++    }
++    let target = key_node(rt.host)
++    if !key_notify(mut rt, target, "keydown", s) { return false }
++    let now = key_node(rt.host)
++    let taken = keeps_key(rt.host.doc, now, k.key)
++    if s.character == 0 { key_default(mut rt, now, s) } else { user_char(mut rt, k) }
++    !taken
++}
++
++/// Style sheets that a first picture must wait for are still on their way.
++pub fn Host.blocked(h: Host) -> bool { blocked(h) }
++
++/// The element that has the keyboard in the current document.
++pub fn Host.focus(h: Host) -> base.NodeId { input_focused(h) }
++
++pub fn field_kind(d: dom.Document, n: base.NodeId) -> str { input_type(d, n) }
++
++pub fn attribute(d: dom.Document, n: base.NodeId, name: str) -> str { base.own(ha(d, n, name)) }
++
++/// A colour as authors write it: a name, `#rgb`, `rgb()` and the like.
++pub fn color_of(text: str) -> Option<base.Color> {
++    if cv_paint(text.trim(), base.BLACK) is .Some(ink) { .Some(ink.c) } else { .None }
++}
++
++/// Where the text cursor stands in the current document's viewport: a box without width. `None` when
++/// nothing is being edited or something is selected.
++pub fn user_caret(mut rt: js.Runtime) -> Option<base.Rect> {
++    let n = input_focused(rt.host)
++    if n.is_none() || control_disabled_or_fixed(rt.host.doc, n) { return .None }
++    if !is_field(rt.host.doc, n) {
++        if editing_host(rt.host.doc, n).is_none() || ends(rt, true) != ends(rt, false) { return .None }
++        let c = rich_caret(mut rt)?
++        return caret_seen(rt.host, c.0, c.1)
++    }
++    let f = field_text(mut rt.host, n)?
++    let i = field_ix(mut rt.host, n)
++    if rt.host.html_api.data[i].start != rt.host.html_api.data[i].end { return .None }
++    let unit = rt.host.html_api.data[i].end
++    let c = field_caret(mut rt.host, n, f, unit)
++    // Spaces at the end of a row go on past the edge of a text area. The caret waits there.
++    let room = if f.area { f.port } else { f.inner }
++    if !f.wrap || !f.area { if c.x < room.x - 1.0 || c.x > room.right() + 1.0 { return .None } }
++    if f.area { c.x = std.f32.max(std.f32.min(c.x, room.right() - 1.0), room.x) }
++    let low = std.f32.min(c.bottom(), f.port.bottom())
++    c.y = std.f32.max(c.y, f.port.y)
++    c.h = low - c.y
++    if c.h < 2.0 { return .None }
++    let around = rt.host.view.tree.boxes[f.box].origin
++    caret_seen(rt.host, around, map_bounds(box_matrix(rt.host, f.box, layout.NONE), c))
++}
++
++priv fn control_disabled_or_fixed(d: dom.Document, n: base.NodeId) -> bool {
++    html_tag(d, n) is "input" | "textarea" && (has_html(d, n, "disabled") || has_html(d, n, "readonly"))
++}
++
++priv fn font_size_of(h: Host, style: u32) -> f32 {
++    if style >= h.view.styles.pool.len() { return 16.0 }
++    let text = h.view.styles.pool[style].text
++    if text >= h.view.styles.texts.len() { return 16.0 }
++    h.view.styles.texts[text].size
++}
++
++/// Animation `a` is under way: the next frame will be another one.
++priv fn moves_now(h: Host, a: u32) -> bool {
++    let x: view Anim = h.cssom.anims[a]
++    if x.effect == NO_SLOT || x.ended || !x.timeline || x.scroll.is_some() || x.replaced == 1 { return false }
++    if frame_view(h, x.doc).retired { return false }
++    if !(x.pending is .None) { return true }
++    if x.start is .None || x.rate == 0.0 { return false }
++    let .Some(t) = current_time(h, a) else { return false }
++    compute_timing(h.cssom.effects[x.effect], .Some(t), x.rate < 0.0).phase is .Active
++}
++
++/// Something is being animated right now in some document.
++pub fn Host.in_motion(h: Host) -> bool {
++    for a in 0..h.cssom.anims.len().to_u32() { if moves_now(h, a) { return true } }
++    false
++}
++
++/// Take what the document's clipboard holds, and leave `text` in it.
++pub fn Host.swap_clipboard(mut h: Host, text: str) -> str { std.mem.replace(mut h.platform.realm.clipboard, base.own(text)) }
++
++/// The box of a node, or of what it is inside of: things in an `<svg>` have none.
++priv fn box_around(h: Host, n: base.NodeId) -> u32 {
++    let at = n
++    while at.is_some() && at.ix < h.doc.nodes.len() {
++        if at.ix < h.view.tree.of_node.len() && h.view.tree.of_node[at.ix] != layout.NONE { return h.view.tree.of_node[at.ix] }
++        at = h.doc.nodes[at.ix].parent
++    }
++    0
++}
++
++/// The boxes of this document that don't scroll along with it.
++pub fn Host.pinned_boxes(h: Host) -> Vec<u32> { [pin.box for pin in h.view.tree.pins] }
++
++/// The boxes of this document that look different from one frame to the next while the document itself doesn't
++/// change: what an animation moves, unless it sleeps, and what scripts draw on. Box 0: everything.
++pub fn Host.restless_boxes(h: Host) -> Vec<u32> {
++    let out: Vec<u32> = []
++    let framed = false
++    for a in 0..h.cssom.anims.len().to_u32() {
++        if !moves_now(h, a) { continue }
++        let x: view Anim = h.cssom.anims[a]
++        let e: view Effect = h.cssom.effects[x.effect]
++        if h.cssom.napping && x.asleep { continue }
++        if x.doc != h.at { framed = true; continue }
++        let b = if x.placed && h.cssom.staged_for != 0 { x.box } else { box_around(h, e.target) }
++        if b != layout.NONE && !out.contains(b) { out.push(b) }
++    }
++    for k in h.canvases.nodes.keys_view() {
++        if k >> 32 != h.at.to_u64() { framed = true; continue }
++        let n = base.NodeId { ix: k.to_u32() }
++        if n.ix >= h.view.tree.of_node.len() { continue }
++        let b = h.view.tree.of_node[n.ix]
++        if b != layout.NONE && !out.contains(b) { out.push(b) }
++    }
++    if framed {
++        for n in h.view.frames.keys_view() {
++            if n >= h.view.tree.of_node.len() { continue }
++            let b = h.view.tree.of_node[n]
++            if b != layout.NONE && !out.contains(b) { out.push(b) }
++        }
++    }
++    // The background of these is the background of everything.
++    let root = root_element(h.doc)
++    let body = h.doc.find(h.doc.root, base.atom.BODY)
++    for n in [root, body] { if n.is_some() && n.ix < h.view.tree.of_node.len() && out.contains(h.view.tree.of_node[n.ix]) { return [0] } }
++    out
++}
++
++/// Scrolling the document moves its pixels and does nothing else to them, but for the pinned boxes.
++pub fn Host.scrolls_plainly(h: Host) -> bool {
++    !h.view.styles.pool.any({ s => s.content_visibility_auto }) && !paint.fixes_backgrounds(h.view.styles)
++}
++
++/// A number that changes when boxes may have moved.
++pub fn Host.layouts(h: Host) -> u64 { h.view.solves }
++
++/// The tab of the page is shown, or another one is. Scripts are told.
++pub fn user_shown(mut rt: js.Runtime, on: bool) {
++    if rt.host.tools.minimized == !on { return }
++    rt.host.tools.minimized = !on
++    let doc = node_target(rt.host.doc, rt.host.doc.root)
++    let _ = fire_event(mut rt, doc, "visibilitychange", true, false, false)
++}
++
++/// An SVG file as a picture of `side` by `side` pixels. `.None`: these bytes are something else.
++pub fn Host.svg_picture(mut h: Host, bytes: Vec<u8>, side: u32) -> Option<raster.Bitmap> {
++    if !(sniff(bytes) is "image/svg+xml" | "text/xml") { return .None }
++    let d = html.parse(bytes, html.Options { charset: "utf-8" })
++    let root = svg_document_root(d)
++    if root.is_none() { return .None }
++    let size = paint.Picture.Vector(d.clone()).natural()
++    // Without a view box a new size would show another part of it, not all of it larger.
++    if ha(d, root, "viewBox") == "" && size.w > 0.0 && size.h > 0.0 {
++        let whole = d.atoms.intern("viewBox")
++        d.set_attr(root, whole, "0 0 ${size.w} ${size.h}")
++    }
++    let wide = d.atoms.intern("width")
++    let high = d.atoms.intern("height")
++    d.set_attr(root, wide, "$side")
++    d.set_attr(root, high, "$side")
++    let images = paint.Images.new()
++    images.items.push(.Vector(move d))
++    paint.picture_bitmap(mut h.db, images, 0)
++}
++
++/// Before the page is painted: what scripts drew and selected since the last time.
++pub fn Page.before_paint(mut p: Page) {
++    snapshot_ranges(mut p)
++    cv_prepare(mut p)
++}
+--- a/engine/web/host.blood
++++ b/engine/web/host.blood
+@@ -63,6 +63,8 @@
+     /// Off when only the text matters: no image, font or frame is loaded, and with `styles` off no
+     /// stylesheet either.
+     pub visuals: bool = true
++    /// Off: canvases have no WebGL, which the processor would have to draw (lood).
++    pub webgl: bool = true
+     pub styles: bool = true
+     /// Styles are for the extractors alone (css/reader.blood): no page or caller script runs, and nothing is laid out.
+     pub reader: bool = false
+@@ -158,6 +160,8 @@
+     /// The viewport of a phone: geom_phone.blood.
+     pub phone: Option<Phone> = .None
+     pub phone_dirty: bool = true
++    /// How often the document was laid out (lood: embed.blood).
++    pub solves: u64 = 0
+     pub scripts: Scripts = Scripts {}
+     /// The debugger of this document's target needs script source records.
+     pub debug_evals: bool = false
+@@ -188,6 +192,8 @@
+     /// `allow-top-navigation`.
+     boxed: bool = false
+     no_top: bool = false
++    /// With `allow-top-navigation-by-user-activation`: it may when someone has just done something.
++    top_by_hand: bool = false
+     pub opaque_origin: bool = false
+     pub context: u32 = NO_SLOT
+     /// Of a popup's blank document: the document that opened it, whose origin it has.
+@@ -225,6 +231,8 @@
+     scroll_due: Option<base.Point> = .None
+     /// A reload restore that was clamped while late content is still settling.
+     scroll_pending: Option<base.Point> = .None
++    /// It is still to be scrolled to what the fragment of its address names: arrive_scroll.blood.
++    aimed: bool = false
+     /// It hears `beforeunload` or `unload` now, and has heard that it goes: win_unload.blood.
+     /// `javascript:` addresses it was sent to.
+     script_urls: Vec<str> = []
+@@ -325,6 +333,8 @@
+     pub scroll: base.Point = base.Point { x: 0.0, y: 0.0 }
+     /// Counts style passes, and the one whose images were last looked for.
+     pub style_pass: u64 = 0
++    /// Of these, those in which nothing but animations went on, and no box had to be laid out again.
++    pub motions: u64 = 0
+     /// Continuous document versions already checked by a synchronous
+     /// style read without any effective tree change.
+     priv inert_start: u64 = 0
+@@ -334,6 +344,12 @@
+     priv swarms: Map<Kin, Swarm> = Map.new()
+     pub selected_range: Option<AbstractRange> = .None
+     pub style_images_at: u64 = 0
++    /// What the text in SVGs last asked for its fonts with: document version, style pass and fonts.
++    pub svg_fonts_at: [u64; 3] = [0; 3]
++    /// Elements that intersection observers look at, and all that those are in, and what version of the document and
++    /// `Cssom.watch_edits` that was for.
++    pub watched_over: Set<u32> = Set.new()
++    pub watched_at: [u64; 2] = [0; 2]
+     /// Nodes with `content-visibility: auto` that are near what shows. Whether all are, for a picture of the whole page.
+     pub sections: Set<u32> = Set.new()
+     pub sections_all: bool = false
+@@ -487,6 +503,15 @@
+     pub css_pictures: bool = false
+     pub pictures: paint.Images
+     pub paint_cache: paint.Cache
++    /// Find in page, in all documents: find_page.blood. `paint.Cache.mark_found` says what is in `finds`.
++    pub finds: Vec<u64> = []
++    pub find_count: u32 = 0
++    /// What a form that can't be sent wants to say, and at which control of which document.
++    pub said: str = ""
++    pub said_doc: u32 = 0
++    pub said_at: base.NodeId = base.NO_NODE
++    pub find_now: u32 = 0
++    pub find_serial: u32 = 0
+     pub db: fonts.FontDb
+     pub font: FontState
+     /// Events that came while something waited for others: handled first.
+@@ -562,6 +587,7 @@
+     }
+     h.at = ix
+     h.db.enter_document(ix)
++    if h.view.gone && h.doc.atoms.is_bare() { h.doc.atoms = base.Atoms.new() }
+ }
+ 
+ /// Change the view of document `ix` without entering it.
+--- a/engine/web/host_lend.blood
++++ b/engine/web/host_lend.blood
+@@ -46,6 +46,13 @@
+     std.mem.swap(mut a.css_pictures, mut b.css_pictures)
+     std.mem.swap(mut a.pictures, mut b.pictures)
+     std.mem.swap(mut a.paint_cache, mut b.paint_cache)
++    std.mem.swap(mut a.finds, mut b.finds)
++    std.mem.swap(mut a.find_count, mut b.find_count)
++    std.mem.swap(mut a.find_now, mut b.find_now)
++    std.mem.swap(mut a.find_serial, mut b.find_serial)
++    std.mem.swap(mut a.said, mut b.said)
++    std.mem.swap(mut a.said_doc, mut b.said_doc)
++    std.mem.swap(mut a.said_at, mut b.said_at)
+     std.mem.swap(mut a.db, mut b.db)
+     std.mem.swap(mut a.font, mut b.font)
+     std.mem.swap(mut a.backlog, mut b.backlog)
+--- a/engine/web/inspect.blood
++++ b/engine/web/inspect.blood
+@@ -150,6 +150,24 @@
+     /// The controller waits, not the engine (`Page.pump_ready`), and until when it may.
+     priv outside: bool = false
+     priv wake: u64 = 0
++    /// Someone sits at a window: scripts ask there (dialog_desk.blood), and a select opens a menu (select_picker.blood).
++    pub desk: bool = false
++    /// How many questions there were, and when the last was answered.
++    priv questions: u32 = 0
++    priv questioned: u64 = 0
++    /// Nobody wants to hear more of this page.
++    priv hushed: bool = false
++    /// Commands that end a page: how many have come, and how many were obeyed.
++    priv ends: u32 = 0
++    pub ended: u32 = 0
++    /// How long scripts stood still so far, for someone to answer.
++    pub stood: u64 = 0
++    /// The select whose menu is wanted, and its document.
++    pub picker: base.NodeId = base.NO_NODE
++    pub picker_doc: u32 = 0
++    /// Letters typed one after the other on a select, and when the last one came.
++    priv typed: str = ""
++    priv typed_at: u64 = 0
+     /// Out to the front process, from inside a dialog.
+     pub out: Option<ToolSink> = .None
+ }
+@@ -243,7 +261,8 @@
+         p.host.enter(back)
+         return .None
+     }
+-    p.runtimes[0].set_deadline(0)
++    // As long as any other task: nobody can leave a page while a listener of theirs doesn't end.
++    p.runtimes[0].set_deadline(deadline_in(p.host.o.settle_ms))
+     // Nothing outside of the heap holds bare values now.
+     p.runtimes[0].tidy()
+     p.runtimes[0].no_gc += 1
+@@ -267,6 +286,11 @@
+     p.runtimes[h.ix].tidy()
+     p.runtimes[h.ix].realm = 0
+     tools_jobs(mut p.runtimes[h.ix])
++    if p.runtimes[h.ix].terminated {
++        p.runtimes[h.ix].jobs.clear()
++        p.runtimes[h.ix].next_job = 0
++        p.runtimes[h.ix].set_deadline(deadline_in(1000))
++    }
+     after_task(mut p.runtimes[h.ix])
+     p.runtimes[h.ix].safepoint()
+     return_peers(mut p, h.realm)
+@@ -278,10 +302,8 @@
+ 
+ /// Where a script asked the document `doc` to go, and forget it. A `<meta>` refresh waits its time.
+ pub fn Page.take_refresh(mut p: Page, doc: u32) -> Option<(f64, str)> {
+-    let back = p.host.at
+-    p.host.enter(doc)
+-    let r = std.mem.replace(mut p.host.view.refresh, Option<(f64, str)>.None)
+-    p.host.enter(back)
++    let r: Option<(f64, str)> = .None
++    p.host.view_at(doc) { v => { r = std.mem.replace(mut v.refresh, Option<(f64, str)>.None) } }
+     r
+ }
+ 
+@@ -289,6 +311,8 @@
+ /// an attachment or failed request must not destroy the previous document.
+ pub fn Page.commit_frame(mut p: Page, doc: u32, id: net.ReqId, referrer: str, move head: net.Head, start_ns: u64) -> u32 {
+     if doc == 0 || doc >= p.host.documents() { return doc }
++    // Taken away while it was under way.
++    if frame_view(p.host, doc).retired { p.host.io.cancel(id); return doc }
+     let back = p.host.at
+     let gone: Vec<u64> = []
+     p.host.loads.for_each { id, l => if l.doc == doc { gone.push(id) } }
+@@ -321,6 +345,8 @@
+ /// Resolve a single link, never a path supplied by a remote client.
+ priv fn zone_file(mut p: Page, name: str) -> Option<Vec<u8>> {
+     if p.read_file("/usr/share/zoneinfo/$name") is .Some(data) { return .Some(data.clone()) }
++    // NixOS keeps them here.
++    if p.read_file("/etc/zoneinfo/$name") is .Some(data) { return .Some(data.clone()) }
+     let index = p.read_file("/usr/share/zoneinfo/tzdata.zi") ?? return .None
+     if index.len() > 1048576 { return .None }
+     let text = std.text.from_utf8_lossy(index)
+@@ -625,7 +651,9 @@
+         let message = if a.argc == 0 { "" } else { rt.to_text(rt.arg(a, 0))? }
+         let fallback = if kind != "prompt" || a.argc < 2 { "" } else { rt.to_text(rt.arg(a, 1))? }
+         // A page on its way out gets no answer, as in Chrome.
+-        let d = if rt.host.view.leaving { Dialog { kind: base.own(kind), message, fallback } } else { ask_dialog(mut rt.host, kind, message, fallback) }
++        let d = if rt.host.view.leaving { Dialog { kind: base.own(kind), message, fallback } }
++            else if rt.host.tools.desk { ask_desk(mut rt, kind, message, fallback) }
++            else { ask_dialog(mut rt.host, kind, message, fallback) }
+         return match id - TOOL_DIALOGS {
+             0 => js.UNDEFINED
+             1 => js.Value.bool(d.accepted)
+--- a/engine/web/page.blood
++++ b/engine/web/page.blood
+@@ -129,6 +129,7 @@
+         if p.host.o.replay_io { p.host.scheduler.network_burst = true }
+         p.host.on_event(move ev)
+         let _ = script_tasks(mut p)
++        if p.host.tools.outside && !p.host.o.replay_io { take_answers(mut p, now() + FRAME_NS) }
+         return true
+     }
+     p.host.scheduler.network_burst = false
+@@ -164,6 +165,7 @@
+     if move incoming is .Some(ev) {
+         p.host.on_event(move ev)
+         let _ = script_tasks(mut p)
++        if p.host.tools.outside && !p.host.o.replay_io { take_answers(mut p, now() + FRAME_NS) }
+         true
+     } else {
+         if p.host.tools.outside { p.host.tools.wake = wake }
+@@ -171,6 +173,17 @@
+     }
+ }
+ 
++/// Take what else the network has brought. Who draws between turns would else pay with a picture for each head, chunk
++/// and end of an answer. One that belongs to no load of ours is for the controller to see first.
++priv fn take_answers(mut p: Page, until: u64) {
++    while p.host.backlog.is_empty() && !p.host.unsettled && now() < until {
++        let .Some(ev) = move p.host.io.next(0) else { return }
++        if !p.host.loads.contains(event_id(ev)) { p.host.backlog.push(move ev); return }
++        p.host.on_event(move ev)
++        let _ = script_tasks(mut p)
++    }
++}
++
+ /// Load `url` and return once its response has started. Follow it with `wait`.
+ pub fn Page.goto(mut p: Page, url: str) -> Loaded fails { LoadError } { p.goto_timed(url, 30_000)? }
+ 
+--- a/engine/web/page_render.blood
++++ b/engine/web/page_render.blood
+@@ -104,6 +104,9 @@
+         if alone { tick(mut h, true) }
+         let retained_pool = styles_changed(mut h, before, whole)
+         if alone && !h.cssom.anims.is_empty() { begin_pending(mut h) }
++        // With scripts they begin with the next frame. No task may be left to ask for one, while the page still waits
++        // for a picture.
++        if !alone && waits_to_begin(h) { h.request_frame(0.0) }
+         if quiet && h.view.styles.size_parents.is_empty() && h.view.styles.epoch == before.epoch &&
+             rebind(mut h, before.of_node, before.pseudos) {
+             // Not one box comes out different.
+@@ -150,7 +153,16 @@
+     let t1 = now()
+     if h.view.style_pass != passes { h.work.styles += 1; h.work.style_ns += t1 - t0 }
+     let dirty = h.view.layout_dirty
+-    let there = solve_requested(mut h,reason,target,clean)
++    // An animation went on, and only how far something scrolls that nobody can scroll is from before. The window needs
++    // no layout for that, and when scripts do, no box comes out elsewhere.
++    let loose = !dirty && h.view.tree.loose && !h.cssom.dozing
++    let was = (h.view.solves, h.view.tree.boxes.len(), h.view.tree.spliced)
++    if loose { h.view.layout_dirty = true }
++    let there = solve_requested(mut h,reason,target,clean && !loose)
++    if loose {
++        if h.view.tree.loose { h.view.layout_dirty = false }
++        else if h.view.tree.boxes.len() == was.1 && h.view.tree.spliced == was.2 { h.view.solves = was.0 }
++    }
+     if dirty && !h.view.layout_dirty {
+         h.work.layouts += 1
+         h.work.layout_ns += now() - t1
+@@ -164,6 +176,7 @@
+     if !h.view.layout_dirty { return true }
+     let absent = target.is_some() && h.o.layout_mode is .Demand | .Batch && no_box(h,target)
+     if absent && !h.o.check_layout { return false }
++    h.view.solves += 1
+     h.paint_cache.forget_scene()
+     if h.view.inline_reads.candidate != layout.NONE { h.view.inline_reads = InlineReads {} }
+     h.fonts_ready()
+@@ -338,7 +351,7 @@
+     let back = h.at
+     // Parents come before their frames, so frames have their size by now.
+     for d in 0..h.documents() {
+-        if inactive_frame(h, d) { continue }
++        if inactive_frame(h, d) || late_loads_rest(h, d) { continue }
+         h.enter(d)
+         if h.view.phase is .Failed | .Empty | .Requested { continue }
+         if style_images(mut h) { any = true }
+@@ -355,7 +368,11 @@
+         h.layout_for("resources")
+         h.size_frames()
+         if lazy_images(mut h) { any = true }
+-        paint.want_svg_fonts(h.doc, h.view.styles, mut h.db)
++        let now = [h.doc.version, h.view.style_pass, h.db.version]
++        if h.view.svg_fonts_at != now {
++            h.view.svg_fonts_at = now
++            paint.want_svg_fonts(h.doc, h.view.styles, mut h.db)
++        }
+         let _ = h.load_missing_fonts()
+         if h.load_wanted_fonts() { any = true }
+     }
+@@ -590,9 +607,12 @@
+ 
+ /// Shared by the screen and paged paint devices after layout.
+ pub fn Host.prepare_pictures(mut h: Host, clip: base.Rect) {
+-    tree_in_order(mut h)
++    tree_for_picture(mut h)
+     paint_frames(mut h, clip)
+     h.paint_cache.scene_for(h.at, h.view.style_pass)
++    show_clocks(mut h)
++    // An animation that goes on makes a style pass of its own.
++    h.paint_cache.calm = true
+     h.clock.start()
+     h.pictures.by_node.clear()
+     // Like frame pictures these belong to one document. Keep authored
+@@ -610,7 +630,8 @@
+         } else if h.doc.is_element(n,base.atom.INPUT) {
+             let kind = input_type(h.doc,n)
+             if input_default_mode(kind) || kind == "file" { continue }
+-            let value = input_clean(h.doc,n,kind,h.html_api.data[ix].value)
++            // A number while it's typed, and what is typed of a date or a colour.
++            let value = unfinished(h,n,kind) ?? field_raw(h,n)
+             if kind == "password" {
+                 let masked = ""
+                 for _ in value.chars() { masked.push("•") }
+@@ -621,13 +642,15 @@
+     }
+     let shown: Vec<(u32, u32)> = []
+     let density: Map<u32,f32> = Map.new()
++    let waiting: Set<u32> = Set.new()
+     h.view.images.for_each { node, use =>
+         if h.pictures.by_url.get_view(h.images[use.ix].name()) is .Some(at) {
+             shown.push((node, at.to_owned()))
+             if use.density != 1.0 { density.insert(node,use.density) }
+-        }
++        } else if h.images[use.ix].state is .Loading { let _ = waiting.insert(node) }
+     }
+     h.pictures.density = move density
++    h.pictures.waiting = move waiting
+     h.view.sprites.for_each { node,ix =>
+         if ix < h.images.len() && h.images[ix].sprite_ok && h.images[ix].svg && h.pictures.find(h.images[ix].name()) is .Some(at) {
+             shown.push((node,at))
+@@ -641,12 +664,18 @@
+ 
+ /// Paint the frames of the current document that show in `clip`, each into a picture of its own.
+ priv fn paint_frames(mut h: Host, clip: base.Rect) {
+-    if h.view.frames.is_empty() { return }
++    let seen = h.paint_cache.reels.set_aside()
++    let inside: Vec<paint.Seen> = []
++    if h.view.frames.is_empty() { h.paint_cache.reels.give_back(move seen, move inside); return }
+     h.size_frames(true)
+-    let todo: Vec<(u32, u32)> = []
++    let todo: Vec<(u32, u32, base.Rect)> = []
+     h.view.frames.for_each { node, d =>
+         if h.content_box(base.NodeId { ix: node }) is .Some(r) {
+-            if !r.intersect(clip).is_empty() { todo.push((node, d)) }
++            // Where it shows, with the transforms around it: a slider moves its frames into view so. Those in depth are
++            // only guessed at here, so its place without them counts too.
++            let b = h.view.tree.of_node[node]
++            let at = map_bounds(box_matrix(h, b, 0), own_rect(h, b))
++            if !at.intersect(clip).is_empty() || !r.intersect(clip).is_empty() { todo.push((node, d, at)) }
+         }
+     }
+     let me = h.at
+@@ -669,6 +698,7 @@
+         }
+         let map = if sad { failure_picture(area.w, area.h, h.o.scale) } else { h.paint(area, base.TRANSPARENT) }
+         h.enter(me)
++        h.paint_cache.reels.note_frame(todo[i].2.intersect(clip), mut inside)
+         if h.view.frame_pictures.lookup(todo[i].0) is .Some(at) {
+             h.pictures.items[at] = .Pixels(move map)
+         } else {
+@@ -677,6 +707,7 @@
+             h.view.frame_pictures.insert(todo[i].0, at)
+         }
+     }
++    h.paint_cache.reels.give_back(move seen, move inside)
+ }
+ 
+ /// Forget the page and its frames, keeping system fonts and options: the start of a navigation.
+@@ -788,10 +819,24 @@
+     }
+ }
+ 
++/// Look at what is selected in each document now.
++pub fn Page.note_selections(mut p: Page) { snapshot_ranges(mut p) }
++
++/// What is selected in a document as a number that changes with it. As of the last `Page.note_selections`.
++pub fn selected_mark(v: View) -> u64 {
++    let .Some(r) = v.selected_range else { return 0 }
++    if r.start == r.end { return 0 }
++    let a = r.start.node.ix.to_u64() << 32 | r.start.at.to_u64()
++    let b = r.end.node.ix.to_u64() << 32 | r.end.at.to_u64()
++    (a.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ b).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++}
++
+ /// Convert UTF-16 DOM range endpoints once for paint's byte-indexed glyphs.
+ /// A range never crosses document boundaries, even during frame painting.
+ pub fn paint_selection(mut h: Host) {
+     h.paint_cache.selection.clear()
++    if h.find_serial != 0 { h.paint_cache.mark_found(h.at, h.find_serial, h.finds, h.find_now) }
++    select_field(mut h)
+     let handle = h.dom.selection.range
+     let selected = h.view.selected_range
+     if handle.is_some() && handle.ix < h.slots.abstract_range.at.len() { selected = .Some(h.slots.abstract_range.at[handle.ix]) }
+@@ -831,7 +876,7 @@
+     let back = p.host.at
+     let resized: Vec<u32> = []
+     for d in 0u32..p.host.documents() {
+-        if inactive_frame(p.host, d) { continue }
++        if inactive_frame(p.host, d) || frame_rests(p.host, d) { continue }
+         p.host.enter(d)
+         if !(p.host.view.phase is .Interactive | .Complete) || p.host.view.size.w <= 0.0 { continue }
+         if p.host.view.frames.is_empty() { p.host.ensure_style(); continue }
+@@ -845,6 +890,8 @@
+     // Pictures and fonts that only styles name are asked for once something would show them.
+     if p.host.view.phase is .Interactive | .Complete { let _ = p.host.start_late_loads() }
+     p.host.enter(back)
++    let dozing = std.mem.replace(mut p.host.cssom.dozing, false)
+     for d in resized { if p.open_heap(d) is .Some(h) { user_resized(mut p.runtimes[h.ix]); p.close_heap(h) } }
++    p.host.cssom.dozing = dozing
+     !resized.is_empty()
+ }

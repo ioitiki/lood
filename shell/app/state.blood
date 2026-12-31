@@ -1,0 +1,742 @@
+/// What the window knows, and what each thing the user or a page does changes in it.
+namespace lood
+
+/// A tab. The page itself lives in another process; this is what it last told us.
+pub struct Tab {
+    id: u64
+    space: u64
+    url: str
+    title: str = ""
+    pinned: bool = false
+    /// A process stands behind it. Pinned and restored tabs start one when first looked at.
+    live: bool = false
+    loading: bool = false
+    progress: f32 = 0.0
+    can_back: bool = false
+    can_forward: bool = false
+    secure: bool = false
+    error: str = ""
+    tint: u32 = NO_TINT
+    bg: u32 = 0xffffff
+    /// The last picture of the page, its size in pixels, and how many of them make a point.
+    img: ui.ImageId = ui.ImageId.none()
+    iw: f32 = 0.0
+    ih: f32 = 0.0
+    iscale: f32 = 1.0
+    /// Some lines of it, and whether the page keeps its content in the middle when its width changes.
+    lines: Vec<u8> = []
+    middle: bool = false
+    /// Opened since the last frame, so that it can come in.
+    fresh: bool = false
+    /// Where it is held, or was held last.
+    hand: Option<Drag> = .None
+    /// The last trouble it had, still on show while it fades.
+    woe: str = ""
+    scroll_y: f32 = 0.0
+    page_h: f32 = 0.0
+    /// When it last scrolled.
+    moved_at: u64 = 0
+    icon: ui.ImageId = ui.ImageId.none()
+    icon_look: IconLook = IconLook {}
+    /// Whether to look on disk for the icon of its site.
+    seek: bool = true
+    thumb: ui.ImageId = ui.ImageId.none()
+    thumb_w: f32 = 0.0
+    thumb_h: f32 = 0.0
+    caret: Option<ui.Rect> = .None
+    /// Its colour, if the page has said, and when it last moved or something was typed.
+    caret_ink: u32 = NO_TINT
+    caret_at: u64 = 0
+    link: str = ""
+    cursor: ui.PointerCursor = .Default
+    /// The address its title is of.
+    named: str = ""
+    /// Where a pinned tab goes back to when it is closed, and what that is called.
+    home: str = ""
+    home_name: str = ""
+    zoom: f32 = 1.0
+    /// What the page was last told about its place.
+    said_w: f32 = 0.0
+    said_h: f32 = 0.0
+    said_scale: f32 = 0.0
+    said_seen: bool = true
+    said_at: u64 = 0
+    /// Its page has said something about the address asked for.
+    began: bool = false
+    /// When the user last clicked or pressed a key in it, and last asked it for a copy.
+    touched: u64 = 0
+    copied_at: u64 = 0
+    /// What its page asks, or asked last.
+    ask: Ask = Ask {}
+    find: Find = Find {}
+    /// The keyboard is where text goes in, and what is selected: 0 nothing, 1 what can be copied, 2 or cut as well.
+    takes: bool = false
+    chosen: i32 = 0
+    /// Someone has done something in it since it started, when it was asked whether it may go, and when it said no.
+    used: bool = false
+    leaving: u64 = 0
+    kept_at: u64 = 0
+    /// The colour the page has said last, when, and how many came before it without a rest.
+    tint_said: u32 = NO_TINT
+    tint_at: u64 = 0
+    tint_run: u32 = 0
+}
+
+pub struct Space {
+    id: u64
+    name: str
+    hue: f32
+    /// The tab on show, 0 when there is none, and the one beside it.
+    at: u64 = 0
+    beside: u64 = 0
+    share: f32 = 0.5
+    /// The row last lit, for the patch to fade at when a pinned tab takes over.
+    row_was: u64 = 0
+    /// How far its list is scrolled, and the tab and the room it was last scrolled for.
+    top: f32 = 0.0
+    brought: u64 = 0
+    tall: f32 = 0.0
+    /// What its list goes by in the window. The heir of a removed space has that one's, so that the one list becomes the
+    /// other. 0: its own number.
+    list: u64 = 0
+}
+
+fn Space.key(p: Space) -> u64 { if p.list != 0 { p.list } else { p.id } }
+
+/// One line of the command bar.
+pub enum Hit {
+    Go { url: str }
+    Ask { query: str }
+    Open { id: u64 }
+    Past { url: str, title: str }
+    Act { act: Act }
+}
+
+@derive(Copy, Eq)
+pub enum Act { Split, Theme, Space, CopyUrl, Pin, Reload, CloseTab, Reopen, Sidebar }
+
+pub struct Bar {
+    open: bool = false
+    /// The tab whose address is being edited; 0 when what is picked opens in a new one.
+    edit: u64 = 0
+    field: ui.TextField = ui.TextField {}
+    hits: Vec<Hit> = []
+    pick: u64 = 0
+}
+
+/// A tab held by the pointer, which has it at `across` and `grab` of its width and height. `landed`: let go over the
+/// page, where it stays.
+@derive(Copy)
+pub struct Drag { id: u64, x: f32, y: f32, grab: f32, moved: bool, across: f32 = 0.0, landed: bool = false }
+
+/// What turned a list last: a wheel, a finger on a touchpad, or the window to show a tab.
+@derive(Copy, Eq)
+pub enum Roll { Wheel, Finger, Show }
+
+/// How far a load has come, in the address. `on` until it ends.
+@derive(Copy)
+pub struct Tide { tab: u64 = 0, level: f32 = 0.0, on: bool = false }
+
+/// A menu at a point: for a tab of the sidebar, for a page and the link under the pointer, or for a space.
+pub struct Menu { x: f32, y: f32, tab: u64, link: str = "", page: bool = false, space: u64 = 0 }
+
+@derive(Copy, Eq)
+pub enum Clip { Cut, Copy, Paste }
+
+@derive(Copy)
+pub struct Wheel { tab: u64 = 0, left: f32 = 0.0, x: f32 = 0.0, y: f32 = 0.0, mods: u32 = 0, due: u64 = 0 }
+
+pub struct Visit { url: str, title: str }
+
+pub struct St {
+    tabs: Vec<Tab> = []
+    spaces: Vec<Space> = []
+    space: u64 = 0
+    next: u64 = 1
+    win: ui.WindowInfo = ui.WindowInfo { w: 1360.0, h: 860.0 }
+    now: u64 = 0
+    dark: bool = true
+    side_on: bool = true
+    side_w: f32 = 244.0
+    side_from: f32 = 0.0
+    /// The hidden sidebar looks in while the pointer is at the edge.
+    peek: bool = false
+    /// It was looking in when it was told to stay.
+    docks: bool = false
+    dock_at: u64 = 0
+    /// The keyboard goes to the page beside.
+    on_beside: bool = false
+    share_from: f32 = 0.0
+    bar: Bar = Bar {}
+    menu: Option<Menu> = .None
+    /// The menu of a page, once the page has said what is selected or isn't answering; since when, and for which press.
+    soon: Option<Menu> = .None
+    soon_at: u64 = 0
+    soon_n: u32 = 0
+    naming: Option<Naming> = .None
+    /// The menu of a field in a page, or the last one while it fades.
+    choice: Choice = Choice {}
+    /// What a form has to say, and what the thing under the pointer is called, once that rests at a point of the window.
+    said: Said = Said {}
+    tip: str = ""
+    tip_was: str = ""
+    tip_x: f32 = 0.0
+    tip_y: f32 = 0.0
+    tip_at: u64 = 0
+    drag: Option<Drag> = .None
+    wheel: Wheel = Wheel {}
+    toast: str = ""
+    /// The last ones said, still on show while they fade.
+    toast_was: str = ""
+    link_was: str = ""
+    beside_was: u64 = 0
+    /// Which of the two halves of the page's place is the left one, and half of a split that was closed: its page stays
+    /// on show until the other half has taken its room.
+    flip: bool = false
+    parted: Option<Tab> = .None
+    parted_left: bool = false
+    /// What each half last had to find, for while that card fades.
+    finds: [Find; 2] = [Find {}, Find {}]
+    toast_n: u64 = 0
+    /// Something to say as soon as the window takes a message.
+    word: str = ""
+    /// Where the pointer is, when that is a page.
+    over: u64 = 0
+    /// Its buttons that are down, as the page counts them.
+    held: u32 = 0
+    resizing: bool = false
+    rolled: Roll = .Show
+    /// The load on show, the one before it while it fades, and which of two places the first one has.
+    tide: Tide = Tide {}
+    ebb: Tide = Tide {}
+    tide_at: u64 = 0
+    /// The last menu and its rows, for while it fades.
+    menu_was: Option<Menu> = .None
+    menu_rows: Vec<MenuRow> = []
+    menu_hue: f32 = 0.0
+    /// The tab whose preview is up or about to be, since when, and the last one shown.
+    hint: u64 = 0
+    hint_y: f32 = 0.0
+    hint_at: u64 = 0
+    hint_was: u64 = 0
+    hint_before: u64 = 0
+    /// The pointer left a row whose preview was up. Until then it stays, and until then the next one comes at once.
+    hint_stays: u64 = 0
+    hint_next: u64 = 0
+    /// How often the spaces were counted anew, so that the one on show does not slide when one before it goes.
+    counted: u64 = 0
+    visits: Vec<Visit> = []
+    closed: Vec<str> = []
+    orders: Vec<Order> = []
+    /// Pictures of closed tabs, to give back.
+    spent: Vec<ui.ImageId> = []
+    /// The mark as the pen has it now, what the pen is at and since when, and when it was put down.
+    mark: ui.ImageId = ui.ImageId.none()
+    pen: Writing = .No
+    pen_since: u64 = 0
+    pen_from: u64 = 0
+    pen_moves: bool = false
+    /// Something that is kept between runs may have changed, and when the session is written next.
+    changed: bool = true
+    save_at: u64 = 0
+    /// The keyboard is to go to the page on show at the next turn.
+    refocus: bool = false
+    clip: Option<str> = .None
+    want_paste: u64 = 0
+}
+
+pub enum Msg {
+    Nothing
+    Win { info: ui.WindowInfo }
+    Tick
+    Side
+    Peek { on: bool }
+    SideDrag { ev: ui.DragEvent }
+    ShareDrag { ev: ui.DragEvent }
+    Theme
+    Pick { id: u64 }
+    PickAt { n: u64 }
+    Step { by: i64 }
+    Close { id: u64 }
+    CloseThis
+    Reopen
+    Pin { id: u64 }
+    PinThis
+    CopyUrl
+    /// The pointer rests on a tab's row, whose upper edge is at `y`; 0 when it left.
+    Hint { id: u64, y: f32 }
+    Twin { id: u64 }
+    TabDrag { id: u64, ev: ui.DragEvent }
+    Roll { dy: f32, how: Roll }
+    Split { id: u64 }
+    Unsplit
+    ToSpace { at: u64 }
+    StepSpace { by: i64 }
+    GoHome { id: u64 }
+    NewSpace
+    Back
+    Forward
+    Reload
+    Stop
+    /// The bar was clicked beside its text.
+    BarFocus
+    Zoom { by: f32 }
+    Dial { url: str }
+    /// Load again a page that failed, whichever half of a split it is in.
+    Retry { id: u64 }
+    BarOpen { edit: bool }
+    BarShut
+    BarEdit { change: ui.FieldChange }
+    BarStep { by: i64 }
+    BarPick { at: u64 }
+    BarGo
+    Menu { x: f32, y: f32, tab: u64 }
+    MenuShut
+    SpaceMenu { x: f32, y: f32, id: u64 }
+    NameSpace { id: u64 }
+    NameFocus
+    NameEdit { change: ui.FieldChange }
+    NameDone { keep: bool }
+    HueSpace { id: u64, hue: f32 }
+    DropSpace { id: u64 }
+    Clip { id: u64, how: Clip }
+    FindOpen
+    FindShut
+    FindEdit { id: u64, change: ui.FieldChange }
+    FindStep { by: i64 }
+    /// A click beside the text: the keyboard goes there.
+    FindFocus { id: u64 }
+    OpenLink { url: str }
+    CopyText { text: str, said: str }
+    ToastOver { n: u64 }
+    Page { id: u64, ev: ui.InputEvent }
+    Choice { ev: ui.InputEvent }
+    /// A click on one of the answers to a page, and Enter or Escape for one.
+    Answer { id: u64, how: Reply }
+    AskKey { id: u64, yes: bool }
+    AskStep { id: u64, by: i64 }
+    AskEdit { id: u64, change: ui.FieldChange }
+    /// A click beside them: the keyboard goes to the question.
+    AskFocus { id: u64 }
+}
+
+const PAD: f32 = 8.0
+/// How high the row with the window's own buttons is on a Mac.
+priv const LIGHTS_H: f32 = 32.0
+const SIDE_MIN: f32 = 200.0
+const SIDE_MAX: f32 = 400.0
+const FRAME: u64 = 8_000_000
+
+/// Hues for new spaces, in turn. The first is the namesake.
+const HUES: [f32; 6] = [26.0, 285.0, 235.0, 165.0, 60.0, 345.0]
+const SPACE_NAMES: [str; 6] = ["Home", "Work", "Reading", "Garden", "Studio", "Night"]
+
+/// What a first start finds pinned.
+priv const FIRST_PINS: [(str, str); 4] = [
+    ("https://news.ycombinator.com/", "Hacker News"), ("https://en.wikipedia.org/wiki/Blood", "Wikipedia")
+    ("https://github.com/", "GitHub"), ("https://developer.mozilla.org/", "MDN")
+]
+
+fn first_state() -> St {
+    let s = St {}
+    for i in 0..3u64 { s.spaces.push(Space { id: i + 1, name: SPACE_NAMES[i], hue: HUES[i] }) }
+    for p in FIRST_PINS { let _ = s.add_tab(p.0, p.1, 1, true) }
+    s
+}
+
+fn St.find(s: St, id: u64) -> Option<u64> {
+    for i in 0..s.tabs.len() { if s.tabs[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn St.here(s: St) -> u64 { s.spaces[s.space].id }
+
+/// The tab the keyboard and the address belong to, 0 when there is none.
+fn St.focused(s: St) -> u64 {
+    let p = s.spaces[s.space]
+    if s.on_beside && p.beside != 0 { p.beside } else { p.at }
+}
+
+/// The tab of `sp` its light lies on: the one in use, of two that share the page.
+fn St.lit_in(s: St, sp: Space) -> u64 {
+    if sp.id == s.here() { s.focused() } else { sp.at }
+}
+
+fn St.focused_ix(s: St) -> Option<u64> { s.find(s.focused()) }
+
+/// The part of the window the page has, once everything has come to rest.
+fn St.area(s: St) -> ui.Rect {
+    let x = if s.side_on { s.side_w } else { PAD }
+    let y = s.card_top()
+    ui.Rect.new(x, y, std.f32.max(s.win.w - x - PAD, 80.0), std.f32.max(s.win.h - y - PAD, 80.0))
+}
+
+/// Where the page begins. The window's own buttons are over the sidebar on a Mac, and need a strip without it.
+fn St.card_top(s: St) -> f32 { if on_mac() && !s.side_on { LIGHTS_H } else { PAD } }
+
+/// How wide the left page is when two share `w`.
+fn left_share(w: f32, share: f32) -> f32 { std.f32.floor((w - PAD) * share) }
+
+fn St.page_size(s: St, id: u64) -> ui.Size {
+    let a = s.area()
+    let p = s.spaces[s.space]
+    if p.beside == 0 { return ui.Size { w: a.w, h: a.h } }
+    let l = left_share(a.w, p.share)
+    ui.Size { w: if id == p.beside { a.w - l - PAD } else { l }, h: a.h }
+}
+
+fn St.on_show(s: St, id: u64) -> bool {
+    let p = s.spaces[s.space]
+    id != 0 && (p.at == id || p.beside == id)
+}
+
+fn St.tell(mut s: St, id: u64, move cmd: Cmd) {
+    // The page takes these as an answer, and as the end of its menu.
+    if cmd.op == "go" || cmd.op == "reload" || cmd.op == "stop" || cmd.op == "back" || cmd.op == "forward" {
+        if s.choosing(id) { s.shut_choice() }
+        if s.find(id) is .Some(i) { s.tabs[i].ask.open = false }
+    }
+    s.orders.push(.Say { tab: id, cmd })
+}
+
+fn St.add_tab(mut s: St, url: str, title: str, space: u64, pinned: bool) -> u64 {
+    let id = s.next
+    s.next += 1
+    // Those of the first moment are simply there.
+    s.tabs.push(Tab { id, space, url: url.clone(), named: url.clone(), title: title.clone(), pinned, fresh: s.now != 0 })
+    s.anchor()
+    id
+}
+
+/// Start the page of a tab that has none yet.
+fn St.wake(mut s: St, id: u64) {
+    let .Some(i) = s.find(id) else { return }
+    if s.tabs[i].live { return }
+    let size = s.page_size(id)
+    let zoom = s.tabs[i].zoom
+    let t = Tab { live: true, loading: true, error: "", said_w: size.w / zoom, said_h: size.h / zoom,
+        said_scale: s.win.scale * zoom, said_seen: true, began: false, caret: .None, link: "", cursor: .Default, ask: Ask {}, find: Find {}, takes: false, chosen: 0, used: false, leaving: 0, kept_at: 0, ..s.tabs[i].clone() }
+    s.orders.push(.Open { tab: id, url: t.url.clone(), w: t.said_w, h: t.said_h, scale: t.said_scale, dark: s.dark })
+    s.tabs[i] = t
+}
+
+/// The tab goes to another site, so what it has of the last one's look goes.
+fn St.leave_site(mut s: St, i: u64) {
+    if !s.tabs[i].icon.is_none() { s.spent.push(s.tabs[i].icon) }
+    s.tabs[i].icon = ui.ImageId.none()
+    s.tabs[i].icon_look = IconLook {}
+    s.tabs[i].tint = NO_TINT
+    s.tabs[i].tint_said = NO_TINT
+    s.tabs[i].tint_run = 0
+    s.tabs[i].seek = true
+}
+
+/// The window follows a page that changes its colour now and then. One that never rests would keep the whole window
+/// changing: after a few in a row it waits for the page to come to rest.
+fn St.take_tint(mut s: St, i: u64, tint: u32) {
+    let t = s.tabs[i]
+    if tint == t.tint_said { return }
+    let run = if t.tint_at != 0 && s.now < t.tint_at + CALM_NS { t.tint_run.wrapping_add(1) } else { 0 }
+    if run < 6 { s.tabs[i].tint = tint }
+    s.tabs[i].tint_said = tint
+    s.tabs[i].tint_at = std.num.max<u64>(s.now, 1)
+    s.tabs[i].tint_run = run
+}
+
+const CALM_NS: u64 = 500_000_000
+
+fn St.tint_due(mut s: St) -> bool {
+    let any = false
+    for i in 0..s.tabs.len() {
+        let t = s.tabs[i]
+        if t.tint != t.tint_said && s.now >= t.tint_at + CALM_NS { s.tabs[i].tint = t.tint_said; any = true }
+    }
+    any
+}
+
+/// Whether a tab held at `x` would land beside the page if it were let go.
+fn St.lands(s: St, id: u64, x: f32) -> bool {
+    let p = s.spaces[s.space]
+    x >= s.side_w + PULL && p.at != 0 && p.at != id && p.beside != id
+}
+
+/// Put a tab on show, in the place that has the keyboard.
+fn St.show(mut s: St, id: u64) {
+    let .Some(i) = s.find(id) else { return }
+    if s.tabs[i].space != s.here() {
+        s.resizing = false
+        for k in 0..s.spaces.len() { if s.spaces[k].id == s.tabs[i].space { s.space = k } }
+        s.on_beside = false
+    }
+    let k = s.space
+    if s.spaces[k].beside == id { s.on_beside = true }
+    else if s.spaces[k].at == id { s.on_beside = false }
+    else if s.on_beside && s.spaces[k].beside != 0 { s.spaces[k].beside = id }
+    else { s.spaces[k].at = id }
+    s.wake(id)
+    // The other half of a split is on show too.
+    let (one, two) = (s.spaces[k].at, s.spaces[k].beside)
+    if one != 0 { s.wake(one) }
+    if two != 0 { s.wake(two) }
+}
+
+/// The tabs of a space that aren't pinned, in the order the sidebar has them.
+fn St.row_ids(s: St, space: u64) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for t in s.tabs { if t.space == space && !t.pinned { v.push(t.id) } }
+    v
+}
+
+fn St.pin_ids(s: St, space: u64) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for t in s.tabs { if t.space == space && t.pinned { v.push(t.id) } }
+    v
+}
+
+/// Every tab of the space on show in the order Ctrl+Tab walks them.
+fn St.walk(s: St) -> Vec<u64> { s.walk_of(s.here()) }
+
+fn St.walk_of(s: St, space: u64) -> Vec<u64> {
+    let v = s.pin_ids(space)
+    v.append_copy(s.row_ids(space))
+    v
+}
+
+fn St.open_url(mut s: St, url: str, beside: bool) {
+    let id = s.add_tab(url, "", s.here(), false)
+    // It takes the place that has the keyboard, as a tab picked from the list does.
+    if beside { s.spaces[s.space].beside = id; s.on_beside = true }
+    s.show(id)
+}
+
+/// How long a page may take to say whether it has something unsaved, and how long its no holds.
+const LEAVE_NS: u64 = 400_000_000
+priv const KEPT_NS: u64 = 10_000_000_000
+
+/// Close a tab the way a person does. A page that someone has done something in is asked first, and closing it again
+/// soon after means it.
+fn St.leave(mut s: St, id: u64) {
+    let .Some(i) = s.find(id) else { return }
+    let t = s.tabs[i]
+    if !t.live || !t.used || t.error != "" || t.ask.open || t.leaving != 0 || t.kept_at != 0 && s.now < t.kept_at + KEPT_NS { s.close(id); return }
+    s.tabs[i].leaving = std.num.max<u64>(s.now, 1)
+    s.tell(id, Cmd { op: "close" })
+}
+
+/// Pages that were asked and don't answer go all the same.
+fn St.leave_due(mut s: St) -> bool {
+    let late: Vec<u64> = []
+    for t in s.tabs { if t.leaving != 0 && s.now >= t.leaving + LEAVE_NS { late.push(t.id) } }
+    for id in late { if s.focused() == id { s.refocus = true }; s.close(id); s.changed = true }
+    !late.is_empty()
+}
+
+fn St.close(mut s: St, id: u64) {
+    let .Some(i) = s.find(id) else { return }
+    if s.on_show(id) && (s.toast == UNSAVED || s.toast == UNSAVED_CLOSE) { s.toast = "" }
+    if s.tabs[i].live { s.orders.push(.Close { tab: id }) }
+    let here = s.spaces[s.space]
+    if here.beside != 0 && (here.at == id || here.beside == id) {
+        s.parted = .Some(s.tabs[i].clone())
+        s.parted_left = here.at == id
+        // The right one stays what it is, and is the left one from now on.
+        if s.parted_left { s.flip = !s.flip }
+    }
+    s.forget_pictures(i)
+    // A pinned tab stays where it is and only goes to sleep.
+    let pinned = s.tabs[i].pinned
+    let order = s.walk_of(s.tabs[i].space)
+    if s.drag is .Some(d) && d.id == id { s.drag = .None }
+    if s.menu is .Some(m) && m.tab == id { s.menu = .None }
+    for k in 0..s.spaces.len() {
+        // The keyboard is in the space on show; splits elsewhere don't move it.
+        if s.spaces[k].beside == id {
+            s.spaces[k].beside = 0
+            if k == s.space { s.on_beside = false; s.resizing = false }
+        }
+        if s.spaces[k].at != id { continue }
+        if s.spaces[k].beside != 0 {
+            s.spaces[k].at = s.spaces[k].beside
+            s.spaces[k].beside = 0
+            if k == s.space { s.on_beside = false; s.resizing = false }
+        } else {
+            s.spaces[k].at = neighbour(order, id, s)
+        }
+    }
+    if pinned {
+        if s.tabs[i].strays() && host_of(s.tabs[i].url) != host_of(s.tabs[i].home) { s.leave_site(i) }
+        let t = s.tabs[i]
+        let (url, title) = if t.strays() { (t.home.clone(), t.home_name.clone()) } else { (t.url.clone(), t.title.clone()) }
+        s.tabs[i] = Tab { id: t.id, space: t.space, named: url.clone(), url, title, home: t.home.clone(), home_name: t.home_name.clone(), pinned: true, icon: t.icon, icon_look: t.icon_look, seek: t.seek, tint: t.tint, tint_said: t.tint, zoom: t.zoom }
+    } else {
+        if s.tabs[i].url != "" { s.closed.push(s.tabs[i].url.clone()) }
+        let old = s.tabs[i].icon
+        if !old.is_none() { s.spent.push(old) }
+        let _ = try s.tabs.remove(i)
+    }
+    let now = s.spaces[s.space].at
+    if now != 0 { s.wake(now) }
+}
+
+/// The tab to go to when `id` closes: the one below, else the one above. Sleeping pins don't count.
+priv fn neighbour(order: Vec<u64>, id: u64, s: St) -> u64 {
+    let at: u64 = 0
+    for i in 0..order.len() { if order[i] == id { at = i } }
+    for i in at + 1..order.len() { if s.awake(order[i]) { return order[i] } }
+    for i in 0..at { if s.awake(order[at - 1 - i]) { return order[at - 1 - i] } }
+    0
+}
+
+fn St.awake(s: St, id: u64) -> bool {
+    match s.find(id) { .Some(i) => s.tabs[i].live || !s.tabs[i].pinned, .None => false }
+}
+
+/// The key of the left half or the one beside it.
+fn St.half(s: St, beside: bool) -> str { if beside != s.flip { "two" } else { "one" } }
+
+/// Remember what the open find cards say.
+priv fn St.keep_finds(mut s: St) {
+    let p = s.spaces[s.space]
+    for x in [(p.at, false), (p.beside, true)] {
+        if s.find(x.0) is .Some(i) && s.tabs[i].find.open { s.finds[if x.1 != s.flip { 1 } else { 0 }] = s.tabs[i].find.clone() }
+    }
+}
+
+priv fn St.forget_pictures(mut s: St, i: u64) {
+    if !s.tabs[i].img.is_none() { s.spent.push(s.tabs[i].img) }
+    if !s.tabs[i].thumb.is_none() { s.spent.push(s.tabs[i].thumb) }
+    s.tabs[i].img = ui.ImageId.none()
+    s.tabs[i].thumb = ui.ImageId.none()
+}
+
+/// A pin goes back to what it was pinned for, and a row to nothing. In the hand a tab may be both for a moment.
+fn St.anchor(mut s: St) {
+    if s.drag is .Some(_) { return }
+    for i in 0..s.tabs.len() {
+        let has = s.tabs[i].home != ""
+        if s.tabs[i].pinned && !has {
+            s.tabs[i].home = s.tabs[i].url.clone()
+            s.tabs[i].home_name = s.tabs[i].title.clone()
+        } else if !s.tabs[i].pinned && has {
+            s.tabs[i].home = ""
+            s.tabs[i].home_name = ""
+        }
+    }
+}
+
+/// Tell the pages on show how large they are, and the others that nobody looks. A size that keeps
+/// changing goes out every other frame at most, or a page would spend its time on layouts nobody sees.
+fn St.settle(mut s: St) {
+    s.follow()
+    s.keep_finds()
+    if s.choice.open && !s.on_show(s.choice.tab) { s.shut_choice() }
+    if s.said.open && !s.on_show(s.said.tab) { s.said.open = false }
+    // Whatever was under the pointer went with its page.
+    if s.over != 0 && !s.on_show(s.over) {
+        if s.find(s.over) is .Some(i) { s.tabs[i].link = ""; s.tabs[i].cursor = .Default }
+        s.over = 0
+        s.tip = ""
+    }
+    s.anchor()
+    for k in 0..s.spaces.len() {
+        let p = s.spaces[k]
+        if k == s.space && p.beside != 0 { s.beside_was = p.beside; s.parted = .None }
+        let rows = s.row_ids(p.id)
+        if rows.find_index({ x => x == s.lit_in(p) }) is .Some(i) { s.spaces[k].row_was = i }
+    }
+    for i in 0..s.tabs.len() {
+        if !s.tabs[i].live { continue }
+        let id = s.tabs[i].id
+        let seen = s.on_show(id)
+        if seen != s.tabs[i].said_seen {
+            s.tabs[i].said_seen = seen
+            s.tell(id, Cmd { op: "visible", on: seen })
+        }
+        if !seen { continue }
+        let zoom = s.tabs[i].zoom
+        let size = s.page_size(id)
+        let (w, h, scale) = (size.w / zoom, size.h / zoom, s.win.scale * zoom)
+        if w == s.tabs[i].said_w && h == s.tabs[i].said_h && scale == s.tabs[i].said_scale { continue }
+        if s.now < s.tabs[i].said_at + FRAME * 4 { continue }
+        s.tabs[i].said_w = w
+        s.tabs[i].said_h = h
+        s.tabs[i].said_scale = scale
+        s.tabs[i].said_at = s.now
+        s.tell(id, Cmd { op: "size", w, h, scale })
+    }
+}
+
+/// Longer than the sidebar takes to come to rest beside the page.
+const DOCK_NS: u64 = 700_000_000
+
+/// What the window's motion needs to know about what went before.
+fn St.follow(mut s: St) {
+    // One sidebar takes the place of the other, and with it goes what the pointer holds there: not while it does.
+    if s.docks && s.drag is .None && s.naming is .None && s.now >= s.dock_at + DOCK_NS { s.docks = false }
+    s.bring_into_view()
+    if s.menu is .Some(m) {
+        let rows = menu_rows(s, m)
+        s.menu_was = .Some(m.clone())
+        s.menu_rows = move rows
+        if s.space_ix(m.space) is .Some(k) { s.menu_hue = s.spaces[k].hue }
+    }
+    let here = s.focused_ix()
+    if here is .Some(i) && s.tabs[i].loading {
+        let part = std.f32.clamp(s.tabs[i].progress, 0.08, 1.0)
+        // Another load, not the same one further on.
+        if !s.tide.on || s.tide.tab != s.tabs[i].id || part < s.tide.level - 0.01 {
+            s.ebb = Tide { on: false, ..s.tide }
+            s.tide_at = 1 - s.tide_at
+        }
+        s.tide = Tide { tab: s.tabs[i].id, level: part, on: true }
+    } else if s.tide.on {
+        s.tide.on = false
+        if here is .Some(i) && s.tabs[i].id == s.tide.tab { s.tide.level = 1.0 }
+    }
+    for i in 0..s.tabs.len() { if s.tabs[i].error != "" && s.tabs[i].error != s.tabs[i].woe { s.tabs[i].woe = s.tabs[i].error.clone() } }
+}
+
+/// Whatever is new has been drawn once, and may come in now.
+fn St.let_in(mut s: St) -> bool {
+    let any = false
+    for i in 0..s.tabs.len() { if s.tabs[i].fresh { s.tabs[i].fresh = false; any = true } }
+    any
+}
+
+/// A page on show that hasn't heard its size yet.
+fn St.unsettled(s: St) -> bool {
+    for t in s.tabs {
+        if !t.live || !s.on_show(t.id) { continue }
+        let size = s.page_size(t.id)
+        if size.w / t.zoom != t.said_w || size.h / t.zoom != t.said_h || s.win.scale * t.zoom != t.said_scale { return true }
+    }
+    false
+}
+
+/// `news.ycombinator.com` of `https://news.ycombinator.com/item?id=1`. This is what stands for the
+/// address, so nothing may pass for a host that isn't one: `data:text/html,https://bank.com` is
+/// `data:`, and `https://bank.com@else.where/` is `else.where`.
+fn host_of(url: str) -> str {
+    let colon = match try url.find(":") { .Ok(at) => at, .Err(_) => return url.clone() }
+    let rest: view str = url[colon + 1..]
+    if !rest.starts_with("//") { return if url.starts_with("about:") { cut(url, MOST_TITLE) } else { url[..colon + 1].clone() } }
+    let (from, end) = (2u64, rest.len())
+    for i in 2..rest.len() {
+        let c = rest.byte(i)
+        if c == '/' || c == '?' || c == '#' || c == '\\' { end = i; break }
+        if c == '@' { from = i + 1 }
+    }
+    let host = cut(rest[from..end].clone(), MOST_TITLE)
+    if host == "" { return url[..colon + 1].clone() }
+    if host.starts_with("www.") { host[4..].clone() } else { host }
+}
+
+/// A pinned tab that shows another page than the one it was pinned for.
+fn Tab.strays(t: Tab) -> bool { t.pinned && t.home != "" && t.home != t.url }
+
+/// What a tab is called while its page has no title.
+fn Tab.name(t: Tab) -> str {
+    if t.title != "" { return t.title.clone() }
+    if t.url != "" { return host_of(t.url) }
+    "New tab"
+}

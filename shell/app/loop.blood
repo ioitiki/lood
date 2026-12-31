@@ -1,0 +1,418 @@
+/// The program: one window, one thread behind it for the pages.
+namespace lood
+
+priv fn cursor_of(name: str) -> ui.PointerCursor {
+    if name == "pointer" { .Pointer } else if name == "text" { .Text } else { .Default }
+}
+
+/// Take in what a page said.
+fn hear(mut s: St, tab: u64, n: Note) {
+    let .Some(i) = s.find(tab) else { return }
+    if n.op == "state" {
+        // A page that has not been told where to go yet says so; the tab knows better.
+        if n.url == "" || n.url == "about:blank" && s.tabs[i].url != n.url { return }
+        s.tabs[i].began = true
+        // A page on its way has no title yet; the last one stands in if it is of the same site.
+        let same = host_of(n.url) == host_of(s.tabs[i].url)
+        if !(n.title == "" && (same && (n.loading || n.error != "") || n.url == s.tabs[i].named)) {
+            // While the next page is awaited the title may still be the last one's.
+            if !n.loading || n.title != s.tabs[i].title { s.tabs[i].named = n.url.clone() }
+            s.tabs[i].title = cut(n.title, MOST_TITLE)
+        }
+        if !same { s.leave_site(i) }
+        s.changed = true
+        // What was looked for was in the page before.
+        if n.loading && (!s.tabs[i].loading || n.url != s.tabs[i].url || n.progress < s.tabs[i].progress) { s.find_shut(i); s.hush(tab) }
+        // The page it was about has been left.
+        if (s.toast == UNSAVED || s.toast == UNSAVED_CLOSE) && n.url != s.tabs[i].url && s.on_show(tab) { s.toast = "" }
+        s.tabs[i].url = n.url.clone()
+        s.tabs[i].loading = n.loading
+        s.tabs[i].progress = ui.clamp01(n.progress)
+        s.tabs[i].can_back = n.can_back
+        s.tabs[i].can_forward = n.can_forward
+        s.tabs[i].secure = n.secure
+        s.tabs[i].error = cut(n.error, MOST_TITLE)
+        s.tabs[i].bg = n.bg & 0xffffff
+        s.take_tint(i, if n.tint > 0xffffff { NO_TINT } else { n.tint })
+        if !n.loading && n.error == "" { remember(mut s, n.url, s.tabs[i].title.clone()) }
+    } else if n.op == "hover" {
+        s.tabs[i].link = cut(n.url, MOST_URL)
+        if n.url != "" { s.link_was = cut(n.url, MOST_TITLE) }
+        s.tabs[i].cursor = cursor_of(n.cursor)
+        if s.over == tab { s.take_tip(cut(n.text, MOST_TITLE)) }
+    } else if n.op == "caret" {
+        let sane = n.x.abs() < 1e6 && n.y.abs() < 1e6 && n.w.abs() < 1e6 && n.h.abs() < 1e4
+        s.tabs[i].caret = if n.on && sane { .Some(ui.Rect.new(n.x, n.y, n.w, n.h)) } else { .None }
+        s.tabs[i].caret_ink = n.tint
+        s.tabs[i].caret_at = s.now
+    } else if n.op == "open" {
+        // One new tab for one click or key, and only from a page that is being looked at.
+        let asked = s.tabs[i].touched != 0 && s.now < s.tabs[i].touched + ASKED_NS
+        if !asked || !s.on_show(tab) || !(n.url.starts_with("https://") || n.url.starts_with("http://")) { return }
+        s.tabs[i].touched = 0
+        let id = s.add_tab(n.url, "", s.tabs[i].space, false)
+        if n.on { s.wake(id) } else { s.show(id); s.refocus = true }
+        s.changed = true
+    } else if n.op == "copied" {
+        let asked = s.tabs[i].copied_at != 0 && s.now < s.tabs[i].copied_at + ASKED_NS
+        s.tabs[i].copied_at = 0
+        if asked && n.text != "" { s.clip = .Some(n.text.clone()) }
+    } else if n.op == "ask" {
+        hear_ask(mut s, i, n)
+    } else if n.op == "choices" {
+        hear_choices(mut s, i, n)
+    } else if n.op == "found" {
+        hear_found(mut s, i, n)
+    } else if n.op == "say" {
+        hear_said(mut s, i, n)
+    } else if n.op == "edit" {
+        hear_edit(mut s, i, n)
+    } else if n.op == "stay" && n.kind == "close" {
+        if s.tabs[i].leaving == 0 { return }
+        s.tabs[i].leaving = 0
+        s.tabs[i].kept_at = std.num.max<u64>(s.now, 1)
+        // It may have been closed from the sidebar.
+        if !s.on_show(tab) { s.show(tab) }
+        s.refocus = true
+        s.word = UNSAVED_CLOSE
+    } else if n.op == "stay" {
+        if s.on_show(tab) { s.word = if n.text != "" { cut(n.text, MOST_TITLE) } else { UNSAVED } }
+    } else if n.op == "close" {
+        let mine = s.focused() == tab
+        s.close(tab)
+        s.changed = true
+        if mine { s.refocus = true }
+    }
+}
+
+/// How long after a click or a key a page may still act on it.
+const ASKED_NS: u64 = 5_000_000_000
+const MOST_TITLE: u64 = 300
+const UNSAVED: str = "This page has unsaved changes. Go again to leave it."
+const UNSAVED_CLOSE: str = "This page has unsaved changes. Close it again to lose them."
+/// Longer addresses, mostly whole documents in a `data:`, are used but not written down.
+const MOST_URL: u64 = 8192
+
+/// The first `most` bytes of `text`, or a little less, so as not to split a character.
+fn cut(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    text[..text.floor_char_boundary(most)].clone()
+}
+
+/// The address goes to the end of the list, whether or not it was there.
+priv fn remember(mut s: St, url: str, title: str) {
+    if url == "" || url.len() > MOST_URL { return }
+    if s.visits.find_index({ x => x.url == url }) is .Some(at) { let _ = try s.visits.remove(at) }
+    s.visits.push(Visit { url: url.clone(), title: title.clone() })
+    if s.visits.len() > 500 { let _ = try s.visits.remove(0) }
+}
+
+/// A picture goes to the graphics card, and the page hears that it may paint the next.
+priv fn hang(mut s: St, mut sh: ui.Window, tab: u64, kind: u8, body: Vec<u8>) needs { ui.WindowHost } {
+    let .Some(i) = s.find(tab) else { return }
+    let b: [u8] = body.view_of()[5..]
+    if b.len() < 8 { return }
+    let w = std.bytes.load_u32_le(b, 0).to_u64()
+    let h = std.bytes.load_u32_le(b, 4).to_u64()
+    let head = if kind == KIND_PICTURE { PICTURE_HEAD } else { 8 }
+    if w == 0 || h == 0 || w > 16384 || h > 16384 || b.len() < head + w * h * 4 { return }
+    let px: [u8] = b[head..head + w * h * 4]
+    if kind == KIND_PICTURE {
+        // Before the tab's own page there may be one of an empty page.
+        if !s.tabs[i].began { s.tell(tab, Cmd { op: "shown", seq: std.bytes.load_u32_le(b, 24) }); return }
+        let id = sh.replace_image(s.tabs[i].img, px, w, h)
+        if !id.is_none() {
+            let lines = lines_of(px, w, h)
+            if keeps_middle(s.tabs[i].lines, s.tabs[i].iw.to_u64(), lines, w) is .Some(yes) { s.tabs[i].middle = yes }
+            s.tabs[i].lines = move lines
+            s.tabs[i].img = id
+            s.tabs[i].iw = w.to_f32()
+            s.tabs[i].ih = h.to_f32()
+        }
+        let at = load_f32(b, 12)
+        let y = if at >= 0.0 && at < 1e9 { at } else { 0.0 }
+        if y != s.tabs[i].scroll_y { s.tabs[i].moved_at = s.now }
+        s.tabs[i].scroll_y = y
+        let tall = load_f32(b, 20)
+        s.tabs[i].page_h = if tall >= 0.0 && tall < 1e9 { tall } else { 0.0 }
+        s.tell(tab, Cmd { op: "shown", seq: std.bytes.load_u32_le(b, 24) })
+    } else if kind == KIND_ICON {
+        let id = sh.replace_image(s.tabs[i].icon, px, w, h)
+        if !id.is_none() {
+            s.tabs[i].icon = id
+            s.tabs[i].icon_look = icon_look(px)
+        }
+    } else if kind == KIND_THUMB {
+        let id = sh.replace_image(s.tabs[i].thumb, px, w, h)
+        if !id.is_none() {
+            s.tabs[i].thumb = id
+            s.tabs[i].thumb_w = w.to_f32()
+            s.tabs[i].thumb_h = h.to_f32()
+        }
+    }
+}
+
+/// Tabs whose page has not sent an icon yet get the one their site had last time.
+priv fn icons(mut s: St, mut r: ui.app.Runner<ui.app.Main, Msg>, session: str) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    let found = false
+    for i in 0..s.tabs.len() {
+        if !s.tabs[i].seek { continue }
+        s.tabs[i].seek = false
+        if !s.tabs[i].icon.is_none() { continue }
+        let .Some(body) = kept_icon(session, host_of(s.tabs[i].url)) else { continue }
+        let id = s.tabs[i].id
+        let _ = r.with_window(ui.app.MAIN, { mut sh => hang(mut s, mut sh, id, KIND_ICON, body) })
+        found = true
+    }
+    found
+}
+
+priv fn cursor(s: St) -> ui.PointerCursor {
+    if s.resizing { return .ResizeEW }
+    if s.choice.open { return .Default }
+    match s.find(s.over) { .Some(i) => s.tabs[i].cursor, .None => .Default }
+}
+
+/// Write a little more of the mark, if it is being written.
+priv fn write_on(mut s: St, mut r: ui.app.Runner<ui.app.Main, Msg>, mut m: Mark) -> bool needs { ui.WindowHost } {
+    let pen = s.pen_for()
+    if pen is .No { s.pen = pen; s.pen_moves = false; return false }
+    let side = std.f32.round(MARK * s.win.scale).to_u64()
+    let fresh = pen != s.pen
+    if fresh {
+        s.pen_from = if s.pen is .Once { pen_onward(s.pen_from, s.now) } else { s.now }
+        s.pen_since = s.now
+        s.pen = pen
+    }
+    if side == 0 || side > 1024 || !fresh && !s.pen_moves && m.side == side { return false }
+    if m.side != side { m = Mark.new(side) }
+    let go_on = pen is .Again
+    let (from, to) = pen_at(s.now - s.pen_from, go_on)
+    s.pen_moves = go_on || to < 1.0
+    let px = m.paint(from, to, if go_on { GHOST * ui.clamp01((s.now - s.pen_since).to_f32() / 250.0e6) } else { 0.0 })
+    let _ = r.with_window(ui.app.MAIN, { mut sh =>
+        let id = sh.replace_image(s.mark, px.view_of(), side, side)
+        if !id.is_none() { s.mark = id }
+    })
+    true
+}
+
+/// Whether something was drawn for the last time as it was: a frame reads the time of the turn before.
+priv fn ran_out(s: St, before: u64) -> bool {
+    if s.hint != 0 && between(before, s.hint_at + HINT_NS, s.now) || between(before, s.hint_stays, s.now) { return true }
+    if s.blinks(before) != s.blinks(s.now) || s.tip != "" && between(before, s.tip_at + TIP_NS, s.now) { return true }
+    for t in s.tabs { if t.moved_at != 0 && s.on_show(t.id) && between(before, t.moved_at + MARK_NS, s.now) { return true } }
+    false
+}
+
+priv fn between(before: u64, due: u64, now: u64) -> bool { before < due && now >= due }
+
+priv fn now_later(s: St) -> u64 { s.now + FRAME }
+
+/// When something is due without anyone touching anything.
+priv fn alarms(s: St, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    if s.wheel.tab != 0 { sh.at("wheel", s.wheel.due, .Tick) }
+    if s.docks && s.drag is .None && s.naming is .None { sh.at("dock", std.num.max<u64>(s.dock_at + DOCK_NS, now_later(s)), .Tick) }
+    if s.soon is .Some(_) { sh.at("menu", s.soon_at + SOON_NS, .Tick) }
+    for t in s.tabs { if t.leaving != 0 { sh.at("leave-${t.id}", t.leaving + LEAVE_NS, .Tick) } }
+    if s.hint != 0 && s.now < s.hint_at + HINT_NS { sh.at("hint", s.hint_at + HINT_NS, .Tick) }
+    if s.now < s.hint_stays { sh.at("hint-stays", s.hint_stays, .Tick) }
+    if s.hauls() != 0.0 { sh.at("haul", now_later(s), .Tick) }
+    if s.pen_moves { sh.at("pen", now_later(s), .Tick) }
+    if s.unsettled() { sh.at("size", now_later(s), .Tick) }
+    if s.save_at != 0 { sh.at("save", s.save_at, .Tick) }
+    if s.refocus || s.word != "" { sh.at("focus", now_later(s), .Tick) }
+    if s.said.open { sh.at("said", s.said.at + SAY_NS, .Tick) }
+    if s.tip != "" && s.now < s.tip_at + TIP_NS { sh.at("tip", s.tip_at + TIP_NS, .Tick) }
+    let blink = s.blink_due()
+    if blink != 0 { sh.at("blink", blink, .Tick) }
+    for t in s.tabs {
+        if s.on_show(t.id) && t.tint != t.tint_said { sh.at("tint-${t.id}", t.tint_at + CALM_NS, .Tick) }
+        if s.on_show(t.id) && t.moved_at != 0 && s.now < t.moved_at + MARK_NS { sh.at("mark-${t.id}", t.moved_at + MARK_NS, .Tick) }
+    }
+}
+
+priv fn fonts(mut r: ui.app.Runner<ui.app.Main, Msg>, dir: str) needs { ui.WindowHost } {
+    r.font(FACE, "$dir/Figtree-Regular.ttf")
+    r.font(FACE_MED, "$dir/Figtree-Medium.ttf")
+    r.font(FACE_SEMI, "$dir/Figtree-SemiBold.ttf")
+    r.font(FACE_BIG, "$dir/Figtree-Bold.ttf")
+}
+
+/// Beside the program, in the source tree, or where `LOOD_ASSETS` says.
+priv fn asset_dir() -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if std.sys.Env.var_non_empty("LOOD_ASSETS") is .Some(d) { return d.clone() }
+    let own = std.os.self_path() catch { _ => "" }
+    let dir = std.path.parent(own) catch { _ => "." }
+    for tail in ["fonts", "../Resources/fonts", "../share/lood/fonts", "../shell/assets/fonts"] {
+        let d = std.path.join(dir, tail)
+        if std.sys.Fs.exists(std.path.join(d, "Figtree-Regular.ttf")) catch { _ => false } { return d }
+    }
+    std.path.join(dir, "fonts")
+}
+
+/// Longer than anything takes to fade or to be pushed out.
+priv const SPENT_NS: u64 = 1_000_000_000
+/// From something happening to the session being written.
+priv const SAVE_NS: u64 = 1_500_000_000
+
+priv fn window_loop(mut s: St, post: Shared<Mutex<Vec<Post>>>, bell: std.sys.Waker, fonts_at: str, session: str)
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    fonts(mut r, fonts_at)
+    let saved = ""
+    let sized = false
+    let m = Mark {}
+    // Pictures of what was closed, while it fades.
+    let old: Vec<(ui.ImageId, u64)> = []
+    while r.next(mut s,
+        { s, mut sh =>
+            sh.window_with(ui.app.MAIN, "lood", ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.Size { w: 1360.0, h: 860.0 }, min: .Some(ui.Size { w: 640.0, h: 420.0 }) }
+                capacity: 1024
+            })
+            sh.on_change({ w => Msg.Win { info: w } })
+            alarms(s, mut sh)
+        },
+        { _w, s, mut v => draw(s, mut v) },
+        { mut s, move m, mut c => update(mut s, move m, mut c) },
+    ) {
+        let before = s.now
+        s.now = r.now_ns()
+        let host = r.window_handle(ui.app.MAIN)
+        let mail = Shared.with_mutex(post, { mut p =>
+            p[0].host = host
+            p[0].woken = false
+            p[0].taken += 1
+            std.mem.replace(mut p[0].mail, [])
+        })
+        let news = s.let_in() || !mail.is_empty() || ran_out(s, before) || icons(mut s, mut r, session)
+        for m in move mail {
+            match move m {
+                .Said { tab, note } => hear(mut s, tab, note)
+                .Pixels { tab, kind, body } => {
+                    if kind == KIND_ICON && s.find(tab) is .Some(i) { keep_icon(session, host_of(s.tabs[i].url), body) }
+                    let _ = r.with_window(ui.app.MAIN, { mut sh => hang(mut s, mut sh, tab, kind, body) })
+                }
+                .Gone { tab, why } => {
+                    if s.find(tab) is .Some(i) {
+                        s.tabs[i].live = false
+                        s.tabs[i].loading = false
+                        s.tabs[i].error = why
+                        s.tabs[i].ask.open = false
+                        s.tabs[i].find.open = false
+                        if s.choosing(tab) { s.choice.open = false }
+                        if s.over == tab { s.tip = "" }
+                        s.hush(tab)
+                    }
+                }
+            }
+        }
+        s.look()
+        wheel_step(mut s)
+        s.haul(before)
+        s.settle()
+        if s.said_due() || s.menu_due() || s.leave_due() || s.tint_due() { news = true }
+        if write_on(mut s, mut r, mut m) { news = true }
+        let shape = cursor(s)
+        let _ = r.with_window(ui.app.MAIN, { mut sh =>
+            for o in old { if s.now >= o.1 { sh.release_image(o.0) } }
+            if s.clip is .Some(text) { let _ = sh.clipboard_write(text) }
+            if s.want_paste != 0 {
+                if sh.clipboard_read() is .Some(text) { s.orders.push(.Say { tab: s.want_paste, cmd: Cmd { op: "paste", text } }) }
+            }
+            let _ = sh.set_cursor(shape)
+        })
+        for o in old { if s.now >= o.1 && s.parted is .Some(t) && t.img == o.0 { s.parted = .None } }
+        old.retain { o => s.now < o.1 }
+        for id in s.spent { old.push((id, s.now + SPENT_NS)) }
+        s.spent.clear()
+        s.clip = .None
+        s.want_paste = 0
+        if !s.orders.is_empty() {
+            let out = std.mem.replace(mut s.orders, [])
+            Shared.with_mutex(post, { mut p => for o in move out { p[0].orders.push(move o) } })
+            bell.wake()
+        }
+        if news { r.invalidate(ui.app.MAIN) }
+        // The first pages start once the window knows how large it is.
+        if !sized {
+            sized = true
+            if r.window(ui.app.MAIN) is .Some(w) { s.win = w }
+            let p = s.spaces[s.space]
+            let (at, beside) = (p.at, p.beside)
+            if at != 0 { s.wake(at) }
+            if beside != 0 { s.wake(beside) }
+            s.refocus = true
+            r.invalidate(ui.app.MAIN)
+        }
+        if s.save_at == 0 {
+            if s.changed { s.changed = false; s.save_at = s.now + SAVE_NS }
+        } else if s.now >= s.save_at {
+            s.changed = false
+            s.save_at = 0
+            save_session(session, s, mut saved)
+        }
+    }
+}
+
+priv extern service Files { fn umask(mask: u32) -> u32 = "umask" }
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.ProcSys, ui.WindowHost, HostWake, Files
+        std.tasks.Tasks = std.tasks.PoolTasks
+    } {
+        std.sys.Process.ignore_sigpipe()
+        // Where someone has been is nobody else's business; the pages' own files follow suit.
+        let _ = Files.umask(0o077)
+        run()
+    }
+}
+
+priv fn run() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks, ui.WindowHost, HostWake } {
+    let session = session_path()
+    // Two windows would write over each other's tabs: the second one keeps none.
+    let held = lock_session(session)
+    if held is .None { session = "" }
+    let s = load_session(session)
+    let args = std.os.args()
+    let dir = socket_dir()
+    let program = page_program()
+    let at = asset_dir()
+    for a in args { if as_url(a) is .Some(url) { let k = s.space; s.spaces[k].at = s.add_tab(url, "", s.here(), false) } }
+    let first: Vec<Post> = []
+    first.push(Post {})
+    let post = Shared.new_mutex(move first)
+    let bells = std.sync.Channel.new<std.sys.Waker>(1)
+    scope {
+        let hub = fork {
+            let ours = post.share()
+            let out = bells.sink()
+            hub_run(ours, out, dir, program)
+            std.sync.Sink.close(out)
+            std.sync.Sink.release(move out)
+            Shared.release_mutex(move ours)
+        }
+        match try bells.recv() {
+            .Ok(bell) => {
+                window_loop(mut s, post, bell, at, session)
+                let before = ""
+                save_session(session, s, mut before)
+                Shared.with_mutex(post, { mut p => p[0].stop = true })
+                bell.wake()
+                std.sys.Waker.release(move bell)
+            }
+            .Err(_) => {}
+        }
+        std.tasks.Task.join_ok(move hub)
+    }
+    std.sync.Channel.close_drain(move bells, { move w => std.sys.Waker.release(move w) })
+    Shared.release_mutex(move post)
+    // The folder in the runtime directory stays, empty, for the next window. One made in /tmp was ours alone.
+    if dir.starts_with("/tmp/lood-") { let _ = try std.sys.Fs.remove_tree(dir) }
+    if move held is .Some(lock) { std.sys.Fs.Lock.release(move lock) }
+    0
+}

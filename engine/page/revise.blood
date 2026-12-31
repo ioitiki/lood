@@ -1,0 +1,112 @@
+/// A page that has changed since its last picture: what of it has to be painted again. Every picture leaves behind a list
+/// of what can be seen where; compared with that of now it tells what is new, gone, moved or looks different.
+namespace page
+
+/// The list goes as far above and below the picture as the pane does or will.
+fn Tab.around(t: Tab, h: web.Host, clip: base.Rect) -> base.Rect {
+    let scale = h.o.scale
+    let rows = (clip.h * scale).round().to_u32()
+    let tall = rows + (rows.to_f32() * AHEAD).round().to_u32() * 2
+    let y = clip.y - rows_over(clip.y * scale, h.view.tree.page.h * scale, rows, tall).to_f32() / scale
+    let low = y + tall.to_f32() / scale
+    if t.pane_by(clip) { y = std.f32.min(y, t.pane_at.y); low = std.f32.max(low, t.pane_at.bottom()) }
+    base.Rect { x: clip.x, y, w: clip.w, h: low - y }
+}
+
+/// The page may have gone somewhere else since.
+fn Tab.pane_by(t: Tab, clip: base.Rect) -> bool { t.pane.is_some() && t.pane_at.y <= clip.y && t.pane_at.bottom() >= clip.bottom() }
+
+/// Write down what the page looks like now, `clip` being what is to be seen of it. `prepare_pictures` comes before.
+fn Tab.write_down(mut t: Tab, mut p: web.Page, clip: base.Rect, content: u64) {
+    t.listed = t.around(p.host, clip)
+    let inside = framed(mut p)
+    let scale = p.host.o.scale
+    let (things, pinned) = paint.look(mut p.host.paint_cache, p.host.view.tree, p.host.doc, p.host.view.styles, p.host.pictures, scale, t.listed, inside, content)
+    t.things = move things
+    t.pinned = move pinned
+    t.pin_names = [paint.box_name(p.host.view.tree, b) for b in p.host.pinned_boxes()]
+    t.things_for = content
+    t.things_epoch = p.host.view.styles.epoch
+    t.things_fonts = p.host.db.version
+}
+
+/// The numbers of styles and glyphs still mean what they did when the list was made.
+fn holds(t: Tab, h: web.Host) -> bool { !t.things.is_empty() && t.things_epoch == h.view.styles.epoch && t.things_fonts == h.db.version }
+
+/// For each frame of the page a number that changes with what is in it.
+fn framed(mut p: web.Page) -> Map<u32, u64> {
+    let out: Map<u32, u64> = Map.new()
+    for d in p.host.living() {
+        let at = d
+        for _i in 0..32 {
+            if at == p.top { break }
+            let up = p.host.peek(at).parent
+            if up == p.top { break }
+            if up == web.NO_SLOT { at = p.top; break }
+            at = up
+        }
+        if at == p.top { continue }
+        let n = p.host.peek(at).owner.ix
+        out.insert(n, mix_doc(out.lookup(n) ?? 5, p, d))
+    }
+    out
+}
+
+/// The list is for the comparison to come. Without it a change means painting everything, so make it before the page
+/// goes on, unless the one there is does.
+fn Tab.keep_list(mut t: Tab, mut p: web.Page) {
+    let .Some(k) = t.kept else { return }
+    if !k.sound || t.first || k.restless.contains(0) { return }
+    let size = p.host.view.size
+    let clip = base.Rect { x: k.at.x, y: k.at.y, w: size.w, h: size.h }
+    let (top, low) = if t.pane_by(clip) { (t.pane_at.y, t.pane_at.bottom()) } else { (clip.y, clip.bottom()) }
+    let in_it = t.listed.x == clip.x && t.listed.w == clip.w && t.listed.y <= top + 0.01 && t.listed.bottom() >= low - 0.01
+    if t.things_for == k.marks && in_it && holds(t, p.host) { return }
+    if p.host.at != p.top || p.host.view.styles.pool.is_empty() || marks(mut p) != k.marks { return }
+    t.write_down(mut p, clip, k.marks)
+}
+
+/// What has to be painted again besides what always is, in `stale`. The boxes to watch, of which the first `pins` are
+/// still right, and where they were, by the numbers they have now. False: nobody knows.
+fn Tab.revise(mut t: Tab, mut p: web.Page, k: Kept, clip: base.Rect, content: u64, restless: Vec<u32>, mut stale: Vec<base.Rect>, mut watch: Vec<u32>, mut pins: u64, mut was: Vec<(u32, base.Rect)>) -> bool {
+    t.cause = if t.things.is_empty() { "no list" } else if t.things_for != k.marks { "changed since the list" } else if t.things_epoch != p.host.view.styles.epoch { "styles numbered anew" } else if t.things_fonts != p.host.db.version { "other fonts" } else { "nameless boxes" }
+    if t.things_for != k.marks || !holds(t, p.host) || k.names.contains(paint.NAMELESS) { return false }
+    p.host.prepare_pictures(clip)
+    web.paint_selection(mut p.host)
+    let old = std.mem.take(mut t.things)
+    let held = std.mem.take(mut t.pinned)
+    let held_names = std.mem.take(mut t.pin_names)
+    let zone = t.listed
+    t.write_down(mut p, clip, content)
+    stale.append_move(paint.differences(old, t.things, clip))
+    // Around the picture only what both lists have a say in is known.
+    zone = zone.intersect(t.listed)
+    if t.pane.is_some() && t.pane_for == k.marks { t.spoil(paint.differences(old, t.things, zone), zone); t.pane_for = content } else { t.drop_pane() }
+    was.clear()
+    let turned: Vec<u32> = []
+    let still: Vec<u32> = []
+    for i in 0..watch.len() {
+        let name = t.pin_names[i]
+        if name == paint.NAMELESS { return false }
+        let same = false
+        for j in 0..held_names.len() { if held_names[j] == name { same = held[j] == t.pinned[i]; break } }
+        let there = false
+        for j in 0..k.names.len() { if k.names[j] == name { was.push((watch[i], k.inks[j].1)); there = !k.restless.contains(k.inks[j].0); break } }
+        if same && there && !in_line(p.host, watch[i]) { still.push(watch[i]) } else { turned.push(watch[i]) }
+    }
+    pins = still.len()
+    watch = move still
+    watch.append_move(move turned)
+    for j in 0..k.names.len() {
+        if t.pin_names.contains(k.names[j]) { continue }
+        // It moved, or was pinned, and may not any more.
+        let b = paint.box_named(p.host.view.tree, k.names[j])
+        if t.pane.is_some() { t.pane_spots.push(k.inks[j].1) }
+        if b == layout.NONE { stale.push(k.inks[j].1); continue }
+        was.push((b, k.inks[j].1))
+        if !watch.contains(b) { watch.push(b) }
+    }
+    // Also when it is among the pinned ones that are still right.
+    for b in restless { watch.push(b) }
+    true
+}

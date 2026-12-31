@@ -1,0 +1,428 @@
+/// The shelf: the tabs of a space, as tiles among its pins and as rows below them. A tab is one thing with one place, and
+/// whatever changes that place (pinned, dragged, dropped, one closed above it), it goes there from where it is.
+namespace lood
+
+const TILE_H: f32 = 46.0
+const TILE_GAP: f32 = 6.0
+/// Below the pins, and below the last row.
+priv const PINS_END: f32 = 8.0
+priv const LIST_END: f32 = 8.0
+priv const NAME_H: f32 = 30.0
+/// Between the pins and the rows: the space's name and "New tab".
+const BETWEEN: f32 = 68.0
+const FOOT_H: f32 = 44.0
+const TOOL: f32 = 30.0
+const FIELD_H: f32 = 36.0
+
+fn per_line(pins: u64) -> u64 { std.num.min<u64>(4, std.num.max<u64>(pins, 3)) }
+
+fn pins_h(n: u64) -> f32 {
+    if n == 0 { return 0.0 }
+    let per = per_line(n)
+    ((n + per - 1) / per).to_f32() * (TILE_H + TILE_GAP) - TILE_GAP + PINS_END
+}
+
+fn tile_w(per: f32, inner: f32) -> f32 { (inner - TILE_GAP * (per - 1.0)) / per }
+
+/// Above the buttons of the sidebar, and from there to the shelf.
+fn side_pad() -> f32 { if on_mac() { 1.0 } else { 8.0 } }
+fn shelf_y() -> f32 { side_pad() + TOOL + 8.0 + FIELD_H + 8.0 }
+
+/// The sidebar's corner in the window. When it looks in over the page, it has an edge around it.
+fn St.side_at(s: St) -> (f32, f32) { if s.side_on { (0.0, 0.0) } else { (PAD, if on_mac() { 2.0 } else { PAD }) } }
+
+/// How much of the list can be seen, and how far it can be scrolled.
+fn St.list_h(s: St, space: u64) -> f32 {
+    let (_, y) = s.side_at()
+    let h = if s.side_on { s.win.h } else { s.win.h - y - PAD }
+    std.f32.max(h - shelf_y() - pins_h(s.pin_ids(space).len()) - BETWEEN - FOOT_H, ROW_H)
+}
+
+fn St.list_most(s: St, space: u64) -> f32 {
+    std.f32.max(s.row_ids(space).len().to_f32() * (ROW_H + ROW_GAP) - ROW_GAP + LIST_END - s.list_h(space), 0.0)
+}
+
+/// Turn the list of the space on show.
+fn St.roll(mut s: St, dy: f32, how: Roll) {
+    let k = s.space
+    s.rolled = how
+    s.spaces[k].top = std.f32.clamp(s.spaces[k].top + dy, 0.0, s.list_most(s.here()))
+}
+
+/// Every list stays within its ends, and brings the tab on show into view when that is another one, or there is less room.
+fn St.bring_into_view(mut s: St) {
+    for k in 0..s.spaces.len() {
+        let (id, at, top) = (s.spaces[k].id, s.lit_in(s.spaces[k]), s.spaces[k].top)
+        let h = s.list_h(id)
+        if at != s.spaces[k].brought || h != s.spaces[k].tall {
+            if s.row_ids(id).find_index({ x => x == at }) is .Some(i) {
+                // With a little of the next one, to say that there is more.
+                let y = i.to_f32() * (ROW_H + ROW_GAP)
+                let rim = ROW_H * 0.5
+                let to = std.f32.min(std.f32.max(top, y + ROW_H + rim - h), y - rim)
+                if to != top { s.rolled = .Show }
+                top = to
+            }
+            s.spaces[k].brought = at
+            s.spaces[k].tall = h
+        }
+        s.spaces[k].top = std.f32.clamp(top, 0.0, s.list_most(id))
+    }
+}
+
+/// Make a tab the `k`th pin, or the `k`th row, of its space.
+fn St.place(mut s: St, id: u64, pinned: bool, k: u64) {
+    let .Some(i) = s.find(id) else { return }
+    let was = if s.tabs[i].pinned { s.pin_ids(s.tabs[i].space) } else { s.row_ids(s.tabs[i].space) }
+    if s.tabs[i].pinned == pinned && was.find_index({ x => x == id }) == .Some(k) { return }
+    let t = s.tabs.remove(i) catch { _ => return }
+    if t.pinned != pinned {
+        t.pinned = pinned
+        for n in 0..s.spaces.len() { if s.lit_in(s.spaces[n]) == id { s.spaces[n].brought = 0 } }
+    }
+    let to = s.tabs.len()
+    let n: u64 = 0
+    for j in 0..s.tabs.len() {
+        if s.tabs[j].space != t.space || s.tabs[j].pinned != pinned { continue }
+        if n == k { to = j; break }
+        n += 1
+    }
+    let _ = try s.tabs.insert(to, move t)
+    s.anchor()
+}
+
+/// The tab in the hand goes where it is held: among the pins or among the rows, and there to the nearest place.
+fn St.carry(mut s: St, d: Drag) {
+    let .Some(i) = s.find(d.id) else { return }
+    let was = s.tabs[i].pinned
+    let (ox, oy) = s.side_at()
+    let x = d.x - ox - 8.0
+    let y = d.y - oy - shelf_y()
+    let pins = s.pin_ids(s.here()).len()
+    let low = pins_h(pins)
+    // It turns into the other kind only well inside the other's place, so that it can't flicker at the border.
+    let pin = if was { y < low + BETWEEN - 10.0 } else if pins == 0 { y < NAME_H * 0.4 } else { y < low - PINS_END }
+    if pin {
+        let n = if was { pins } else { pins + 1 }
+        let per = per_line(n)
+        let col = std.f32.clamp(std.f32.floor(x / (tile_w(per.to_f32(), s.side_w - 16.0) + TILE_GAP)), 0.0, (per - 1).to_f32()).to_u64()
+        let row = std.f32.clamp(std.f32.floor(y / (TILE_H + TILE_GAP)), 0.0, ((n - 1) / per).to_f32()).to_u64()
+        s.place(d.id, true, std.num.min<u64>(row * per + col, n - 1))
+    } else {
+        let left = if was { pins - 1 } else { pins }
+        let rows = s.row_ids(s.here()).len()
+        let last = if was { rows } else { rows - 1 }
+        let at = std.f32.round((y - d.grab * ROW_H - pins_h(left) - BETWEEN + s.spaces[s.space].top) / (ROW_H + ROW_GAP))
+        s.place(d.id, false, std.f32.clamp(at, 0.0, last.to_f32()).to_u64())
+    }
+}
+
+/// How near to an end of the list a row is held to turn it, and how many points it turns in a second at most.
+priv const HAUL: f32 = 34.0
+priv const HAUL_V: f32 = 720.0
+
+/// Which way a row in the hand turns the list and how fast, from -1 to 1. Nothing at the end of it.
+fn St.hauls(s: St) -> f32 {
+    let .Some(d) = s.drag else { return 0.0 }
+    let .Some(i) = s.find(d.id) else { return 0.0 }
+    if !d.moved || s.tabs[i].pinned || d.x >= s.side_w + PULL { return 0.0 }
+    let (_, y) = s.side_at()
+    let from = y + shelf_y() + pins_h(s.pin_ids(s.here()).len()) + BETWEEN
+    let to = from + s.list_h(s.here())
+    let top = s.spaces[s.space].top
+    if d.y < from + HAUL && top > 0.0 { return std.f32.max((d.y - from) / HAUL - 1.0, -1.0) }
+    if d.y > to - HAUL && top < s.list_most(s.here()) { return std.f32.min((d.y - to) / HAUL + 1.0, 1.0) }
+    0.0
+}
+
+/// Turn it for the time since `before`.
+fn St.haul(mut s: St, before: u64) {
+    let v = s.hauls()
+    let .Some(d) = s.drag else { return }
+    if v == 0.0 { return }
+    s.roll(v * HAUL_V * std.num.min<u64>(s.now - std.num.min<u64>(before, s.now), FRAME * 4).to_f32() / 1.0e9, .Finger)
+    s.carry(d)
+}
+
+/// What moves a tab to its place. The same both ways, so that things that move together stay together.
+priv const SEAT: motion.Token = PILL
+priv const LEAVE: motion.Spring = motion.Spring { duration: 0.11, bounce: 0.0 }
+/// Into the hand at once, home at leisure.
+priv const CARRY: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.18, bounce: 0.0 }, exit: motion.Spring { duration: 0.34, bounce: 0.0 }
+}
+/// The list under a wheel and under a finger. When it goes to a tab by itself, it goes with the light.
+priv const WHEEL: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.24, bounce: 0.0 }, exit: motion.Spring { duration: 0.24, bounce: 0.0 }
+}
+priv const FINGER: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.04, bounce: 0.0 }, exit: motion.Spring { duration: 0.04, bounce: 0.0 }
+}
+
+/// A tab on its way: how much it is a tile (1) or a row (0), its place as either, and how far it is in the hand.
+@derive(Copy)
+pub struct Seat { id: u64, tile: f32, y: f32, col: f32, line: f32, air: f32, lift: f32, come: f32 }
+
+/// The shelf of one space as it is now. `off` is how many shelves it is away from the one on show. `fades`: a tab that is
+/// gone from it does so slowly. Not while one sidebar takes the place of another, or all would be there twice.
+pub struct Shelf { at: u64, off: f32, low: f32, top: f32, per: f32, fades: bool, seats: Vec<Seat> }
+
+priv const HAIR: f32 = 0.001
+
+fn Seat.in_air(q: Seat) -> bool { q.air > HAIR }
+priv fn Seat.flies(q: Seat) -> bool { q.tile > HAIR && q.tile < 1.0 - HAIR }
+
+/// All that can be seen, the last space and the next while they pass. The one place that asks for these springs: the
+/// sidebar and the tab in the hand go by the same numbers.
+fn shelves(s: St, mut v: ui.View<Msg>, fades: bool) -> Vec<Shelf> {
+    let all: Vec<Shelf> = []
+    let p = v.spring("space-${s.counted}", s.space.to_f32() * 100.0, GLIDE) / 100.0
+    for k in 0..s.spaces.len() {
+        let off = k.to_f32() - p
+        if off.abs() >= 0.998 { continue }
+        let sp = s.spaces[k]
+        let pins = s.pin_ids(sp.id).len()
+        let per = per_line(pins)
+        let next = per_line(pins + 1)
+        let key = sp.key()
+        let shelf = Shelf {
+            at: k, off, fades, seats: []
+            low: v.spring("low-$key", pins_h(pins), SEAT)
+            top: v.spring("top-$key", sp.top, match s.rolled { .Wheel => WHEEL, .Finger => FINGER, .Show => SEAT })
+            per: v.spring("per-$key", per.to_f32() * 100.0, SEAT) / 100.0
+        }
+        let (pin, row) = (0u64, 0u64)
+        for t in s.tabs {
+            if t.space != sp.id { continue }
+            // A row knows where it would stand as a pin, and a pin as a row, so that each can become the other.
+            let (n, by) = if t.pinned { (pin, per) } else { (pins, next) }
+            // A pin would stand at the upper edge of what can be seen of the list.
+            let y = if t.pinned { sp.top } else { row.to_f32() * (ROW_H + ROW_GAP) }
+            if t.pinned { pin += 1 } else { row += 1 }
+            let id = t.id
+            let held = if s.drag is .Some(d) { d.id == id && d.moved } else { false }
+            shelf.seats.push(Seat {
+                id
+                tile: v.spring("tile-$id", if t.pinned { 100.0 } else { 0.0 }, SEAT) / 100.0
+                y: v.spring("y-$id", y, SEAT)
+                col: v.spring("col-$id", (n % by).to_f32() * 100.0, SEAT) / 100.0
+                line: v.spring("line-$id", (n / by).to_f32() * 100.0, SEAT) / 100.0
+                air: v.spring("air-$id", if held { 100.0 } else { 0.0 }, CARRY) / 100.0
+                lift: v.spring("lift-$id", if held { 100.0 } else { 0.0 }, POP) / 100.0
+                come: ui.clamp01(v.spring("come-$id", if t.fresh { 0.0 } else { 100.0 }, GLIDE) / 100.0)
+            })
+        }
+        all.push(move shelf)
+    }
+    all
+}
+
+fn blend(a: ui.Rect, b: ui.Rect, t: f32) -> ui.Rect { ui.Rect.new(mix(a.x, b.x, t), mix(a.y, b.y, t), mix(a.w, b.w, t), mix(a.h, b.h, t)) }
+
+/// Where a tab is now, from the shelf's corner, in a sidebar `w` wide.
+fn Shelf.spot(h: Shelf, q: Seat, w: f32) -> ui.Rect {
+    let tile = tile_w(h.per, w - 16.0)
+    blend(
+        ui.Rect.new(8.0, h.low + BETWEEN + q.y - h.top - 10.0 * (1.0 - q.come), w - 16.0, ROW_H)
+        ui.Rect.new(8.0 + q.col * (tile + TILE_GAP), q.line * (TILE_H + TILE_GAP), tile, TILE_H)
+        q.tile
+    )
+}
+
+/// Pins, name and tabs of one space.
+fn shelf(s: St, mut v: ui.View<Msg>, pal: Pal, h: Shelf, w: f32) {
+    let sp = s.spaces[h.at]
+    let head = h.low + BETWEEN
+    v.col("head", ui.Box { pad: ui.Insets { left: 8.0, top: std.f32.max(h.low, 0.0), right: 8.0, bottom: 0.0 } }) { mut v =>
+        v.row("name", ui.Box { h: fixed(NAME_H), align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
+            space_name(s, mut v, pal, sp)
+        }
+        space_catch(mut v, sp.id, true)
+        new_row(mut v, pal)
+    }
+    lit(s, mut v, pal, h, w, head)
+    // Those that change from row to tile or back pass over the others.
+    for pass in 0..2u64 {
+        for q in h.seats {
+            if q.flies() != (pass == 1) { continue }
+            let .Some(i) = s.find(q.id) else { continue }
+            let r = h.spot(q, w)
+            // The rows end under the head; a pin has all of the shelf.
+            let from = std.f32.max(head * (1.0 - ui.clamp01(q.tile)), 0.0)
+            // What nobody can see is left out, unless it is what the pointer holds.
+            if !q.in_air() && (r.y + r.h < from - s.win.h || r.y > s.win.h * 2.0) { continue }
+            // One that is closed is gone before the next one is over it.
+            let st = v.style(ui.Style { fade_exit: h.fades, opacity: q.come, transition: .Curve(LEAVE) })
+            v.col_ix(q.id, ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: from, right: 0.0, bottom: 0.0 }, style: st }) { mut v =>
+                let clip = v.style(ui.Style { clip_children: true })
+                v.stack("clip", ui.Box { h: .Fill, style: clip }) { mut v =>
+                    // Hung from its lower edge, since it can begin above the place it is cut off at.
+                    v.row("at", ui.Box { h: fixed(std.f32.max(r.y + r.h - from, 0.0)), align: .End, pad: ui.Insets { left: r.x, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                        if q.in_air() && q.tile > 0.9 {
+                            // The place that waits for it. A row's is a gap.
+                            let bed = v.style(ui.Style { radius: 11.0, bg: .Some(pal.well), opacity: ui.clamp01(q.tile * 10.0 - 9.0) })
+                            v.stack("bed", ui.Box { w: fixed(0.0), h: fixed(r.h) }) { mut v => v.rect("b", ui.Box { w: fixed(r.w), h: .Fill, style: bed }) }
+                        }
+                        tab(s, mut v, pal, sp, s.tabs[i], q, r)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One lit patch for all rows, which slides to the tab on show. A tab that is about to be a tile or a row takes its light
+/// along.
+priv fn lit(s: St, mut v: ui.View<Msg>, pal: Pal, h: Shelf, w: f32, head: f32) {
+    let sp = s.spaces[h.at]
+    let used = s.lit_in(sp)
+    let at = s.row_ids(sp.id).find_index({ x => x == used })
+    let on = v.spring("lit-on", if at is .Some(_) { 100.0 } else { 0.0 }, QUICK) / 100.0
+    // While none of the rows is on show it stays where it was, and once it is gone it waits where a pin would come down.
+    let y = v.spring("lit-y", if at is .None && on <= 0.004 { sp.top } else { (at ?? sp.row_was).to_f32() * (ROW_H + ROW_GAP) }, SEAT)
+    let flies = if h.seats.find_index({ q => q.id == used }) is .Some(i) { h.seats[i].flies() } else { false }
+    if on <= 0.004 || flies { return }
+    let clip = v.style(ui.Style { clip_children: true })
+    v.col("lit", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: std.f32.max(head, 0.0), right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.decorative()
+        v.stack("clip", ui.Box { h: .Fill, style: clip }) { mut v =>
+            v.row("at", ui.Box { h: fixed(std.f32.max(y - h.top + ROW_H, 0.0)), align: .End, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                v.rect("lit", ui.Box { w: fixed(w - 16.0), h: fixed(ROW_H), style: v.style(ui.Style { opacity: ui.clamp01(on), ..lit_style(pal) }) })
+            }
+        }
+    }
+}
+
+priv fn lit_style(pal: Pal) -> ui.Style {
+    ui.Style { radius: 9.0, bg: .Some(pal.lit), shadow_blur: if pal.dark > 0.5 { 0.0 } else { 6.0 }, shadow_dy: 1.0, shadow_alpha: if pal.dark > 0.5 { 0.0 } else { 0.10 } }
+}
+
+/// What a tab lies on, which goes from a row's to a tile's as it becomes one.
+priv fn skin(pal: Pal, q: Seat, on: bool, beside: bool, glow: f32, calm: bool = false) -> ui.Style {
+    let k = ui.clamp01(q.tile)
+    let st = ui.Style {
+        font: font(0.0, 0), radius: mix(9.0, 11.0, k), pad: ui.Insets.zero()
+        border_w: 1.5 * k, border: .Some(pal.accent.with_alpha(0.75 * ui.clamp01(glow) * k))
+    }
+    if q.flies() {
+        if on { return ui.Style { radius: st.radius, font: st.font, pad: st.pad, border_w: st.border_w, border: st.border, ..lit_style(pal) } }
+        st.bg = .Some(pal.well.with_alpha(pal.well.a * k))
+    } else if k > 0.5 {
+        let lit = on || beside
+        st.bg = .Some(if lit { pal.lit } else { pal.well })
+        st.hover_bg = .Some(if lit { pal.lit } else { pal.hover })
+        st.pressed_bg = .Some(pal.lit)
+        st.transition = .Curve(QUICK.enter)
+    } else {
+        st.bg = .Some(if beside { pal.hover } else { ui.Color.clear() })
+        st.hover_bg = .Some(if on { ui.Color.clear() } else { pal.well })
+    }
+    // Under a tab in the hand nothing answers the pointer.
+    if calm { st.hover_bg = .None }
+    st
+}
+
+priv fn tab(s: St, mut v: ui.View<Msg>, pal: Pal, sp: Space, t: Tab, q: Seat, r: ui.Rect) {
+    let on = s.lit_in(sp) == t.id
+    let beside = !on && (sp.at == t.id || sp.beside == t.id)
+    // In the hand it is somewhere else. One that landed on the page comes back here by itself.
+    let landed = if t.hand is .Some(d) { d.landed } else { false }
+    let st = v.style(ui.Style { opacity: if !q.in_air() { 1.0 } else if landed { ui.clamp01(1.0 - q.air) } else { 0.0 } })
+    v.stack("tab", ui.Box { w: fixed(r.w), h: fixed(r.h), style: st }) { mut v =>
+        let hot = v.hover_within(v.scope_id()) && s.drag is .None && q.tile <= HAIR
+        let glow = v.spring("on", if on || beside { 100.0 } else { 0.0 }, QUICK) / 100.0
+        // Over the others it is a thing of its own, or they would show through.
+        if q.flies() { let a = ui.clamp01(std.f32.min(q.tile, 1.0 - q.tile) * 8.0); lifted(mut v, pal, a, a, false) }
+        v.button_box("hit", t.name(), .Fill, .Fill, v.style(skin(pal, q, on, beside, glow, s.drag is .Some(_))), .Pick { id: t.id })
+        v.on_drag({ ev => .Some(Msg.TabDrag { id: t.id, ev }) })
+        tab_face(mut v, pal, t, q.tile, r, on || beside, if on || beside { 1.0 } else { 0.0 }, hot)
+    }
+    // A right click opens the menu where it fell; a middle click closes.
+    v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Leave)) { move e =>
+        match e.kind {
+            .Down { button: .Right, .. } => .Send(Msg.Menu { x: e.rect.x + e.x, y: e.rect.y + e.y, tab: t.id })
+            .Down { button: .Middle, .. } => .Send(Msg.Close { id: t.id })
+            .Move => if s.hint != t.id && s.drag is .None && !t.pinned { .Send(Msg.Hint { id: t.id, y: e.rect.y }) } else { .Pass }
+            .Leave => if s.hint == t.id { .Send(Msg.Hint { id: 0, y: 0.0 }) } else { .Pass }
+            _ => .Pass
+        }
+    }
+}
+
+/// The sheet under a tab that lies on nothing.
+priv fn lifted(mut v: ui.View<Msg>, pal: Pal, a: f32, high: f32, over: bool) {
+    let sheet = v.style(ui.Style {
+        overlay: over, blocks_input: false, radius: 10.0, bg: .Some(pal.sheet.with_alpha(a)), border_w: 1.0, border: .Some(pal.sheet_line.with_alpha(pal.sheet_line.a * a))
+        shadow_blur: 22.0, shadow_dy: 8.0, shadow_alpha: 0.42 * high
+    })
+    v.rect("sheet", ui.Box { h: .Fill, style: sheet })
+}
+
+/// Icon and title. The icon goes to the middle of a tile, the title is gone before anything could cross it. `ink`: how
+/// far the title has the colour of a lit one.
+fn tab_face(mut v: ui.View<Msg>, pal: Pal, t: Tab, tile: f32, r: ui.Rect, on: bool, ink: f32, hot: bool) {
+    let size = mix(16.0, 20.0, ui.clamp01(tile))
+    let left = std.f32.max(mix(10.0, (r.w - size) * 0.5, tile), 0.0)
+    v.row("icon", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.decorative()
+        badge(mut v, "b", t, size, pal)
+    }
+    let words = 1.0 - tile * 3.0
+    if words > 0.004 {
+        let st = v.style(ui.Style { opacity: ui.clamp01(words) })
+        v.row("face", ui.Box { h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets { left: left + size + 10.0, top: 0.0, right: 6.0, bottom: 0.0 }, style: st }) { mut v =>
+            line(mut v, "t", t.name(), 13.0, if on { FACE_MED } else { FACE }, ui.Color.mix_srgb(pal.soft, pal.ink, ui.clamp01(ink)))
+            if t.ask.open && !on { v.row("note", ui.Box { w: fixed(if hot { 8.0 } else { 24.0 }), justify: .Center }) { mut v => ask_dot(mut v, pal) } }
+            if hot { tool(mut v, "x", "Close tab", .Close, 24.0, pal, pal.soft, .Close { id: t.id }) }
+        }
+    }
+    if t.ask.open && !on && tile > 0.9 {
+        v.row("note", ui.Box { justify: .End, pad: ui.Insets.all(7.0) }) { mut v => v.decorative(); ask_dot(mut v, pal) }
+    }
+}
+
+/// The tab in the hand while it is dragged, where it would land beside a page, and those on their way home. `side` is
+/// the corner of the sidebar, `x` where the page begins.
+fn in_hand(s: St, mut v: ui.View<Msg>, pal: Pal, shelf: Shelf, side: (f32, f32), x: f32) {
+    let away = if s.drag is .Some(d) { d.moved && s.lands(d.id, d.x) } else { false }
+    let land = v.spring("land", if away { 100.0 } else { 0.0 }, PILL) / 100.0
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
+    if land > 0.01 {
+        v.row("land", ui.Box { h: .Fill, justify: .End, style: over, pad: ui.Insets { left: x, top: PAD * 2.0, right: PAD * 2.0, bottom: PAD * 2.0 } }) { mut v =>
+            v.decorative()
+            let w = std.f32.max((s.win.w - x) * 0.5 * mix(0.8, 1.0, land), 0.0)
+            let st = v.style(ui.Style {
+                overlay: true, blocks_input: false, radius: 12.0, bg: .Some(pal.accent.with_alpha(0.22)), border_w: 2.0, border: .Some(pal.accent.with_alpha(0.9)), opacity: ui.clamp01(land)
+            })
+            v.rect("half", ui.Box { w: fixed(w), h: .Fill, style: st })
+        }
+    }
+    let sp = s.spaces[shelf.at]
+    for q in shelf.seats {
+        if !q.in_air() { continue }
+        let .Some(i) = s.find(q.id) else { continue }
+        let t = s.tabs[i]
+        let .Some(d) = t.hand else { continue }
+        let at = shelf.spot(q, s.side_w)
+        let home = ui.Rect.new(side.0 + at.x, side.1 + shelf_y() + at.y, at.w, at.h)
+        let tile = tile_w(shelf.per, s.side_w - 16.0)
+        let hand = blend(
+            ui.Rect.new(side.0 + 8.0 + std.f32.max(d.x - s.side_w - side.0, 0.0), d.y - d.grab * ROW_H, s.side_w - 16.0, ROW_H)
+            ui.Rect.new(d.x - d.across * tile, d.y - d.grab * TILE_H, tile, TILE_H)
+            q.tile
+        )
+        let r = if d.landed { hand } else { blend(home, hand, q.air) }
+        // Nothing shows through until it is as good as home.
+        let up = ui.clamp01(q.air * 4.0)
+        let on = sp.at == t.id || sp.beside == t.id
+        let st = v.style(ui.Style { overlay: true, blocks_input: false, opacity: if d.landed { ui.clamp01(q.air) } else { 1.0 }, group_opacity: true })
+        v.col_at("held", q.id, ui.Box { h: .Fill, style: st, pad: ui.Insets { left: std.f32.max(r.x, 0.0), top: std.f32.max(r.y, 0.0), right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.decorative()
+            let own = v.style(ui.Style { overlay: true, blocks_input: false, scale: mix(1.0, 1.035, q.lift), ..skin(pal, Seat { tile: std.f32.min(q.tile, 0.998), ..q }, on, false, if on { 1.0 } else { 0.0 }) })
+            v.stack("tab", ui.Box { w: fixed(r.w), h: fixed(r.h), style: own }) { mut v =>
+                lifted(mut v, pal, up, ui.clamp01(q.lift), true)
+                tab_face(mut v, pal, t, q.tile, r, on, if on { 1.0 } else { up }, false)
+            }
+        }
+    }
+}

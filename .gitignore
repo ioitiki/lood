@@ -1,0 +1,9 @@
+/engine/vendor/
+/engine/vendor.new/
+/shell/vendor/
+/shell/vendor.new/
+/.cache/
+.blood/
+/out/
+/result
+.direnv/

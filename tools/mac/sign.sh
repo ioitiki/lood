@@ -1,0 +1,26 @@
+#!/bin/bash
+# sign.sh : run this in Terminal on the Mac. Signs ~/lood/lood.app with your Developer ID. If a notary profile called
+# "lood" is stored in your keychain, it also sends the app to Apple to be checked, and packs ~/lood/lood.zip to share.
+#   Once, to store that profile (it asks for your Apple ID and an app-specific password, and keeps them in your keychain):
+#   xcrun notarytool store-credentials lood --team-id TEAM
+set -euo pipefail
+A=$HOME/lood/lood.app; Z=$HOME/lood/lood.zip
+[ -d "$A" ] || { echo "There is no $A yet."; exit 1; }
+ID=$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -1)
+[ -n "$ID" ] || { echo "No Developer ID Application certificate in the keychain."; exit 1; }
+TEAM=${ID##*\(}; TEAM=${TEAM%\)}
+echo "Signing as: $ID"
+# The inner program first: the signature of the app covers it. No entitlements: neither makes code while it runs.
+codesign --force --options runtime --timestamp --identifier local.lood.browser.page --sign "$ID" "$A/Contents/MacOS/lood-page"
+codesign --force --options runtime --timestamp --sign "$ID" "$A"
+codesign --verify --strict --deep --verbose=1 "$A"
+if ! xcrun notarytool history --keychain-profile lood >/dev/null 2>&1; then
+  echo; echo "Signed. It is not notarized, so other Macs will still warn about it. To do that too, run this once and then this script again:"
+  echo "  xcrun notarytool store-credentials lood --team-id $TEAM"; exit 0
+fi
+rm -f "$Z"; ditto -c -k --keepParent "$A" "$Z"
+echo "Sending it to Apple, which mostly takes a few minutes..."
+xcrun notarytool submit "$Z" --keychain-profile lood --wait | tee /tmp/lood-notary.$$; r=$(grep -c "status: Accepted" /tmp/lood-notary.$$ || true); rm -f /tmp/lood-notary.$$
+[ "$r" != 0 ] || { echo "Apple did not accept it. xcrun notarytool log ID --keychain-profile lood says why."; exit 1; }
+xcrun stapler staple "$A"; rm -f "$Z"; ditto -c -k --keepParent "$A" "$Z"
+spctl --assess --type execute --verbose "$A"; echo "Ready to share: $Z"

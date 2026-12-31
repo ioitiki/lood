@@ -1,0 +1,11 @@
+Package {
+    name: "lood"
+    entry: "lood.main"
+    // Wakes the window from the thread that reads the pages.
+    ffi: Ffi { symbols: ["blood_ui_post_event", "umask"] }
+    deps: [
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+        Dep { name: "motion", source: .Blood }
+    ]
+}

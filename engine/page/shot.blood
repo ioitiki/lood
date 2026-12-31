@@ -1,0 +1,375 @@
+/// Pictures of the viewport: when one is needed, and painting it.
+namespace page
+
+/// Two helpers decode images while the page stands still. They borrow; nothing crosses threads.
+fn decode_stripe(images: paint.Images, jobs: Vec<paint.DecodeJob>, start: u64) -> Vec<paint.Decoded> {
+    let out: Vec<paint.Decoded> = []
+    let i = start
+    while i < jobs.len() {
+        out.push(paint.decode_job(images, jobs[i]))
+        i += 2
+    }
+    out
+}
+
+fn decode_all(images: paint.Images, jobs: Vec<paint.DecodeJob>, mut out: Vec<paint.Decoded>) needs { std.tasks.Tasks } {
+    if jobs.is_empty() { return }
+    if jobs.len() == 1 { out.append_move(decode_stripe(images, jobs, 0)); return }
+    scope(max_concurrency=2) {
+        let a = fork { decode_stripe(images, jobs, 0) }
+        let b = fork { decode_stripe(images, jobs, 1) }
+        out.append_move(std.tasks.Task.join_ok(move a))
+        out.append_move(std.tasks.Task.join_ok(move b))
+    }
+}
+
+/// Paint `clip`, in page coordinates. Needs a fresh layout.
+fn shoot(mut h: web.Host, clip: base.Rect) -> raster.Bitmap needs { std.tasks.Tasks } {
+    if h.pictures.items.is_empty() || h.view.styles.pool.is_empty() { return h.paint(clip, base.WHITE) }
+    h.prepare_pictures(clip)
+    web.paint_selection(mut h)
+    let grown = h.paint_cache.growths
+    let o = web.screen_paint(clip, h.o.scale, base.WHITE, false, false)
+    let out = paint.render_jobs(mut h.paint_cache, h.view.tree, h.doc, h.view.styles, mut h.db, h.pictures, o, true, { images, jobs, mut ready =>
+        decode_all(images, jobs, mut ready)
+    })
+    if refont(mut h) || h.paint_cache.growths != grown { return h.paint(clip, base.WHITE) }
+    out
+}
+
+/// Painting found out that it needs another font. What it kept goes, but animated pictures go on from where they are.
+fn refont(mut h: web.Host) -> bool {
+    let reels = std.mem.replace(mut h.paint_cache.reels, paint.Reels.new())
+    let again = h.repaint_for_fonts()
+    h.paint_cache.reels = move reels
+    again
+}
+
+/// What the last picture was made of. While the marks are the same, only some of it has to be painted again.
+struct Kept {
+    marks: u64
+    /// The marks were the same before it was painted. Otherwise something came in between, and nobody knows
+    /// which of the two the picture shows.
+    sound: bool
+    at: base.Point
+    scale: f32
+    /// Boxes that move by themselves, and those with the pinned ones and where they were.
+    restless: Vec<u32>
+    inks: Vec<(u32, base.Rect)>
+    /// What these boxes will be known by.
+    names: Vec<u64>
+}
+
+/// Is any of box `b` to be seen? Yes, when nobody knows.
+fn in_view(k: Kept, b: u32, clip: base.Rect) -> bool {
+    if b == 0 { return true }
+    for i in k.inks { if i.0 == b { return !i.1.intersect(clip).is_empty() } }
+    true
+}
+
+/// Move the rows of a picture up by `by`, or down. The rows this leaves are not right any more.
+fn shift(mut b: raster.Bitmap, by: i64) {
+    let row = b.w.to_u64() * 4
+    let n = by.unsigned_abs() * row
+    if n >= b.px.len() { return }
+    let count = b.px.len() - n
+    if by > 0 { b.px.copy_within(0, n, count) } else { b.px.copy_within(n, 0, count) }
+}
+
+/// By how many whole rows the page has moved since, when moving pixels is all that takes.
+fn rows(mut t: Tab, p: web.Page, k: Kept, at: base.Point, h: u32, content: u64) -> Option<i64> {
+    if at == k.at { return .Some(0) }
+    if at.x != k.at.x { return .None }
+    let by = (at.y - k.at.y) * k.scale
+    if (by - by.round()).abs() > 0.005 || by.abs() < 0.5 || by.abs() > h.to_f32() * 0.8 { return .None }
+    if t.plain_for != content { t.plain_for = content; t.plain = p.host.scrolls_plainly() }
+    if t.plain { .Some(by.round().to_i64()) } else { .None }
+}
+
+/// Paint what isn't right any more in `b`, a picture of `clip`.
+fn repaint(mut h: web.Host, clip: base.Rect, mut b: raster.Bitmap, stale: Vec<base.Rect>, watch: Vec<u32>, was: Vec<(u32, base.Rect)>, pins: u64, brought: Vec<base.Rect>, moved: bool) -> Option<paint.Redone> needs { std.tasks.Tasks } {
+    h.prepare_pictures(clip)
+    web.paint_selection(mut h)
+    h.paint_cache.watch_boxes(watch)
+    let o = web.screen_paint(clip, h.o.scale, base.WHITE, false, false)
+    let done = paint.render_stale(mut h.paint_cache, h.view.tree, h.doc, h.view.styles, mut h.db, h.pictures, o, mut b, stale, was, pins, brought, moved, { images, jobs, mut ready =>
+        decode_all(images, jobs, mut ready)
+    })
+    if refont(mut h) { .None } else { done }
+}
+
+/// Bring the last picture up to date where that is quicker than painting all of it. True when that was done;
+/// `changed` says whether it looks different. `slept`: boxes that move, but not in the last picture.
+fn patch(mut t: Tab, mut p: web.Page, clip: base.Rect, content: u64, restless: Vec<u32>, slept: Vec<u32>, mut changed: bool) -> bool needs { std.tasks.Tasks, std.os.Libc } {
+    let at = base.Point { x: clip.x, y: clip.y }
+    t.cause = "an image came that is larger"
+    if t.grown != p.host.paint_cache.growths { return false }
+    t.cause = "nothing kept"
+    let k = (t.kept ?? return false).clone()
+    let scale = p.host.o.scale
+    t.cause = if !k.sound { "changed while it was painted" } else { "moving parts not known" }
+    if !k.sound || k.scale != scale || p.host.view.styles.pool.is_empty() || restless.contains(0) || k.restless.contains(0) { return false }
+    // Something begins to move, and has to go from where it was.
+    let known = slept.clone()
+    for i in k.inks { known.push(i.0) }
+    let same = k.marks == content && !p.host.sets_out(known)
+    let h = if t.last is .Some(b) { b.h } else { return false }
+    t.cause = "scrolled otherwise"
+    let .Some(by) = rows(mut t, p, k, at, h, content) else { return false }
+    let stale: Vec<base.Rect> = []
+    let watch = p.host.pinned_boxes()
+    let pins = watch.len()
+    let was = k.inks.clone()
+    if same {
+        let lines: Vec<u32> = []
+        for x in watch { if in_line(p.host, x) { lines.push(x) } }
+        watch.retain({ x => !lines.contains(x) })
+        pins = watch.len()
+        watch.append_move(move lines)
+        for x in k.restless { watch.push(x) }
+        for x in restless { if !k.restless.contains(x) { watch.push(x) } }
+    } else if !t.revise(mut p, k, clip, content, restless, mut stale, mut watch, mut pins, mut was) { t.drop_pane(); return false }
+    let .Some(b) = std.mem.replace(mut t.last, .None) else { return false }
+    let brought: Vec<base.Rect> = []
+    if by != 0 {
+        shift(mut b, by)
+        t.upwards = by < 0
+        let high = by.abs().to_f32() / scale
+        let strip = base.Rect { x: clip.x, y: if by > 0 { clip.y + h.to_f32() / scale - high } else { clip.y }, w: clip.w, h: high }
+        if t.bring(mut b, clip, strip, content, scale, mut stale) {
+            brought.push(strip)
+            // The pane has none of the pinned boxes.
+            for i in was { let q = i.1.intersect(strip); if !q.is_empty() { stale.push(grown(q, strip)) } }
+        } else { stale.push(strip) }
+    }
+    if t.mending < MENDS {
+        let part = clip.h / MENDS.to_f32()
+        stale.push(base.Rect { x: clip.x, y: clip.y + part * t.mending.to_f32(), w: clip.w, h: part })
+        t.mending += 1
+        t.heal = if t.mending < MENDS { std.perf.now_ns() + 20_000_000 } else { std.u64.MAX }
+    }
+    t.cause = "a font came"
+    let .Some(d) = repaint(mut p.host, clip, mut b, stale, watch, was, pins, brought, by != 0) else { return false }
+    t.cause = "an image came that is larger"
+    if t.grown != p.host.paint_cache.growths { return false }
+    changed = by != 0 || d.changed
+    t.redone += d.pixels
+    if by != 0 || !same { t.mend_later(if by != 0 { 250_000_000 } else { 1_000_000_000 }) }
+    if t.check { compare(b, shoot(mut p.host, clip), by, d.pixels) }
+    t.last = .Some(move b)
+    true
+}
+
+/// A pinned part of a line has its ink where the line is, also when what hangs off it moves.
+fn in_line(h: web.Host, b: u32) -> bool { h.view.tree.boxes[b].kind is .Inline }
+
+/// Once the page rests all of it is painted, a part at a time, so that a mistake can't stay.
+const MENDS: u32 = 8
+
+fn Tab.mend_later(mut t: Tab, by: u64) {
+    let now = std.perf.now_ns()
+    if t.mending == MENDS && t.heal == std.u64.MAX { t.unmended = now }
+    // Some pages never rest.
+    if now < t.unmended + 10_000_000_000 { t.heal = now + by; t.mending = MENDS }
+}
+
+/// For LOOD_CHECK: a patched picture has to be the one that painting everything gives.
+fn compare(a: raster.Bitmap, b: raster.Bitmap, by: i64, pixels: u64) needs { std.os.Libc } {
+    let (n, most) = (0u64, 0u32)
+    let (x0, y0, x1, y1) = (a.w, a.h, 0u32, 0u32)
+    if a.px.len() != b.px.len() { std.os.write_stderr("check: ${a.w}x${a.h} is not ${b.w}x${b.h}\n"); return }
+    for i in 0..a.px.len() {
+        let d = std.num.max(a.px[i], b.px[i]).to_u32() - std.num.min(a.px[i], b.px[i]).to_u32()
+        if d == 0 { continue }
+        n += 1
+        most = std.num.max(most, d)
+        let x = (i / 4 % a.w.to_u64()).to_u32()
+        let y = (i / 4 / a.w.to_u64()).to_u32()
+        x0 = std.num.min(x0, x)
+        y0 = std.num.min(y0, y)
+        x1 = std.num.max(x1, x)
+        y1 = std.num.max(y1, y)
+    }
+    std.os.write_stderr("check: moved $by, painted $pixels, ${if n == 0 { "same" } else { "DIFFERENT: $n values by up to $most in $x0,$y0 to $x1,$y1" }}\n")
+}
+
+fn mix(h: u64, n: u64) -> u64 { (h ^ n).wrapping_mul(0xBF58_476D_1CE4_E5B9).rotate_left(29) }
+
+/// A number that changes when what the page shows does. It leaves out how far the page itself has scrolled,
+/// animations, and drawing on a canvas.
+fn marks(mut p: web.Page) -> u64 {
+    let h: u64 = 0x9E37_79B9_7F4A_7C15
+    h = mix(h, p.host.pictures.by_url.len())
+    h = mix(h, p.host.db.version)
+    h = mix(h, p.host.find_serial.to_u64() << 32 | p.host.find_now.to_u64())
+    // In any order.
+    let inner: u64 = 0
+    for k in p.host.cssom.scrolls.keys_view() {
+        if p.host.cssom.scrolls.lookup(k) is .Some(at) {
+            inner = inner.wrapping_add(mix(mix(k.0.to_u64() << 32 | k.1.to_u64(), at.x.to_bits().to_u64()), at.y.to_bits().to_u64()))
+        }
+    }
+    h = mix(h, inner)
+    for d in p.host.living() { h = mix_doc(h, p, d) }
+    h
+}
+
+fn mix_doc(from: u64, p: web.Page, d: u32) -> u64 {
+    let v: view web.View = p.host.peek(d)
+    let h = mix(from, p.host.peek_tree(d).version)
+    h = mix(h, v.style_pass - v.motions)
+    h = mix(h, v.solves)
+    if d != p.top { h = mix(h, v.scroll.x.to_bits().to_u64() << 32 | v.scroll.y.to_bits().to_u64()) }
+    h = mix(h, v.size.w.to_bits().to_u64() << 32 | v.size.h.to_bits().to_u64())
+    // Boxes inside of it scroll by themselves, and what is selected in it shows as well.
+    let inner: u64 = 0
+    for k in p.host.cssom.scrolls.keys_view() {
+        if k.0 != d { continue }
+        if p.host.cssom.scrolls.lookup(k) is .Some(at) {
+            inner = inner.wrapping_add(mix(mix(k.1.to_u64(), at.x.to_bits().to_u64()), at.y.to_bits().to_u64()))
+        }
+    }
+    h = mix(mix(h, inner), web.selected_mark(v))
+    mix(h, v.images.len())
+}
+
+/// All of one colour: nothing to see yet.
+fn flat(b: raster.Bitmap) -> bool {
+    if b.px.len() < 8 { return true }
+    let first = std.bytes.load_u32_le(b.px, 0)
+    let at: u64 = 4
+    while at + 4 <= b.px.len() {
+        if std.bytes.load_u32_le(b.px, at) != first { return false }
+        at += 4
+    }
+    true
+}
+
+/// How long the picture of the page before may stay when the new one has nothing to show.
+const HOLD: u64 = 1_000_000_000
+/// A page that is still coming is shown after this long, and one that waits for something it can't do without after that.
+const PART: u64 = 150_000_000
+const PATIENCE: u64 = 4_000_000_000
+
+/// Is there enough of the document to show it?
+fn showable(t: Tab, mut p: web.Page) -> bool {
+    p.host.enter(p.top)
+    // The blank page a tab begins with is never shown.
+    if t.loader == "" { return false }
+    let age = std.perf.now_ns() - std.num.min(t.committed, std.perf.now_ns())
+    match p.host.view.phase {
+        .Complete => true
+        .Failed => p.host.view.stopped
+        .Interactive => !p.host.blocked() || age > PATIENCE
+        .Loading => !p.host.blocked() && age > PART && p.host.doc.find(p.host.doc.root, base.atom.BODY).is_some()
+        _ => false
+    }
+}
+
+fn now_ns() -> u64 { std.perf.now_ns() }
+
+/// Paint and send a picture if there is something new to see. `sure`: something was done that need not
+/// show in the marks, so compare the pictures.
+fn picture(mut t: Tab, mut p: web.Page, fd: std.os.Fd, glass: std.sync.Mutex<Glass>, sure: bool) needs { std.tasks.Tasks, std.os.Libc } {
+    if !t.visible { return }
+    if t.waiting { t.owed = true; t.sure = t.sure || sure; return }
+    if t.error != "" || !showable(t, mut p) { t.sure = t.sure || sure; return }
+    let t0 = std.perf.now_ns()
+    p.host.enter(p.top)
+    p.host.land()
+    p.host.ensure_layout()
+    p.host.follow_scroll()
+    p.note_selections()
+    let content = marks(mut p)
+    let size = p.host.view.size
+    let at = p.host.view.scroll
+    let clip = base.Rect { x: at.x, y: at.y, w: size.w, h: size.h }
+    let slept = p.host.sleeping_boxes()
+    // One that wakes may change the size of something, and so what else can be seen.
+    for _i in 0..3 {
+        if !p.host.stage(content, clip) { break }
+        p.host.ensure_layout()
+        content = marks(mut p)
+    }
+    // From here on the picture is needed. What the window shows may already be further down than the page has got.
+    t.take_back(glass)
+    if t.outrun > t.heard && t.behind < 3 { t.behind += 1; t.fresh = true; t.sure = t.sure || sure; return }
+    let restless = p.host.restless_boxes()
+    t.lively = p.host.on_stage()
+    let calm = false
+    if t.kept is .Some(k) {
+        for b in restless { if in_view(k, b, clip) { t.lively = true; break } }
+        // What has just come to rest may have come from out of sight.
+        calm = !t.lively && k.restless == restless && !k.restless.any({ b => in_view(k, b, clip) }) && k.marks == content && k.at == at
+    } else { t.lively = !restless.is_empty() }
+    if p.host.paint_cache.reels.due() <= t0 || t.mending < MENDS || t.grown != p.host.paint_cache.growths { calm = false }
+    let done = !sure && calm && t.last.is_some()
+    t.reel = p.host.paint_cache.reels.due()
+    // One that was held back may only have to wait for its time.
+    if done && !t.holding && t.outrun == 0 { return }
+    let t1 = std.perf.now_ns()
+    if !done { p.before_paint(); p.host.enter(p.top); p.host.paint_cache.reels.now = t0 }
+    let changed = !done
+    t.cause = if t.first { "the first" } else { "someone did something" }
+    let patched = !done && !sure && !t.first && patch(mut t, mut p, clip, content, restless, slept, mut changed)
+    if !patched && !done {
+        let watch = p.host.pinned_boxes()
+        for x in restless { watch.push(x) }
+        p.host.paint_cache.watch_boxes(watch)
+        let b = shoot(mut p.host, clip)
+        changed = !(t.last is .Some(old) && old.w == b.w && old.h == b.h && t.last_at == at && old.px == b.px)
+        t.last = .Some(move b)
+    }
+    let t2 = std.perf.now_ns()
+    p.host.enter(p.top)
+    if !done { p.host.paint_cache.reels.saw(changed) }
+    t.reel = p.host.paint_cache.reels.due()
+    // Painting itself can ask for fonts, and lay out frames.
+    let inks: Vec<(u32, base.Rect)> = []
+    for i in 0..std.num.min(p.host.paint_cache.watch.len(), p.host.paint_cache.inks.len()) { inks.push((p.host.paint_cache.watch[i], p.host.paint_cache.inks[i])) }
+    let known = inks.len() == p.host.pinned_boxes().len() + restless.len() || patched
+    if !done {
+        let after = marks(mut p)
+        t.note_moving(inks, restless)
+        if t.pane_for != after || sure && changed || t.grown != p.host.paint_cache.growths { t.drop_pane() }
+        t.grown = p.host.paint_cache.growths
+        t.painted += 1
+        let names = [paint.box_name(p.host.view.tree, x.0) for x in inks]
+        t.kept = .Some(Kept { marks: after, sound: after == content, at, scale: p.host.o.scale, restless: if known { restless.clone() } else { [0] }, inks: move inks, names: move names })
+        if patched {} else if p.host.in_pieces() { t.mend_later(1_000_000_000) } else { t.heal = std.u64.MAX; t.mending = MENDS }
+    }
+    // A frame that needed another font threw away what was kept, and where animated pictures are with it.
+    if !done && p.host.paint_cache.reels.now != t0 { t.kept = .None; t.moved = true }
+    if !changed && !t.holding && t.outrun == 0 { t.still += 1; return }
+    t.still = 0
+    t.last_at = at
+    let .Some(b) = t.last else { return }
+    if t.first && !p.host.view.scripts.loaded && !(p.host.view.phase is .Failed) && now_ns() < t.committed + HOLD && (flat(b) || p.host.falls_short()) { t.holding = true; return }
+    t.first = false
+    t.holding = false
+    if edge_color(b) is .Some(c) { t.edge = .Some(c) }
+    t.seq = t.seq.wrapping_add(1)
+    let page = p.host.view.tree.page
+    send(fd, picture_head(b.w, b.h, at, base.Size { w: std.f32.max(page.w, size.w), h: std.f32.max(page.h, size.h) }, t.seq, p.host.o.scale), b.px)
+    t.own_again(glass)
+    t.waiting = true
+    t.owed = false
+    t.pictures += 1
+    let now = std.perf.now_ns()
+    if t.thumb_due == std.u64.MAX { t.thumb_first = now }
+    t.thumb_due = now + 500_000_000
+    if t.trace { std.os.write_stderr("picture ${t.seq}: ${if patched { "patched, " } else { "" }}layout ${(t1 - t0) / 1000} paint ${(t2 - t1) / 1000} send ${(now - t2) / 1000} us${if patched { "" } else { ", whole: ${t.cause}" }}\n") }
+}
+
+/// Once the page rests, or at least every few seconds, a small picture of it for the tab.
+fn thumbnail(mut t: Tab, fd: std.os.Fd, now: u64) needs { std.os.Libc } {
+    if now < t.thumb_due && now < t.thumb_first.saturating_add(5_000_000_000) { return }
+    if t.thumb_due == std.u64.MAX { return }
+    t.thumb_due = std.u64.MAX
+    if t.last is .Some(b) {
+        // Of a page that is very narrow and high the top is enough.
+        let rows = 960 * std.num.max(b.w, 480) / 480
+        let small = if b.h > rows { shrink(raster.Bitmap { w: b.w, h: rows, px: b.px[..b.w.to_u64() * rows.to_u64() * 4].to_vec() }, 480) } else { shrink(b, 480) }
+        send_image(fd, KIND_THUMB, small.w, small.h, small.px)
+    }
+}

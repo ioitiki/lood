@@ -1,0 +1,418 @@
+/// The menu of a drop-down field in a page. The page says what is in it and where the field is, and hears what was
+/// chosen. It lies over the whole window, since a field near a card's edge has no room inside.
+namespace lood
+
+@derive(Copy, Eq)
+pub enum RowKind { Way, Shut, Head, Rule }
+
+pub struct ChoiceRow { kind: RowKind, text: str }
+
+pub struct Choice {
+    tab: u64 = 0
+    id: u32 = 0
+    /// After that it only fades.
+    open: bool = false
+    /// The field, in points from the corner of its page.
+    field: ui.Rect = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    rows: Vec<ChoiceRow> = []
+    /// Where each row begins, and at the end how high they are together.
+    tops: Vec<f32> = []
+    w: f32 = 0.0
+    chosen: Option<u64> = .None
+    /// The row that Enter takes, and that is lit.
+    pick: Option<u64> = .None
+    /// How far it is scrolled.
+    top: f32 = 0.0
+    typed: str = ""
+    typed_at: u64 = 0
+    /// The press that opened it lasts, and where it was. Letting go over a row takes that one.
+    held: bool = false
+    from: Option<ui.Rect> = .None
+    pulled: bool = false
+}
+
+priv const WAY_H: f32 = 32.0
+priv const HEAD_H: f32 = 30.0
+priv const RULE_H: f32 = 11.0
+/// Between the sheet's edge and its rows, between the field and the sheet, and around the window.
+priv const EDGE: f32 = 6.0
+priv const AWAY: f32 = 5.0
+priv const RIM: f32 = 8.0
+/// Twelve and a half: the half says that there is more.
+priv const MOST_H: f32 = WAY_H * 12.5 + EDGE
+priv const MOST_W: f32 = 460.0
+priv const TYPED_NS: u64 = 1_000_000_000
+priv const TEXT_PT: f32 = 13.5
+
+/// Where a page's card is in the window.
+fn St.card(s: St, id: u64) -> ui.Rect {
+    let a = s.area()
+    let size = s.page_size(id)
+    let x = if s.spaces[s.space].beside == id { a.x + a.w - size.w } else { a.x }
+    ui.Rect.new(x, a.y, size.w, size.h)
+}
+
+fn St.choosing(s: St, id: u64) -> bool { s.choice.open && s.choice.tab == id }
+
+/// Close it without a choice.
+fn St.shut_choice(mut s: St) {
+    if !s.choice.open { return }
+    s.choice.open = false
+    s.tell(s.choice.tab, Cmd { op: "pick", seq: s.choice.id, at: -1 })
+}
+
+fn hear_choices(mut s: St, i: u64, n: Note) {
+    let id = s.tabs[i].id
+    let known = s.choice.tab == id && s.choice.id == n.seq
+    if !n.on {
+        if known { s.choice.open = false }
+        return
+    }
+    let sane = n.x.abs() < 1e6 && n.y.abs() < 1e6 && n.w > 0.0 && n.w < 1e6 && n.h > 0.0 && n.h < 1e6
+    if known {
+        // News of one that is closed here came too late.
+        if !s.choice.open || !sane { return }
+    } else {
+        let asked = s.tabs[i].touched != 0 && s.now < s.tabs[i].touched + ASKED_NS
+        if !sane || !asked || !s.on_show(id) || s.bar.open || s.tabs[i].ask.open { s.tell(id, Cmd { op: "pick", seq: n.seq, at: -1 }); return }
+        // The page itself has put this one in the place of its last.
+        if s.choice.tab != id { s.shut_choice() }
+    }
+    let rows = choice_rows(n.text)
+    let chosen: Option<u64> = if n.at >= 0 && n.at.to_u64() < rows.len() { .Some(n.at.to_u64()) } else { .None }
+    let z = s.tabs[i].zoom
+    let field = ui.Rect.new(n.x * z, n.y * z, n.w * z, n.h * z)
+    if known {
+        let keep = match s.choice.pick { .Some(p) => p < rows.len() && rows[p].kind == .Way, .None => false }
+        if !keep { s.choice.pick = chosen }
+        s.choice.lay(move rows)
+        s.choice.chosen = chosen
+        s.choice.field = field
+        s.scroll_choice(0.0)
+        return
+    }
+    s.choice = Choice { tab: id, id: n.seq, open: true, field, chosen, pick: chosen, held: s.held & 1 != 0 }
+    s.choice.lay(move rows)
+    // What is left of a turn of the wheel would move the page, and that closes it.
+    s.wheel.tab = 0
+    s.menu = .None
+    s.hint = 0
+    if chosen is .Some(at) { s.choice.top = s.choice.tops[at] + WAY_H * 0.5 - s.choice_place().r.h * 0.5 }
+    s.scroll_choice(0.0)
+}
+
+/// One line for each row, and what it is in its first letter.
+priv fn choice_rows(text: str) -> Vec<ChoiceRow> {
+    let v: Vec<ChoiceRow> = []
+    for l in text.split("\n") {
+        if l == "" { continue }
+        let kind: RowKind = match l.byte(0) { ' ' => .Way, '-' => .Shut, '#' => .Head, '=' => .Rule, _ => continue }
+        v.push(ChoiceRow { kind, text: l[1..].clone() })
+    }
+    v
+}
+
+priv fn row_h(k: RowKind) -> f32 { match k { .Way | .Shut => WAY_H, .Head => HEAD_H, .Rule => RULE_H } }
+
+priv fn Choice.lay(mut c: Choice, move rows: Vec<ChoiceRow>) {
+    c.tops.clear()
+    let y = EDGE
+    let w: f32 = 0.0
+    for r in rows {
+        c.tops.push(y)
+        y += row_h(r.kind)
+        w = std.f32.max(w, rough_width(r.text))
+    }
+    c.tops.push(y)
+    c.w = std.f32.clamp(std.f32.ceil(w * TEXT_PT) + EDGE * 2.0 + 20.0 + 30.0, 132.0, MOST_W)
+    c.rows = move rows
+}
+
+/// About how wide `text` is at one point. The menu's place has to be known where nothing can be measured, and a little
+/// too much does no harm.
+priv fn rough_width(text: str) -> f32 {
+    let w: f32 = 0.0
+    for c in text.chars() {
+        w += if c >= 0x2e80 { 1.0 } else if c == 'i' || c == 'l' || c == 'j' || c == ' ' || c == '.' || c == ',' || c == '\'' || c == 'I' || c == '|' { 0.29 }
+            else if c == 'm' || c == 'w' || c == 'M' || c == 'W' || c == '@' || c == '%' { 0.90 }
+            else if c >= 'A' && c <= 'Z' { 0.69 } else if c == 'f' || c == 't' || c == 'r' || c == '(' || c == ')' || c == '-' { 0.39 } else { 0.58 }
+    }
+    w
+}
+
+/// Where the sheet is, and whether it is above its field.
+@derive(Copy)
+pub struct ChoicePlace { r: ui.Rect, up: bool }
+
+fn St.choice_place(s: St) -> ChoicePlace {
+    let c = s.choice
+    let home = s.card(c.tab)
+    let (x0, y0) = (home.x + c.field.x, home.y + c.field.y)
+    let want = std.f32.min(c.high(), MOST_H)
+    let below = s.win.h - RIM - (y0 + c.field.h + AWAY)
+    let above = y0 - AWAY - RIM
+    let up = want > below && above > below
+    let h = std.f32.min(want, std.f32.max(if up { above } else { below }, WAY_H * 3.0))
+    let y = if up { y0 - AWAY - h } else { y0 + c.field.h + AWAY }
+    let w = std.f32.min(std.f32.max(c.w, c.field.w), s.win.w - RIM * 2.0)
+    ChoicePlace { r: ui.Rect.new(within(x0, w, s.win.w), within(y, h, s.win.h), w, h), up }
+}
+
+priv fn within(at: f32, size: f32, all: f32) -> f32 { std.f32.max(std.f32.min(at, all - RIM - size), RIM) }
+
+/// How high all of it is.
+priv fn Choice.high(c: Choice) -> f32 { if c.tops.is_empty() { 0.0 } else { c.tops[c.tops.len() - 1] + EDGE } }
+
+fn St.scroll_choice(mut s: St, by: f32) {
+    let most = std.f32.max(s.choice.high() - s.choice_place().r.h, 0.0)
+    s.choice.top = std.f32.clamp(s.choice.top + by, 0.0, most)
+}
+
+/// What can be chosen at a point of the window.
+fn St.choice_at(s: St, x: f32, y: f32) -> Option<u64> {
+    let r = s.choice_place().r
+    if x < r.x || x >= r.x + r.w || y < r.y || y >= r.y + r.h { return .None }
+    let c = s.choice
+    let at = y - r.y + c.top
+    for i in 0..c.rows.len() { if at >= c.tops[i] && at < c.tops[i + 1] { return if c.rows[i].kind == .Way { .Some(i) } else { .None } } }
+    .None
+}
+
+fn St.choose(mut s: St, at: u64) {
+    if !s.choice.open { return }
+    s.choice.open = false
+    s.choice.pick = .Some(at)
+    s.tell(s.choice.tab, Cmd { op: "pick", seq: s.choice.id, at: at.to_i32() })
+}
+
+/// The pointer, while the menu is up. All of the window is under it.
+fn choice_input(mut s: St, e: ui.InputEvent) {
+    if !s.choice.open { return }
+    let (x, y) = (e.rect.x + e.x, e.rect.y + e.y)
+    let r = s.choice_place().r
+    let on = x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+    match e.kind {
+        .Move => if s.choice_at(x, y) is .Some(i) { s.choice.pick = .Some(i) }
+        .Down { .. } => if !on { s.shut_choice(); s.refocus = true } else if s.choice_at(x, y) is .Some(i) { s.choice.pick = .Some(i) }
+        .Up { button: .Left } => {
+            s.refocus = true
+            if s.choice_at(x, y) is .Some(i) { s.choose(i) }
+        }
+        .Wheel { dy, precise, .. } => {
+            if !on { s.shut_choice(); return }
+            s.scroll_choice(if precise { dy } else { dy * 2.6 })
+            if s.choice_at(x, y) is .Some(i) { s.choice.pick = .Some(i) }
+        }
+        _ => {}
+    }
+}
+
+/// The page still has the keyboard, and the button that opened the menu. False: this is for the page.
+fn choice_keys(mut s: St, id: u64, e: ui.InputEvent) -> bool {
+    match e.kind {
+        .Move => {
+            if !s.choice.held { return false }
+            let (x, y) = (e.rect.x + e.x, e.rect.y + e.y)
+            let from = s.choice.from ?? ui.Rect.new(x, y, 0.0, 0.0)
+            s.choice.from = .Some(from)
+            if (x - from.x).abs() + (y - from.y).abs() > 6.0 { s.choice.pulled = true }
+            if s.choice.pulled && s.choice_at(x, y) is .Some(i) { s.choice.pick = .Some(i) }
+            true
+        }
+        .Up { button: .Left } => {
+            let over = if s.choice.held && s.choice.pulled { s.choice_at(e.rect.x + e.x, e.rect.y + e.y) } else { Option<u64>.None }
+            s.choice.held = false
+            let .Some(i) = over else { return false }
+            // For the page the button goes up where it went down: on the field.
+            s.held &= ~1
+            let .Some(k) = s.find(id) else { return true }
+            let (f, z) = (s.choice.field, s.tabs[k].zoom)
+            s.tell(id, Cmd { op: "up", x: (f.x + f.w * 0.5) / z, y: (f.y + f.h * 0.5) / z, buttons: s.held, count: 1 })
+            s.choose(i)
+            true
+        }
+        .Down { .. } | .Wheel { .. } => { s.shut_choice(); false }
+        .Key { key, .. } => choice_key(mut s, key, e.mods)
+        .Text { text } => { type_choice(mut s, text); true }
+        _ => false
+    }
+}
+
+priv fn choice_key(mut s: St, key: ui.KeyIn, m: ui.Mods) -> bool {
+    if m.cmd || m.ctrl { s.shut_choice(); return false }
+    if m.opt { if key is .Up | .Down { take_choice(mut s) }; return true }
+    let page = std.f32.floor(s.choice_place().r.h / WAY_H).to_i64()
+    let step = std.num.max<i64>(page - 1, 1)
+    match key {
+        .Down | .Right => step_choice(mut s, 1, 1)
+        .Up | .Left => step_choice(mut s, -1, 1)
+        .PageDown => step_choice(mut s, 1, step)
+        .PageUp => step_choice(mut s, -1, step)
+        .Home => { s.choice.pick = .None; step_choice(mut s, 1, 1) }
+        .End => { s.choice.pick = .None; step_choice(mut s, -1, 1) }
+        .Enter => take_choice(mut s)
+        .Space => if s.choice.typed != "" && s.now < s.choice.typed_at + TYPED_NS { type_choice(mut s, " ") } else { take_choice(mut s) }
+        // On to the next field, with what was lit.
+        .Tab => { take_choice(mut s); return false }
+        .Escape => s.shut_choice()
+        _ => {}
+    }
+    true
+}
+
+priv fn take_choice(mut s: St) { if s.choice.pick is .Some(i) { s.choose(i) } else { s.shut_choice() } }
+
+/// On by `count` rows that can be chosen, or as far as they go.
+priv fn step_choice(mut s: St, by: i64, count: i64) {
+    let n = s.choice.rows.len().to_i64()
+    let at = match s.choice.pick { .Some(p) => p.to_i64(), .None => if by > 0 { -1 } else { n } }
+    let left = count
+    let found = s.choice.pick
+    while left > 0 {
+        at += by
+        if at < 0 || at >= n { break }
+        if s.choice.rows[at.to_u64()].kind == .Way { found = .Some(at.to_u64()); left -= 1 }
+    }
+    light_choice(mut s, found)
+}
+
+/// How far rows fade away at an edge beyond which there are more.
+priv fn shade(h: f32) -> f32 { std.f32.min(26.0, h * 0.2) }
+
+/// Light a row, and scroll as little as it takes to have it clear of the edges.
+priv fn light_choice(mut s: St, at: Option<u64>) {
+    s.choice.pick = at
+    let .Some(i) = at else { return }
+    let h = s.choice_place().r.h
+    // The first one brings along the heading above it.
+    let first = !s.choice.rows[..i].any({ r => r.kind == .Way })
+    let y = if first { 0.0 } else { s.choice.tops[i] - shade(h) }
+    let end = s.choice.tops[i + 1] + shade(h)
+    if y < s.choice.top { s.choice.top = y } else if end > s.choice.top + h { s.choice.top = end - h }
+    s.scroll_choice(0.0)
+}
+
+/// The next row that begins with what is typed. The same letter again goes on to the one after.
+priv fn type_choice(mut s: St, text: str) {
+    if s.now >= s.choice.typed_at + TYPED_NS { s.choice.typed = "" }
+    s.choice.typed.push(plain(text))
+    s.choice.typed_at = s.now
+    let one = plain(text)
+    let same = s.choice.typed.replace(one, "") == ""
+    let want = if same { one } else { s.choice.typed.clone() }
+    let n = s.choice.rows.len()
+    let from = match s.choice.pick { .Some(p) => if same { p + 1 } else { p }, .None => 0 }
+    for i in 0..n {
+        let at = (from + i) % n
+        if s.choice.rows[at].kind == .Way && plain(s.choice.rows[at].text.trim()).starts_with(want) { light_choice(mut s, .Some(at)); return }
+    }
+}
+
+/// In small letters, also those with an accent and the Greek and Cyrillic ones.
+priv fn plain(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let up = c >= 'A' && c <= 'Z' || c >= 0xc0 && c <= 0xde && c != 0xd7 || c >= 0x391 && c <= 0x3a9 || c >= 0x410 && c <= 0x42f
+        out.push_scalar(if up { c + 32 } else if c >= 0x100 && c <= 0x137 && c % 2 == 0 { c + 1 } else { c })
+    }
+    out
+}
+
+/// `x`: where the page's place begins at this moment.
+fn choice(s: St, mut v: ui.View<Msg>, pal: Pal, x: f32) {
+    let c = s.choice
+    let k = v.spring("choice", if c.open { 100.0 } else { 0.0 }, POP) / 100.0
+    if c.rows.is_empty() || !c.open && k < 0.01 { return }
+    let p = s.choice_place()
+    let sp = s.spaces[s.space]
+    // While the sidebar comes or goes it stays at its field.
+    let r = ui.Rect.new(p.r.x + (x - s.area().x) * if sp.beside == c.tab { 1.0 - sp.share } else { 1.0 }, p.r.y, p.r.w, p.r.h)
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.stack("choice", ui.Box { h: .Fill, style: over }) { mut v =>
+        if c.open {
+            let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+            v.rect("out", ui.Box { h: .Fill, style: clear })
+            v.on_input({ move e => match e.kind { .Move | .Down { .. } | .Up { .. } | .Wheel { .. } => .Send(Msg.Choice { ev: move e }), .Cancel | .Leave => .Take, _ => .Pass } })
+        }
+        // It comes out of the field: from its edge, and first as low as a few rows.
+        let part = mix(0.45, 1.0, ui.clamp01(if c.open { k * 1.05 } else { 1.0 }))
+        let h = std.f32.max(std.f32.round(r.h * part), std.f32.min(r.h, WAY_H))
+        let y = if p.up { r.y + r.h - h } else { r.y }
+        v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left: r.x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.decorative()
+            let st = v.style(ui.Style {
+                overlay: true, blocks_input: false, radius: 13.0, bg: .Some(pal.sheet), border_w: 1.0, border: .Some(pal.sheet_line), clip_children: true
+                shadow_blur: 34.0, shadow_dy: if p.up { 4.0 } else { 12.0 }, shadow_alpha: mix(0.20, 0.50, pal.dark)
+                scale: mix(0.965, 1.0, k), anchor_x: ui.clamp01(c.field.w * 0.5 / r.w), anchor_y: if p.up { 1.0 } else { 0.0 }
+                opacity: ui.clamp01(k * if c.open { 3.0 } else { 1.0 }), group_opacity: true
+            })
+            v.row("sheet", ui.Box { w: fixed(r.w), h: fixed(h), align: if p.up { .End } else { .Start }, style: st }) { mut v =>
+                v.stack_ix(c.id.to_u64(), ui.Box { h: fixed(r.h) }) { mut v => choice_list(mut v, pal, c, r) }
+            }
+        }
+    }
+}
+
+/// Only the rows in sight are there. A list can have thousands.
+priv fn choice_list(mut v: ui.View<Msg>, pal: Pal, c: Choice, r: ui.Rect) {
+    let n = c.rows.len()
+    let top = std.f32.max(v.spring("top", c.top, QUICK), 0.0)
+    let lit = v.spring("lit", match c.pick { .Some(i) => if i < n { c.tops[i] } else { 0.0 }, .None => 0.0 }, QUICK)
+    let first: u64 = 0
+    while first + 1 < n && c.tops[first + 1] <= top { first += 1 }
+    let from = if first == 0 { 0.0 } else { c.tops[first] }
+    let hang = std.f32.max(top - from, 0.0)
+    v.row("slide", ui.Box { h: fixed(r.h), align: .End }) { mut v =>
+        v.stack("rows", ui.Box { h: fixed(r.h + hang), pad: ui.Insets { left: EDGE - 1.0, top: 0.0, right: EDGE - 1.0, bottom: 0.0 } }) { mut v =>
+            if c.pick is .Some(_) {
+                v.col("rail", ui.Box { pad: ui.Insets { left: 0.0, top: std.f32.max(lit - from, 0.0), right: 0.0, bottom: 0.0 } }) { mut v =>
+                    let st = v.style(ui.Style { radius: 8.0, bg: .Some(pal.accent.with_alpha(mix(0.16, 0.34, pal.dark))) })
+                    v.rect("lit", ui.Box { h: fixed(WAY_H), style: st })
+                }
+            }
+            v.col("list", ui.Box { pad: ui.Insets { left: 0.0, top: if first == 0 { EDGE } else { 0.0 }, right: 0.0, bottom: 0.0 } }) { mut v =>
+                for i in first..n {
+                    if c.tops[i] > top + r.h { break }
+                    choice_row(mut v, pal, c, i)
+                }
+            }
+        }
+    }
+    // More above or below fades away under the edge.
+    let all = c.high()
+    let shade = shade(r.h)
+    let (up, down) = (ui.clamp01(top / 18.0), ui.clamp01((all - r.h - top) / 18.0))
+    if up > 0.01 {
+        let st = v.style(ui.Style { gradient: .Some(ui.Gradient { from: pal.sheet.with_alpha(up), to: pal.sheet.with_alpha(0.0), vertical: true }) })
+        v.rect("up", ui.Box { h: fixed(shade), style: st })
+    }
+    if down > 0.01 {
+        v.col("low", ui.Box { h: .Fill, justify: .End }) { mut v =>
+            let st = v.style(ui.Style { gradient: .Some(ui.Gradient { from: pal.sheet.with_alpha(0.0), to: pal.sheet.with_alpha(down), vertical: true }) })
+            v.rect("down", ui.Box { h: fixed(shade), style: st })
+        }
+    }
+    if all <= r.h + 1.0 { return }
+    let track = r.h - 12.0
+    let len = std.f32.max(track * r.h / all, 28.0)
+    v.row("mark", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: 0.0, top: 6.0 + (track - len) * ui.clamp01(top / (all - r.h)), right: 3.0, bottom: 0.0 } }) { mut v =>
+        let st = v.style(ui.Style { corners: .Capsule, bg: .Some(if pal.dark > 0.5 { white(0.26) } else { black(0.22) }) })
+        v.rect("thumb", ui.Box { w: fixed(4.0), h: fixed(len), style: st })
+    }
+}
+
+priv fn choice_row(mut v: ui.View<Msg>, pal: Pal, c: Choice, i: u64) {
+    let row = c.rows[i]
+    let box = ui.Box { h: fixed(row_h(row.kind)), align: .Center, gap: 8.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 } }
+    v.row_ix(i, if row.kind == .Head { ui.Box { align: .End, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 8.0 }, ..box } } else { box }) { mut v =>
+        match row.kind {
+            .Rule => { let st = v.style(ui.Style { bg: .Some(pal.sheet_line) }); v.rect("rule", ui.Box { h: fixed(1.0), style: st }) }
+            .Head => line(mut v, "t", row.text, 11.5, FACE_SEMI, pal.faint)
+            _ => {
+                let on = c.chosen is .Some(x) && x == i
+                line(mut v, "t", row.text, TEXT_PT, if on { FACE_SEMI } else { FACE }, if row.kind == .Shut { pal.faint.with_alpha(0.7) } else { pal.ink })
+                if on { icon(mut v, "on", .Check, 14.0, if c.pick == .Some(i) { pal.ink } else { pal.accent }, 1.8) }
+            }
+        }
+    }
+}

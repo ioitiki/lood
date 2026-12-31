@@ -1,0 +1,340 @@
+/// The thread that starts pages and talks to them, so that the window never waits for one.
+namespace lood
+
+/// `ui.WindowHost` belongs to the window's thread. This is the one call others may make.
+priv shareable extern service HostWake {
+    fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+}
+
+priv const WAKE_KIND: u64 = 0x4003
+priv const BELL: u64 = 0
+priv const FRAME_HEAD: u64 = 5
+priv const SECOND: u64 = 1_000_000_000
+
+/// What the window and the hub hand each other, under one lock.
+pub struct Post {
+    orders: Vec<Order> = []
+    mail: Vec<Mail> = []
+    host: u64 = 0
+    woken: bool = false
+    stop: bool = false
+    /// How often the window has emptied `mail`.
+    taken: u64 = 0
+}
+
+/// A page's process, as the hub knows it. Its descriptor is at the same place in `Hub.fds`: the
+/// listening socket until the page has called, its line after that.
+priv struct Conn {
+    tab: u64
+    token: u64
+    pid: u32
+    path: str
+    talking: bool = false
+    inbox: Vec<u8> = []
+    outbox: Vec<u8> = []
+    blocked: bool = false
+    broken: bool = false
+    /// What it said since the window last looked, and which look that was.
+    said: u64 = 0
+    look: u64 = 0
+    /// Pictures it sent and the window hasn't answered.
+    owed: u64 = 0
+}
+
+/// More than any page has to say between two looks of the window. What comes on top is dropped.
+priv const MOST_SAID: u64 = 1000
+/// Frames read from one page before the others have their turn.
+priv const TURN: u64 = 64
+/// A page that lets this much pile up has stopped reading.
+priv const MOST_UNREAD: u64 = 16_777_216
+
+priv struct Hub {
+    dir: str
+    program: str
+    conns: Vec<Conn> = []
+    next: u64 = 1
+    dead: Vec<u32> = []
+    news: Vec<Mail> = []
+    look: u64 = 0
+}
+
+priv fn reads() -> std.sys.Interest { std.sys.Interest.of(.Readable) }
+
+/// Where the page program is: beside this one, unless `LOOD_PAGE` says otherwise.
+fn page_program() -> str needs { std.sys.Env, std.os.Libc } {
+    if std.sys.Env.var_non_empty("LOOD_PAGE") is .Some(p) { return p.clone() }
+    let own = std.os.self_path() catch { _ => "" }
+    let dir = std.path.parent(own) catch { _ => "." }
+    std.path.join(dir, "lood-page")
+}
+
+/// A folder only this user can open, for the sockets; empty if there can't be one. The user's own
+/// runtime folder holds one for every window. Elsewhere it has to be new, or it could be anyone's.
+fn socket_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(base) {
+        let dir = std.path.join(base, "lood")
+        let made = try std.sys.Fs.create_dir_mode(dir, 0o700)
+        let there = std.sys.Fs.exists(dir) catch { _ => false }
+        if made is .Ok(_) || there { return dir }
+    }
+    let dir = "/tmp/lood-${std.os.current_pid()}-${std.sys.Clock.now()}"
+    match try std.sys.Fs.create_dir_mode(dir, 0o700) { .Ok(_) => dir, .Err(_) => "" }
+}
+
+/// Run until the window says stop. The first thing it does is hand out the bell that calls it.
+fn hub_run(post: Shared<Mutex<Vec<Post>>>, bells: std.sync.Sink<std.sys.Waker>, dir: str, program: str)
+    needs { std.os.Libc, std.sys.Poll, std.sys.Process, std.sys.ProcSys, HostWake } {
+    let poller = std.sys.Poll.open() catch { _ => return }
+    let bell = poller.waker(std.sys.Token { raw: BELL }) catch { _ => return }
+    match move bells.send(move bell) { .Ok(_) => {}, .Err(.Full(w) | .Closed(w)) => { std.sys.Waker.release(move w); return } }
+    let h = Hub { dir: dir.clone(), program: program.clone() }
+    let fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    let events: Vec<std.sys.PollEvent> = []
+    let going = true
+    while going {
+        let (orders, stop, look) = Shared.with_mutex(post, { mut p =>
+            (std.mem.replace(mut p[0].orders, []), p[0].stop, p[0].taken)
+        })
+        h.look = look
+        if stop { going = false }
+        for o in move orders { hub_order(mut h, mut fds, mut poller, move o) }
+        if !going { break }
+        hub_deliver(mut h, post)
+        // A process that ends rings no bell, so look again while one is on its way out or in.
+        let calm = h.dead.is_empty() && h.conns.find_index({ c => !c.talking }) is .None
+        let wait: Option<u64> = if calm { .None } else { .Some(SECOND / 4) }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, wait) catch { _ => 0 }
+        for e in events {
+            if e.token.raw == BELL { continue }
+            hub_event(mut h, mut fds, mut poller, e)
+        }
+        hub_reap(mut h)
+        hub_watch(mut h, mut fds, mut poller)
+    }
+    // The pages go when their line does.
+    while !fds.is_empty_linear() { hub_drop(mut h, mut fds, mut poller, 0) }
+    match move fds.into_empty() { .Ok(_) => {}, .Err(rest) => Vec.drain_with(move rest, { move fd => std.os.close_quiet(move fd) }) }
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+/// Hand over what the pages said, and wake the window if it isn't already on its way.
+priv fn hub_deliver(mut h: Hub, post: Shared<Mutex<Vec<Post>>>) needs { HostWake } {
+    if h.news.is_empty() { return }
+    let news = std.mem.replace(mut h.news, [])
+    let host = Shared.with_mutex(post, { mut p =>
+        for m in move news { p[0].mail.push(move m) }
+        if p[0].woken { 0 } else { p[0].woken = p[0].host != 0; p[0].host }
+    })
+    if host != 0 { let _ = HostWake.post_event(host, WAKE_KIND, 0, 0, 0) }
+}
+
+priv fn hub_find(h: Hub, tab: u64) -> Option<u64> {
+    for i in 0..h.conns.len() { if h.conns[i].tab == tab { return .Some(i) } }
+    .None
+}
+
+priv fn hub_order(mut h: Hub, mut fds: Vec<std.os.Fd>, mut poller: std.sys.Poller, move o: Order)
+    needs { std.os.Libc, std.sys.Poll, std.sys.Process, std.sys.ProcSys } {
+    match move o {
+        .Open { tab, url, w, h: tall, scale, dark } => {
+            let cmd = std.sys.command(h.program)
+            let path = "${h.dir}/${std.os.current_pid()}-$tab-${h.next}.sock"
+            cmd.args = ["--socket", path.clone(), "--width", "$w", "--height", "$tall", "--scale", "$scale",
+                "--dark", if dark { "1" } else { "0" }]
+            let started = try hub_start(mut h, mut fds, mut poller, tab, move path, cmd)
+            if started is .Err(_) { h.news.push(.Gone { tab, why: NOT_STARTED }); return }
+            // Not among the arguments, where every user of the machine could read it.
+            if url != "" { h.conns[h.conns.len() - 1].outbox.push_bytes(cmd_frame(Cmd { op: "go", url })) }
+        }
+        .Say { tab, cmd } => {
+            if hub_find(h, tab) is .Some(i) {
+                if cmd.op == "shown" { h.conns[i].owed = 0 }
+                h.conns[i].outbox.push_bytes(cmd_frame(cmd))
+                hub_write(mut h, fds, mut poller, i)
+                if h.conns[i].broken { hub_lose(mut h, mut fds, mut poller, i, STOPPED) }
+            }
+        }
+        .Close { tab } => if hub_find(h, tab) is .Some(i) { hub_drop(mut h, mut fds, mut poller, i) }
+    }
+}
+
+priv struct NotStarted {}
+priv const NOT_STARTED: str = "The page could not be started."
+const STOPPED: str = "The page stopped."
+
+priv fn hub_lose(mut h: Hub, mut fds: Vec<std.os.Fd>, mut poller: std.sys.Poller, i: u64, why: str) needs { std.os.Libc, std.sys.Poll, std.sys.ProcSys } {
+    h.news.push(.Gone { tab: h.conns[i].tab, why: why.clone() })
+    hub_drop(mut h, mut fds, mut poller, i)
+}
+
+/// Pages that ended before they ever called.
+priv fn hub_watch(mut h: Hub, mut fds: Vec<std.os.Fd>, mut poller: std.sys.Poller) needs { std.os.Libc, std.sys.Poll, std.sys.ProcSys } {
+    let i: u64 = 0
+    while i < h.conns.len() {
+        if h.conns[i].talking || h.conns[i].pid == 0 { i += 1; continue }
+        let status = std.sys.SpawnStatus { value: 0 }
+        let got = std.sys.ProcSys.wait(h.conns[i].pid.to_i32(), mut status, 1) catch { _ => -1 }
+        if got == 0 { i += 1; continue }
+        h.conns[i].pid = 0
+        hub_lose(mut h, mut fds, mut poller, i, NOT_STARTED)
+    }
+}
+
+priv fn hub_start(mut h: Hub, mut fds: Vec<std.os.Fd>, mut poller: std.sys.Poller, tab: u64, move path: str, cmd: std.sys.Command)
+    needs { std.os.Libc, std.sys.Poll, std.sys.Process } fails { NotStarted } {
+    let ear = std.os.unix_listen_with_mode(path, 1, 0o600) catch { _ => fail NotStarted {} }
+    let ready = try std.os.set_nonblocking(ear)
+    let token = h.next
+    h.next += 1
+    let watched = try std.sys.Poll.register(mut poller, ear.borrow().raw_fd(), std.sys.Token { raw: token }, reads())
+    if ready is .Err(_) || watched is .Err(_) { std.os.close_quiet(move ear); fail NotStarted {} }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true
+    }
+    match try std.sys.spawn_io(cmd, options) {
+        .Err(_) => {
+            let _ = try std.sys.Poll.deregister(mut poller, ear.borrow().raw_fd())
+            std.os.close_quiet(move ear)
+            std.os.unlink_quiet(path)
+            fail NotStarted {}
+        }
+        .Ok(child) => {
+            let pid = match move std.sys.IoChild.detach(move child) {
+                .Ok(p) => p
+                .Err(e) => {
+                    let std.sys.IoDetachError { child: still, error: _ } = move e
+                    std.sys.IoChild.abort(move still)
+                    0
+                }
+            }
+            fds.push_linear(move ear)
+            h.conns.push(Conn { tab, token, pid, path })
+        }
+    }
+}
+
+priv fn hub_event(mut h: Hub, mut fds: Vec<std.os.Fd>, mut poller: std.sys.Poller, e: std.sys.PollEvent)
+    needs { std.os.Libc, std.sys.Poll, std.sys.ProcSys } {
+    let token = e.token.raw
+    let .Some(i) = h.conns.find_index({ c => c.token == token }) else { return }
+    if !h.conns[i].talking {
+        match try std.os.accept_nonblocking(fds[i]) {
+            .Err(_) => {}
+            .Ok(line) => {
+                let ear = std.mem.replace(mut fds[i], move line)
+                let _ = try std.sys.Poll.deregister(mut poller, ear.borrow().raw_fd())
+                std.os.close_quiet(move ear)
+                std.os.unlink_quiet(h.conns[i].path)
+                h.conns[i].talking = true
+                widen(fds[i].borrow().raw_fd())
+                let _ = try std.sys.Poll.register(mut poller, fds[i].borrow().raw_fd(), std.sys.Token { raw: token }, reads())
+                hub_write(mut h, fds, mut poller, i)
+            }
+        }
+        return
+    }
+    if e.writable { hub_write(mut h, fds, mut poller, i) }
+    let well = !h.conns[i].broken && (!(e.readable || e.hangup || e.error) || hub_read(mut h, fds, i))
+    if !well { hub_lose(mut h, mut fds, mut poller, i, STOPPED) }
+}
+
+/// The longest frame of a kind. Text can be as long as what someone copies.
+priv fn longest(kind: u8) -> u64 {
+    match kind { KIND_JSON | KIND_PICTURE | KIND_ICON | KIND_THUMB => MAX_FRAME, _ => 0 }
+}
+
+/// Read whole frames, each into a buffer of its own that the window then takes over uncopied. False
+/// when the page has gone. A page may be in bad hands, so nobody has to believe it: it gets a turn
+/// like the others, and can't fill the window's memory.
+priv fn hub_read(mut h: Hub, fds: Vec<std.os.Fd>, i: u64) -> bool needs { std.os.Libc } {
+    let tab = h.conns[i].tab
+    if h.conns[i].look != h.look { h.conns[i].look = h.look; h.conns[i].said = 0 }
+    let frames: u64 = 0
+    while frames < TURN {
+        let have = h.conns[i].inbox.len()
+        let want = if have < FRAME_HEAD { FRAME_HEAD } else {
+            let length = std.bytes.load_u32_le(h.conns[i].inbox, 0).to_u64()
+            if length > longest(h.conns[i].inbox[4]) { return false }
+            FRAME_HEAD + length
+        }
+        if have < want {
+            if have == FRAME_HEAD { h.conns[i].inbox.reserve_u8(want - have) }
+            match try h.conns[i].inbox.read_from_fd_upto(fds[i], want - have) {
+                .Ok(n) => if n == 0 { return false }
+                .Err(e) => return e.code == std.os.EAGAIN || e.code == std.os.EINTR
+            }
+            continue
+        }
+        let frame = std.mem.replace(mut h.conns[i].inbox, [])
+        let kind = frame[4]
+        frames += 1
+        if kind == KIND_PICTURE {
+            h.conns[i].owed += 1
+            if h.conns[i].owed > 2 { continue }
+        } else {
+            // A long one counts for many, but is still heard if it is the first.
+            if h.conns[i].said > MOST_SAID { continue }
+            h.conns[i].said += 1 + frame.len() / 65_536
+        }
+        if kind == KIND_JSON {
+            match try std.json.decode_bytes<Note>(frame.view_of()[FRAME_HEAD..]) {
+                .Ok(note) => h.news.push(.Said { tab, note })
+                .Err(_) => {}
+            }
+        } else {
+            h.news.push(.Pixels { tab, kind, body: frame })
+        }
+    }
+    true
+}
+
+priv fn hub_write(mut h: Hub, fds: Vec<std.os.Fd>, mut poller: std.sys.Poller, i: u64) needs { std.os.Libc, std.sys.Poll } {
+    if !h.conns[i].talking { return }
+    let sent: u64 = 0
+    let full = false
+    while sent < h.conns[i].outbox.len() && !full {
+        match try std.os.send(fds[i], h.conns[i].outbox.view_of()[sent..]) {
+            .Ok(n) => sent += n
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                if e.code != std.os.EAGAIN { h.conns[i].broken = true; return }
+                full = true
+            }
+        }
+    }
+    h.conns[i].outbox.consume(sent)
+    if h.conns[i].outbox.len() > MOST_UNREAD { h.conns[i].broken = true; return }
+    if full != h.conns[i].blocked {
+        h.conns[i].blocked = full
+        let want = if full { reads().with(.Writable) } else { reads() }
+        let _ = try std.sys.Poll.modify(mut poller, fds[i].borrow().raw_fd(), std.sys.Token { raw: h.conns[i].token }, want)
+    }
+}
+
+priv fn hub_drop(mut h: Hub, mut fds: Vec<std.os.Fd>, mut poller: std.sys.Poller, i: u64) needs { std.os.Libc, std.sys.Poll, std.sys.ProcSys } {
+    match try fds.swap_remove(i) {
+        .Err(_) => return
+        .Ok(fd) => {
+            let _ = try std.sys.Poll.deregister(mut poller, fd.borrow().raw_fd())
+            std.os.close_quiet(move fd)
+        }
+    }
+    let c = h.conns.swap_remove(i) catch { _ => return }
+    if !c.talking { std.os.unlink_quiet(c.path) }
+    // It would go by itself now that its line is gone, unless it hangs.
+    if c.pid != 0 {
+        let _ = std.sys.ProcSys.kill(c.pid.to_i32(), std.sys.SIGKILL)
+        h.dead.push(c.pid)
+    }
+}
+
+/// Collect the processes that have ended, so that they don't stay in the process table.
+priv fn hub_reap(mut h: Hub) needs { std.sys.ProcSys } {
+    let i: u64 = 0
+    while i < h.dead.len() {
+        let status = std.sys.SpawnStatus { value: 0 }
+        let got = std.sys.ProcSys.wait(h.dead[i].to_i32(), mut status, 1) catch { _ => -1 }
+        if got == 0 { i += 1 } else { let _ = try h.dead.swap_remove(i) }
+    }
+}

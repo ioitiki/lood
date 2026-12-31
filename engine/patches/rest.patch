@@ -1,0 +1,46 @@
+--- a/engine/web/csp.blood
++++ b/engine/web/csp.blood
+@@ -411,6 +411,7 @@
+ 
+ /// Take the `style` attribute of `n` out of the cascade when no policy wants it there.
+ priv fn csp_style_attribute(mut h: Host, n: base.NodeId) {
++    if h.doc.scripted.contains(n.ix) { return }
+     let text = base.own(attr_or_empty(h.doc, n, base.atom.STYLE))
+     // Nor a page that the browser makes around a text, a picture or a feed: the server's policy is about its own markup.
+     if text == "" || h.view.self_made || csp_inline(mut h, "style-src-attr", n, text) { let _ = h.doc.unstyled.remove(n.ix) } else { let _ = h.doc.unstyled.insert(n.ix) }
+--- a/engine/web/html_validation.blood
++++ b/engine/web/html_validation.blood
+@@ -158,8 +158,17 @@
+     if (bits & CUSTOM_ERROR != 0 || html_custom_control(rt.host.doc, n)) && rt.host.html_api.fields.get_view(html_key(rt.host, n)) is .Some(i) {
+         return rt.host.html_api.data[i.to_owned()].error.clone()
+     }
+-    if bits & MISSING_VALUE != 0 { return "Please fill out this field." }
+-    if bits & BAD_TYPE != 0 { return "Please enter a valid value." }
++    let kind = if html_tag(rt.host.doc, n) == "input" { input_type(rt.host.doc, n) } else { base.own(html_tag(rt.host.doc, n)) }
++    if bits & MISSING_VALUE != 0 {
++        return match kind {
++            "checkbox" => "Please check this box if you want to proceed."
++            "radio" => "Please select one of these options."
++            "select" => "Please select an item in the list."
++            "file" => "Please select a file."
++            _ => "Please fill out this field."
++        }
++    }
++    if bits & BAD_TYPE != 0 { return match kind { "email" => "Please enter an email address.", "url" => "Please enter a URL.", _ => "Please enter a valid value." } }
+     if bits & BAD_PATTERN != 0 { return "Please match the requested format." }
+     if bits & UNDERFLOW != 0 { return "Value is below the minimum." }
+     if bits & OVERFLOW != 0 { return "Value is above the maximum." }
+@@ -167,7 +176,12 @@
+ }
+ priv fn control_valid(mut rt: js.Runtime, n: base.NodeId, report: bool) -> bool {
+     if !can_validate(rt.host.doc, n) || validation_flags(rt, n) == 0 { return true }
+-    if html_event(mut rt, n, "invalid", false, true) && report { HTMLOrSVGOrMathMLElement_focus(mut rt, n, FocusOptions {}) }
++    if html_event(mut rt, n, "invalid", false, true) && report {
++        HTMLOrSVGOrMathMLElement_focus(mut rt, n, FocusOptions {})
++        rt.host.said = validation_text(rt, n)
++        rt.host.said_doc = rt.host.at
++        rt.host.said_at = n
++    }
+     false
+ }
+ priv fn form_valid(mut rt: js.Runtime, form: base.NodeId, report: bool) -> bool {

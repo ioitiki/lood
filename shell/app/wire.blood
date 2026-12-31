@@ -1,0 +1,106 @@
+/// The messages of docs/protocol.md, as the window sees them.
+namespace lood
+
+/// What the window tells a page. Flat, told apart by `op`.
+@derive(std.Json)
+pub struct Cmd {
+    pub op: str = ""
+    pub url: str = ""
+    pub text: str = ""
+    pub key: str = ""
+    pub code: str = ""
+    pub vk: u32 = 0
+    pub buttons: u32 = 0
+    pub mods: u32 = 0
+    pub seq: u32 = 0
+    pub button: i32 = 0
+    pub count: i32 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub dx: f32 = 0.0
+    pub dy: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub scale: f32 = 1.0
+    pub value: f32 = 0.0
+    pub at: i32 = 0
+    pub on: bool = false
+    pub hush: bool = false
+}
+
+/// What a page tells the window.
+@derive(std.Json)
+pub struct Note {
+    pub op: str = ""
+    pub url: str = ""
+    pub title: str = ""
+    pub text: str = ""
+    pub kind: str = ""
+    pub error: str = ""
+    pub cursor: str = ""
+    pub loading: bool = false
+    pub can_back: bool = false
+    pub can_forward: bool = false
+    pub secure: bool = false
+    pub on: bool = false
+    pub progress: f32 = 0.0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub seq: u32 = 0
+    pub at: i32 = 0
+    pub tint: u32 = 0
+    pub bg: u32 = 0
+}
+
+const KIND_JSON: u8 = 1
+const KIND_PICTURE: u8 = 2
+const KIND_ICON: u8 = 3
+const KIND_THUMB: u8 = 4
+
+/// Bytes before the pixels of a picture.
+const PICTURE_HEAD: u64 = 32
+/// Nothing a page sends is longer: a picture of 16384 by 4096 pixels.
+const MAX_FRAME: u64 = 268_435_456
+
+const MOD_SHIFT: u32 = 1
+const MOD_CTRL: u32 = 2
+const MOD_ALT: u32 = 4
+const MOD_SUPER: u32 = 8
+
+/// Something for the thread that talks to the pages.
+pub enum Order {
+    Open { tab: u64, url: str, w: f32, h: f32, scale: f32, dark: bool }
+    Say { tab: u64, cmd: Cmd }
+    Close { tab: u64 }
+}
+
+/// Something from a page.
+pub enum Mail {
+    Said { tab: u64, note: Note }
+    /// `kind` is one of `KIND_PICTURE`, `KIND_ICON` and `KIND_THUMB`; `body` is the frame's.
+    Pixels { tab: u64, kind: u8, body: Vec<u8> }
+    /// The page's process ended without being asked to.
+    Gone { tab: u64, why: str }
+}
+
+/// A picture is some 10 MB. A Mac gives a socket 8 kB unless it is asked for more, and then the two programs have to
+/// take turns a thousand times. Asked on both sides: each has its own half.
+fn widen(raw: i32) needs { std.os.Libc } {
+    if !(std.os.target() is .MacOs) { return }
+    // SOL_SOCKET with SO_SNDBUF and SO_RCVBUF, in Apple's numbers.
+    for name in [0x1001i32, 0x1002] { let _ = try std.os.Libc.setsockopt(raw, 0xffff, name, std.os.SockOpt { value: 524_288 }, 4) }
+}
+
+fn load_f32(b: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(b, at)) }
+
+/// The frame that carries `c`.
+fn cmd_frame(c: Cmd) -> Vec<u8> {
+    let text = std.json.encode(c)
+    let b: Vec<u8> = Vec.with_capacity(text.len() + 5)
+    b.push_u32_le(text.len().to_u32())
+    b.push_byte(KIND_JSON)
+    b.push_str(text)
+    b
+}

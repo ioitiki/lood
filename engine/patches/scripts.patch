@@ -1,0 +1,146 @@
+--- a/engine/js/intl_number.blood
++++ b/engine/js/intl_number.blood
+@@ -160,7 +160,7 @@
+         let display = ic(c,"currencyDisplay")
+         if display == "name" {
+             let names = ic_names(c.id).split("|")
+-            if ix < names.len() { symbol = ic_variant(names[ix],ic_category(c,r)) }
++            if ix < names.len() { symbol = ic_variant(names[ix],ic_category(c,r,mag.0)) }
+             ic_add(mut out,"literal"," ")
+             ic_add(mut out,"currency",symbol)
+         } else {
+@@ -173,7 +173,7 @@
+             accounting = minus && ic(c,"currencySign") == "accounting"
+         }
+     } else if style == "unit" {
+-        unit_spec = ic_unit_pattern(c,ic(c,"unit"),ic(c,"unitDisplay"),ic_category(c,r))
++        unit_spec = ic_unit_pattern(c,ic(c,"unit"),ic(c,"unitDisplay"),ic_category(c,r,mag.0))
+ 
+     }
+     let offset: u64 = if accounting { 10 } else if minus || plus { 8 } else { p.len()-4 }
+--- a/engine/js/intl_plural.blood
++++ b/engine/js/intl_plural.blood
+@@ -27,24 +27,46 @@
+     negative
+ }
+ 
+-priv fn ic_category(c: IC, r: ICRounded) -> str {
++/// `power`: how many tens the notation has split off. The category is that of the number itself: 1K bits.
++priv fn ic_category(c: IC, r: ICRounded, power: i64 = 0) -> str {
++    // French, Spanish and others have a "many" for all other powers, negative ones too, and ICU asks it before "one".
++    if power < 0 && ic_rules(c).contains("e != 0..5") { return "many" }
++    // Beyond that there are only more zeros.
++    let power = std.num.clamp(power,-60,60)
++    let whole = r.whole.clone()
++    let fraction = r.fraction.clone()
++    if power > 0 {
++        let moved = std.num.min(power.to_u64(),fraction.len())
++        whole.push(fraction[..moved])
++        for _ in moved..power.to_u64() { whole.push("0") }
++        fraction = base.own(fraction[moved..])
++    } else if power < 0 {
++        let moved = (-power).to_u64()
++        let digits = ""
++        let wanted = moved + 1
++        while digits.len() + whole.len() < wanted { digits.push("0") }
++        digits.push(whole)
++        let split = digits.len() - moved
++        fraction = "${digits[split..]}$fraction"
++        whole = base.own(digits[..split])
++    }
+     let n: i64 = 0
+-    for ch in r.whole.chars() {
++    for ch in whole.chars() {
+         n = n*10+(ch-'0').to_i64()
+         if n >= 2000000 { n = 1000000+n%1000000 }
+     }
+     let f: i64 = 0
+-    for ch in r.fraction.chars() {
++    for ch in fraction.chars() {
+         f = f*10+(ch-'0').to_i64()
+         if f >= 2000000 { f = 1000000+f%1000000 }
+     }
+-    let exponent = if ic(c,"notation") == "compact" { ic_magnitude(c,r.whole.len().to_i64()-1).0 } else { 0i64 }
++    let exponent = if ic(c,"notation") != "compact" { 0i64 } else if power != 0 { power } else { ic_magnitude(c,r.whole.len().to_i64()-1).0 }
+     for entry in ic_rules(c).split("|") {
+         let parts = entry.split(":")
+         if parts[0] == "other" { break }
+         for term in parts[1].split(" or ") {
+             let ok = for rel in term.split(" and ") {
+-                if !ic_relation(rel,n,r.fraction.len().to_i64(),f,exponent) { break false }
++                if !ic_relation(rel,n,fraction.len().to_i64(),f,exponent) { break false }
+             } else { true }
+             if ok { return parts[0].clone() }
+         }
+--- a/engine/web/bind_table.blood
++++ b/engine/web/bind_table.blood
+@@ -56,14 +56,15 @@
+ /// Free slots contain a default T, no references to the retired state. Indexes of live objects
+ /// never change. The wrapper identity cache is weak except for nodes.
+ pub struct Arena<T> {
+-    pub at: Vec<T>
++    /// Not a Vec: the compiler gives up on what holds a Page once that can reach 4096 types, and there are 182 arenas.
++    pub at: buf<T>
+     pub cls: Vec<u16>
+     pub obj: Vec<u32>
+     priv free: Vec<u32>
+     /// When each was added, by `std.perf.heap_bytes`: for collections while a native waits.
+     pub born: Vec<u64>
+ }
+-pub fn Arena.new<T>() -> Arena<T> { Arena { at: [], cls: [], obj: [], free: [], born: [] } }
++pub fn Arena.new<T>() -> Arena<T> { Arena { at: std.buf.new(), cls: [], obj: [], free: [], born: [] } }
+ pub fn Arena.add<T>(mut a: Arena<T>, move x: T, cls: u16) -> Handle {
+     if (try a.free.pop()).ok() is .Some(i) {
+         a.at[i] = move x
+--- a/engine/web/dom_weak.blood
++++ b/engine/web/dom_weak.blood
+@@ -67,8 +67,8 @@
+     for n in h.dom.custom.pending_nodes() { a.pin(d, n) }
+     h.dom.attr_nodes.for_each { owner, list => { for x in list { let _ = a.roots.insert(x.ix) }; let _ = owner } }
+     let s: view Slots = h.slots
+-    for o in s.mutation_observer.at {
+-        for q in o.queue {
++    for i in 0..s.mutation_observer.at.len() {
++        for q in s.mutation_observer.at[i].queue {
+             let r: view MutationRecord = s.mutation_record.at[q.ix]
+             a.pin(d, r.target)
+             for n in r.added { a.pin(d, n) }
+--- a/engine/web/html_proxy.blood
++++ b/engine/web/html_proxy.blood
+@@ -420,7 +420,9 @@
+ 
+ priv fn window_call(mut rt: js.Runtime, id: u32, context: u32, a: js.Args) fails { js.Throw } {
+     let doc = frame_current(rt.host, context)
+-    if id == 32 { close_window(mut rt.host, doc) }
++    // A page may close its window, but what another site has in a frame of it may not.
++    let own = rt.host.window_of(rt.host.at) == rt.host.window_of(doc)
++    if id == 32 && (!own || frame_access(rt.host, rt.host.at, doc)) { close_window(mut rt.host, doc) }
+     if id >= 35 { send_window(mut rt, doc, rt.arg(a, 0))? }
+ }
+ 
+--- a/engine/web/idb_paths.blood
++++ b/engine/web/idb_paths.blood
+@@ -111,8 +111,8 @@
+     }
+     if pos == NO_SLOT { fail win_error(mut rt, "InvalidStateError", "Deleted index") }
+     rt.host.slots.idb_database.at[db].stores[s].indexes[pos].name = base.own(name)
+-    for idx in mut rt.host.slots.idb_index.at {
+-        if idx.store == store && idx.name == old { idx.name = base.own(name) }
++    for i in 0..rt.host.slots.idb_index.at.len() {
++        if rt.host.slots.idb_index.at[i].store == store && rt.host.slots.idb_index.at[i].name == old { rt.host.slots.idb_index.at[i].name = base.own(name) }
+     }
+ }
+ 
+--- a/engine/web/page_settle.blood
++++ b/engine/web/page_settle.blood
+@@ -327,8 +327,8 @@
+ /// Never call into page JS to find this out.
+ priv fn traffic_observer(rt: js.Runtime) -> bool {
+     if rt.host.events.hears("resourcetimingbufferfull") { return true }
+-    for observer in rt.host.slots.performance_observer.at {
+-        if observer.kinds.contains("resource") { return true }
++    for i in 0..rt.host.slots.performance_observer.at.len() {
++        if rt.host.slots.performance_observer.at[i].kinds.contains("resource") { return true }
+     }
+     false
+ }

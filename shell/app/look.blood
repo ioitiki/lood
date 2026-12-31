@@ -1,0 +1,196 @@
+/// Colour and motion. Every colour of the window comes from two moving things: the hue of the space
+/// (bent toward the page's own colour) and how dark it is. So all of it can glide at once.
+namespace lood
+
+fn on_mac() -> bool { std.os.target() is .MacOs }
+
+/// How a shortcut is written where we are: `Ctrl Shift C`, on a Mac `⇧⌘C`.
+fn chord(text: str) -> str {
+    if !on_mac() { return text.clone() }
+    text.replace("Ctrl Shift ", "⇧⌘").replace("Ctrl ", "⌘")
+}
+
+/// A colour in Oklab: `l` 0 to 1, `a` and `b` its hue and strength.
+@derive(Copy)
+pub struct Lab { l: f32, a: f32, b: f32 }
+
+fn cube(x: f32) -> f32 { x * x * x }
+
+/// To the linear light `ui.Color` holds. What the screen can't show is clipped.
+fn lab(l: f32, a: f32, b: f32, alpha: f32) -> ui.Color {
+    let x = cube(l + 0.39633778 * a + 0.21580376 * b)
+    let y = cube(l - 0.10556135 * a - 0.06385417 * b)
+    let z = cube(l - 0.08948418 * a - 1.2914855 * b)
+    ui.Color {
+        r: ui.clamp01(4.0767417 * x - 3.3077116 * y + 0.23096993 * z)
+        g: ui.clamp01(-1.268438 * x + 2.6097574 * y - 0.34131940 * z)
+        b: ui.clamp01(-0.0041960863 * x - 0.70341861 * y + 1.7076147 * z)
+        a: alpha
+    }
+}
+
+/// From `0xRRGGBB`.
+fn lab_of(rgb: u32) -> Lab {
+    let c = ui.Color.from_rgb(rgb, 1.0)
+    let x = std.f32.cbrt(0.41222147 * c.r + 0.53633254 * c.g + 0.051445995 * c.b)
+    let y = std.f32.cbrt(0.2119035 * c.r + 0.6806995 * c.g + 0.10739696 * c.b)
+    let z = std.f32.cbrt(0.08830246 * c.r + 0.28171884 * c.g + 0.6299787 * c.b)
+    Lab {
+        l: 0.21045426 * x + 0.7936178 * y - 0.0040720468 * z
+        a: 1.9779985 * x - 2.4285922 * y + 0.4505937 * z
+        b: 0.025904037 * x + 0.78277177 * y - 0.80867577 * z
+    }
+}
+
+fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// The hue of `deg` at strength `c`, as `(a, b)`.
+fn hue(deg: f32, c: f32) -> (f32, f32) {
+    let r = deg * 0.017453292
+    (c * std.f32.cos(r), c * std.f32.sin(r))
+}
+
+/// Everything the window is painted with.
+@derive(Copy)
+pub struct Pal {
+    dark: f32
+    top: ui.Color
+    low: ui.Color
+    glow: ui.Color
+    ink: ui.Color
+    soft: ui.Color
+    faint: ui.Color
+    /// Resting, hovered and chosen surfaces on the backdrop.
+    well: ui.Color
+    hover: ui.Color
+    lit: ui.Color
+    line: ui.Color
+    accent: ui.Color
+    on_accent: ui.Color
+    /// Sheets that float: the command bar, menus.
+    sheet: ui.Color
+    sheet_line: ui.Color
+    /// A tab with no page yet.
+    blank: ui.Color
+    blank_low: ui.Color
+}
+
+fn white(a: f32) -> ui.Color { ui.Color { r: 1.0, g: 1.0, b: 1.0, a } }
+fn black(a: f32) -> ui.Color { ui.Color { r: 0.0, g: 0.0, b: 0.0, a } }
+
+/// `a`, `b`: the hue. `d`: 1 dark, 0 light.
+fn palette(a: f32, b: f32, d: f32) -> Pal {
+    // Turned a little for the lower edge, so the backdrop goes from one colour into a neighbour.
+    let ta = a * 0.90 + b * 0.44
+    let tb = b * 0.90 - a * 0.44
+    let k = mix(0.62, 1.0, d)
+    let g = mix(0.42, 1.0, d)
+    Pal {
+        dark: d
+        top: lab(mix(0.905, 0.300, d), a * k, b * k, 1.0)
+        low: lab(mix(0.860, 0.170, d), ta * k * 0.8, tb * k * 0.8, 1.0)
+        glow: lab(mix(0.97, 0.47, d), a * 1.55 * g, b * 1.55 * g, mix(0.75, 0.42, d))
+        ink: lab(mix(0.24, 0.965, d), a * 0.35, b * 0.35, 1.0)
+        soft: lab(mix(0.42, 0.80, d), a * 0.5, b * 0.5, 1.0)
+        faint: lab(mix(0.55, 0.68, d), a * 0.6, b * 0.6, 1.0)
+        // The screen adds light, not paint: a little of a pale tint goes a long way on the dark.
+        well: lab(mix(1.0, 0.86, d), a * 0.8 * d, b * 0.8 * d, mix(0.42, 0.036, d))
+        hover: lab(mix(1.0, 0.86, d), a * 0.8 * d, b * 0.8 * d, mix(0.60, 0.066, d))
+        lit: lab(mix(1.0, 0.88, d), a * 0.8 * d, b * 0.8 * d, mix(0.92, 0.125, d))
+        line: if d > 0.5 { white(0.045) } else { black(0.07) }
+        accent: lab(mix(0.56, 0.68, d), a * 2.5, b * 2.5, 1.0)
+        on_accent: white(1.0)
+        sheet: lab(mix(0.975, 0.245, d), a * 0.42, b * 0.42, 1.0)
+        sheet_line: if d > 0.5 { white(0.075) } else { black(0.10) }
+        blank: lab(mix(0.955, 0.235, d), a * 0.55, b * 0.55, 1.0)
+        blank_low: lab(mix(0.925, 0.175, d), ta * 0.55, tb * 0.55, 1.0)
+    }
+}
+
+/// The hue the window should take: the space's, bent toward the page's when it has one of its own.
+fn mood(space_hue: f32, tint: u32) -> (f32, f32) {
+    let (a, b) = hue(space_hue, 0.078)
+    if tint == NO_TINT { return (a, b) }
+    let t = lab_of(tint)
+    let c = std.f32.hypot(t.a, t.b)
+    if c < 0.03 { return (a, b) }
+    // Same strength whatever the page's: a loud one shouldn't shout.
+    let s = 0.082 / c
+    let pull = std.f32.clamp((c - 0.03) * 14.0, 0.0, 0.72)
+    (mix(a, t.a * s, pull), mix(b, t.b * s, pull))
+}
+
+const NO_TINT: u32 = 0xff000000
+
+/// What a site's icon tells about it: its colour, if it has one, and how light its shape is, if it is
+/// a shape and not a full square.
+@derive(Copy)
+pub struct IconLook { tint: u32 = NO_TINT, light: f32 = 0.5 }
+
+/// From RGBA with straight alpha.
+fn icon_look(px: [u8]) -> IconLook {
+    let n = px.len / 4
+    if n == 0 { return IconLook {} }
+    let step = std.num.max<u64>(n / 1024, 1)
+    let (seen, shape, light) = (0.0f32, 0.0f32, 0.0f32)
+    let (sum, r, g, b, u, w) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let i: u64 = 0
+    while i < n {
+        let p = i * 4
+        i += step
+        seen += 1.0
+        if px[p + 3] < 128 { continue }
+        let (x, y, z) = (px[p].to_f32(), px[p + 1].to_f32(), px[p + 2].to_f32())
+        shape += 1.0
+        light += (0.3 * x + 0.59 * y + 0.11 * z) / 255.0
+        // Grey has no say, and a loud colour more than a faint one.
+        let loud = std.f32.max(x, std.f32.max(y, z)) - std.f32.min(x, std.f32.min(y, z))
+        sum += loud
+        r += x * loud
+        g += y * loud
+        b += z * loud
+        let (du, dw) = (x - y, (x + y) * 0.5 - z)
+        let len = std.f32.hypot(du, dw)
+        if len > 0.0 { u += du / len * loud; w += dw / len * loud }
+    }
+    let look = IconLook {}
+    if shape > 0.0 && shape < seen * 0.9 { look.light = light / shape }
+    // An icon of many colours stands for none of them.
+    if shape > 0.0 && sum > shape * 24.0 && std.f32.hypot(u, w) > sum * 0.72 {
+        look.tint = (r / sum).to_u32() << 16 | (g / sum).to_u32() << 8 | (b / sum).to_u32()
+    }
+    look
+}
+
+/// The page's own colour, or its icon's where the page is white, grey or black.
+fn page_tint(own: u32, icon: IconLook) -> u32 {
+    if own != NO_TINT {
+        let t = lab_of(own)
+        if std.f32.hypot(t.a, t.b) > 0.045 { return own }
+    }
+    icon.tint
+}
+
+const FACE: u8 = 16
+const FACE_MED: u8 = 17
+const FACE_SEMI: u8 = 18
+const FACE_BIG: u8 = 19
+
+fn font(pt: f32, face: u8) -> ui.Font { ui.Font.sized(pt, face) }
+
+/// The springs. Names say what moves.
+const GLIDE: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.40, bounce: 0.0 }, exit: motion.Spring { duration: 0.34, bounce: 0.0 }
+}
+const PILL: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.34, bounce: 0.20 }, exit: motion.Spring { duration: 0.34, bounce: 0.20 }
+}
+const TIDE: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.80, bounce: 0.0 }, exit: motion.Spring { duration: 0.80, bounce: 0.0 }
+}
+const POP: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.30, bounce: 0.22 }, exit: motion.Spring { duration: 0.17, bounce: 0.0 }
+}
+const QUICK: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.18, bounce: 0.0 }, exit: motion.Spring { duration: 0.16, bounce: 0.0 }
+}

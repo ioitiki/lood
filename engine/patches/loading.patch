@@ -1,0 +1,412 @@
+--- a/engine/web/doc_peek.blood
++++ b/engine/web/doc_peek.blood
+@@ -0,0 +1,85 @@
++/// Looks at documents that aren't the current one. `Host.enter` moves whole documents about: with many frames, and
++/// with all that have come and gone, a turn that enters each of them does little else.
++namespace web
++
++/// The view of document `doc` where it is.
++pub fn Host.peek(h: Host, doc: u32) -> view View { frame_view(h, doc) }
++pub fn Host.peek_tree(h: Host, doc: u32) -> view dom.Document { frame_tree(h, doc) }
++
++/// The documents that haven't been retired, oldest first. One that has been never comes back, so it is looked at
++/// only once more.
++pub fn Host.living(mut h: Host) -> Vec<u32> {
++    let kept: Vec<u32> = []
++    for d in h.scheduler.alive { if !frame_view(h, d).retired { kept.push(d) } }
++    for d in h.scheduler.counted..h.documents() { if !frame_view(h, d).retired { kept.push(d) } }
++    h.scheduler.counted = h.documents()
++    h.scheduler.alive = kept.clone()
++    kept
++}
++
++/// Whether `take_navigation` or `take_refresh` has something for `doc`.
++pub fn Page.is_sent(p: Page, doc: u32) -> bool {
++    let v: view View = frame_view(p.host, doc)
++    if v.refresh.is_some() || p.host.html_api.nav_doc == doc && p.host.html_api.navigation.is_some() { return true }
++    for top in p.host.tops { if top.doc == doc && top.submission.is_some() { return true } }
++    let ix = v.scripts.realm
++    ix != NO_SLOT && ix < p.runtimes.len_linear() && p.runtimes[ix].host.events.navigation.is_some()
++}
++
++/// Whether `script_tasks` would find nothing to do in `doc`. When in doubt it is asked.
++priv fn scripts_rest(h: Host, doc: u32) -> bool {
++    let v: view View = frame_view(h, doc)
++    if v.retired || v.phase is .Failed | .Requested | .Empty { return true }
++    let s: view Scripts = v.scripts
++    if h.tools.out is .None { return false }
++    // While its scripts are under way there are no steps to take either.
++    if v.phase is .Interactive && !s.dom_ready && !(s.interactive && s.next < s.deferred.len() && !runnable(s, s.deferred[s.next])) { return false }
++    if v.phase is .Complete && !s.loaded { return false }
++    if s.blocking != NO_SLOT && runnable(s, s.blocking) { return false }
++    if s.due.is_some() || !v.script_urls.is_empty() || !s.parser_edits.is_empty() ||
++        !s.media_events.is_empty() || !s.resources.is_empty() || !s.drawings.is_empty() { return false }
++    for w in h.html_api.decodes { if w.doc == doc { return false } }
++    for i in 0..s.items.len() {
++        if (s.items[i].importing || !s.items[i].ran && s.items[i].order is .Async | .Ordered) && runnable(s, i.to_u32()) { return false }
++    }
++    true
++}
++
++/// Whether the styles and the layout of the frame `doc` are those of its tree, and nothing moves in it. Another
++/// size from its parent makes them differ. What has no answer yet has none.
++priv fn frame_rests(h: Host, doc: u32) -> bool {
++    let v: view View = frame_view(h, doc)
++    if v.phase is .Failed | .Empty | .Requested { return true }
++    if v.parent == NO_SLOT || !v.frames.is_empty() || !v.styled || v.sheets_dirty || v.layout_dirty { return false }
++    if v.styles.version != frame_tree(h, doc).version { return false }
++    for a in h.cssom.anims { if a.doc == doc { return false } }
++    for k in h.cssom.moving { if k.0 == doc { return false } }
++    true
++}
++
++/// Whether `start_late_loads` has seen the frame `doc` as it is.
++priv fn late_loads_rest(h: Host, doc: u32) -> bool {
++    let v: view View = frame_view(h, doc)
++    if v.phase is .Failed | .Empty | .Requested { return true }
++    if !frame_rests(h, doc) || h.db.wants_web(doc) { return false }
++    v.lazy.is_empty() && v.style_images_at == v.style_pass && v.svg_fonts_at == [frame_tree(h, doc).version, v.style_pass, h.db.version]
++}
++
++/// Nobody waits for what `doc` and the documents in its frames asked for to become themselves, or to run.
++priv fn drop_arrivals(mut h: Host, doc: u32) {
++    let late: Vec<(u64, u32)> = []
++    h.loads.for_each { id, l => if l.what is .Document | .Script(_) { late.push((id, l.doc)) } }
++    for x in late {
++        if !is_under(h, x.1, doc) { continue }
++        h.io.cancel(net.ReqId { raw: x.0 })
++        let _ = finish_load(mut h, x.0)
++    }
++}
++
++/// What is left of the tree of a document whose tree was given back. The table of names that every tree begins with
++/// comes when somebody enters it after all.
++priv fn hollow_tree(url: str) -> dom.Document {
++    let d = dom.Document.bare()
++    d.url = base.own(url)
++    d
++}
+--- a/engine/web/fetch_api.blood
++++ b/engine/web/fetch_api.blood
+@@ -46,6 +46,9 @@
+     pub kind: ResponseType = .Default
+     pub headers: js.Value = js.UNDEFINED
+     pub body: js.Value = js.NULL
++    /// What an opaque redirect keeps from scripts. A navigation that a service worker answers with it goes there.
++    hop: u16 = 0
++    place: str = ""
+ }
+ pub fn Response.trace(r: Response, mut m: Trace) { m.value(r.headers); m.value(r.body) }
+ 
+--- a/engine/web/fetch_intercept.blood
++++ b/engine/web/fetch_intercept.blood
+@@ -99,7 +99,8 @@
+         let s = bytes_stream(mut rt,req.body.clone())?
+         wrap_readable_stream(mut rt,s)
+     }
+-    let r = add_request(mut rt,Request {url:strip_fragment(req.url),method:req.method.clone(),referrer:req.referrer.clone(),body,headers,mode,credentials,signal,destination})
++    let r = add_request(mut rt,Request {url:strip_fragment(req.url),method:req.method.clone(),referrer:req.referrer.clone(),body,headers,mode,credentials,signal,destination,
++        redirect:if goes_on(req) { .Manual } else { .Follow }})
+     let v = wrap_request(mut rt,r)
+     let h = new_event(mut rt,CLS_FETCH_EVENT,"fetch",EventInit {cancelable:true})
+     event_field(mut rt,h,"pending",js.Value.int(1))
+@@ -145,6 +146,34 @@
+     let no = stream_native(mut rt,105,[id,handled])
+     let _ = rt.then(p,ok,no)
+ }
++/// A navigation follows redirects itself: the page is where they lead to, and not at the address the worker was asked for.
++priv fn goes_on(req:net.Request) -> bool {
++    req.dest is .Document | .Frame && (req.redirect is .Manual || req.redirect is .Follow && req.method == "GET")
++}
++
++/// Most workers fetch the page and pass on what comes, which may be that it is elsewhere.
++priv fn service_redirect(mut rt:js.Runtime, id:u64, h:Handle) -> bool {
++    let r = rt.host.slots.response.at[h.ix].clone()
++    let (req,external) = match rt.host.services.fetches.get_view(id) { .Some(f) => (f.req.clone(),f.external), .None => return false }
++    if !(r.kind is .Opaqueredirect) || r.place == "" || !goes_on(req) { return false }
++    let .Ok(u) = (try std.url.resolve(r.url,r.place)) else { return false }
++    let place = u.text.clone()
++    if req.redirect is .Follow {
++        // Nobody is there to follow it but the network.
++        if !(u.scheme is "http" | "https") || !u.userinfo.is_empty() { return false }
++        if req.url.contains("#") && !place.contains("#") { place.push(req.url[req.url.find("#") ?? 0..]) }
++        let _ = rt.host.services.fetches.remove(id)
++        let doc = if rt.host.loads.get_view(id) is .Some(load) { load.doc } else { NO_SLOT }
++        // The document there may be none of this worker's.
++        if scope_match(rt.host,place,true) == NO_SLOT { let _ = rt.host.services.control.remove(doc) }
++        if external || doc != NO_SLOT { req.url = move place; rt.host.io.resume_request(net.ReqId {raw:id},move req) }
++        return true
++    }
++    service_answer(mut rt,id,.Some(SavedResponse {status:r.hop,text:"",url:"",redirected:false,kind:r.kind,
++        fields:[net.Header {name:"location",value:place}],present:false}))
++    true
++}
++
+ priv fn service_result(mut rt:js.Runtime, id:u64, op:u32, v:js.Value, handled:js.Value) {
+     if !rt.host.services.fetches.contains(id) {
+         let e = rt.type_error("Client canceled request")
+@@ -156,6 +185,7 @@
+             let ref = unwrap(rt,v)
+             if ref.cls != CLS_RESPONSE { fail rt.type_error("Expected a Response") }
+             let h = Handle {ix:ref.ix}
++            if service_redirect(mut rt,id,h) { rt.resolve(handled,js.UNDEFINED); return }
+             if Response_type(rt,h) is .Opaque | .Opaqueredirect | .Error { fail rt.type_error("Invalid response type") }
+             let body = Body_body(rt,ref)
+             if body_unusable(rt,body) { fail rt.type_error("Response body already used") }
+--- a/engine/web/fetch_net.blood
++++ b/engine/web/fetch_net.blood
+@@ -214,7 +214,7 @@
+     let opaque = manual || head.opaque
+     let r = Response { status:0,kind:if manual { .Opaqueredirect } else { .Opaque } }
+     let headers = Headers { guard:"immutable" }
+-    if manual { r.url = strip_fragment(head.url) }
++    if manual { r.url = strip_fragment(head.url); r.hop = head.status; r.place = base.own(header(head, "location")) }
+     if !opaque {
+         r.status = head.status
+         r.text = head.status_text.clone()
+--- a/engine/web/html_frame.blood
++++ b/engine/web/html_frame.blood
+@@ -144,6 +144,7 @@
+     let held = !h.parked[child].view.scripts.loaded && !(h.parked[child].view.phase is .Failed)
+     if held && h.view.pending > 0 { h.view.pending -= 1 }
+     h.parked[child].view.retired = true
++    drop_arrivals(mut h, child)
+     stop_workers_of(mut h, child)
+     h.scheduler.alarms.retain { a => a.doc != child }
+     let _ = h.scheduler.ticks.remove(child)
+--- a/engine/web/loader_events.blood
++++ b/engine/web/loader_events.blood
+@@ -378,6 +378,11 @@
+                 csp_redirect_note(mut h, if object { "object-src" } else { "frame-src" }, owner, blocked_url.clone())
+                 h.enter(child)
+             }
++            // The server fell silent in the middle: what came of the page is worth more than nothing.
++            if kind is .Timeout && h.view.phase is .Loading && !h.view.sniffing && !h.view.barred {
++                if h.view.shape is .Html { end_input(mut h); return }
++                if h.view.shape is .Text && h.view.body.len() > 0 { build_document(mut h); return }
++            }
+             if h.view.parent != NO_SLOT && !(kind is .Aborted) && !h.view.retired { h.note("frame: $message") }
+             fail_document(mut h, .Net(kind), message)
+         }
+--- a/engine/web/loader_fonts.blood
++++ b/engine/web/loader_fonts.blood
+@@ -10,7 +10,7 @@
+ 
+ /// Longest wait for the list of fonts and for the files of a layout. Text is measured with
+ /// estimates when it runs out.
+-const FONT_WAIT_NS: u64 = 5_000_000_000
++const FONT_WAIT_NS: u64 = 20_000_000_000
+ 
+ /// Names and metrics often follow the outlines. Read both ends for the
+ /// index and leave the large glyph data on disk until layout needs it.
+--- a/engine/web/loader_images.blood
++++ b/engine/web/loader_images.blood
+@@ -358,8 +358,8 @@
+     h.enter(back)
+ }
+ 
+-/// A picture file may load nothing, but design tools put photos into their SVGs as data URLs.
+-priv fn embedded_pictures(mut h: Host, d: dom.Document) {
++/// A picture file may load nothing, but design tools put photos into their SVGs as data URLs, and badges their logos.
++priv fn embedded_pictures(mut h: Host, d: dom.Document, level: u32 = 0) {
+     let left: u64 = 256
+     let n = d.next_in(d.root, d.root)
+     while n.is_some() && left > 0 {
+@@ -369,8 +369,9 @@
+                 let url: view str = std.text.trim_view(a.value)
+                 if h.pictures.by_url.contains(url) { continue }
+                 let .Some(bytes) = embedded_bytes(url) else { continue }
++                let picture = embedded_picture(mut h, move bytes, level)
+                 let k = h.pictures.items.len().to_u32()
+-                h.pictures.items.push(paint.probe(move bytes))
++                h.pictures.items.push(move picture)
+                 h.pictures.by_url.insert(base.own(url), k)
+                 left -= 1
+             }
+@@ -379,11 +380,26 @@
+     }
+ }
+ 
+-/// The bytes of a base64 `data:` URL. Editors break its lines.
++priv fn embedded_picture(mut h: Host, move bytes: Vec<u8>, level: u32) -> paint.Picture {
++    if !(sniff(bytes) is "image/svg+xml" | "text/xml" | "text/html") { return paint.probe(move bytes) }
++    let d = html.parse(bytes, html.Options { charset: "utf-8" })
++    if level >= 4 || svg_document_root(d).is_none() { return .Broken }
++    embedded_pictures(mut h, d, level + 1)
++    .Vector(move d)
++}
++
++/// The bytes of a `data:` URL that says it's a picture. Editors break the lines of base64.
+ priv fn embedded_bytes(url: str) -> Option<Vec<u8>> {
+     let comma = url.find(",") ?? return .None
+     let head = url[..comma].lower()
+-    if !head.starts_with("data:") || !head.trim().ends_with(";base64") { return .None }
++    if !head.starts_with("data:") { return .None }
++    if !head.trim().ends_with(";base64") {
++        // Written out like this it can only be SVG.
++        if !head.contains("image/svg") { return .None }
++        let text = ""
++        std.enc.push_percent_decode_lossy(mut text, url[comma + 1..])
++        return .Some(std.bytes.of_str(text))
++    }
+     let clean: Vec<u8> = Vec.with_capacity_u8(url.len() - comma)
+     for c in std.bytes.of_str(url[comma + 1..]) {
+         if c > ' ' && c != '=' { clean.push_byte(c) }
+--- a/engine/web/loader_scan.blood
++++ b/engine/web/loader_scan.blood
+@@ -99,7 +99,7 @@
+ /// An attribute of `n` changed: load again what it names.
+ pub fn Host.attr_changed(mut h: Host, n: base.NodeId, name: base.Atom) {
+     pop_attribute(mut h, n, name)
+-    if name == base.atom.STYLE && !h.view.csp.is_empty() { csp_style_attribute(mut h, n) }
++    if name == base.atom.STYLE && !h.view.csp.is_empty() { let _ = h.doc.scripted.remove(n.ix); csp_style_attribute(mut h, n) }
+     selection_attribute(mut h.doc, n, name)
+     if name == base.atom.WIDTH || name == base.atom.HEIGHT { canvas_resized(mut h, n) }
+     let attached = connected(h.doc,n)
+@@ -542,6 +542,7 @@
+     v.sandbox_scripts = parent.sandbox_scripts || (boxed && !has_word(flags, "allow-scripts"))
+     v.boxed = parent.boxed || boxed
+     v.no_top = parent.no_top || (boxed && !has_word(flags, "allow-top-navigation"))
++    v.top_by_hand = (!parent.no_top || parent.top_by_hand) && (!boxed || has_word(flags, "allow-top-navigation-by-user-activation"))
+     v.opaque_origin = parent.opaque_origin || (boxed && !has_word(flags, "allow-same-origin"))
+     v.no_popups = parent.no_popups || (boxed && !has_word(flags, "allow-popups"))
+     v.no_modals = parent.no_modals || (boxed && !has_word(flags, "allow-modals"))
+--- a/engine/web/loader_scripts.blood
++++ b/engine/web/loader_scripts.blood
+@@ -225,14 +225,20 @@
+     if changed { tell_leaving(mut p) }
+     if run_travels(mut p) { changed = true }
+     let back = p.host.at
+-    let doc: u32 = 0
++    let living = p.host.living()
++    // Those that come up meanwhile are looked at after these.
++    let more = p.host.documents()
++    let i: u64 = 0
+     // A load listener can remove and reinsert its own frame indefinitely.
+     // Yield to the page deadline even when sweeping keeps the live count low.
+     let stop = p.host.documents().saturating_add(MAX_FRAME_DEPTH)
+-    while doc < p.host.documents() && doc < stop {
++    loop {
++        let doc = if i < living.len() { living[i] } else { more + (i - living.len()).to_u32() }
++        i += 1
++        if doc >= p.host.documents() || doc >= stop { break }
+         if p.host.documents() >= p.host.sweep_at { sweep_documents(mut p) }
++        if scripts_rest(p.host, doc) { continue }
+         p.host.enter(doc)
+-        doc += 1
+         if p.host.view.retired || p.host.view.phase is .Failed | .Requested | .Empty { continue }
+         if run_script_urls(mut p) { changed = true }
+         if due_scripts(mut p) { changed = true }
+--- a/engine/web/object_frames.blood
++++ b/engine/web/object_frames.blood
+@@ -30,7 +30,8 @@
+ 
+ /// The frame owner, only for documents embedded through object or embed.
+ priv fn object_owner(h: Host) -> base.NodeId {
+-    if h.view.parent == NO_SLOT || h.view.owner.is_none() || !holds_document(frame_tree(h, h.view.parent), h.view.owner) { return base.NO_NODE }
++    // The tree of a page that is gone may have been given back.
++    if h.view.parent == NO_SLOT || h.view.owner.is_none() || frame_view(h, h.view.parent).retired || !holds_document(frame_tree(h, h.view.parent), h.view.owner) { return base.NO_NODE }
+     h.view.owner
+ }
+ 
+--- a/engine/web/page_tasks.blood
++++ b/engine/web/page_tasks.blood
+@@ -67,6 +67,9 @@
+     priv frames: Map<u32,(u64,u64)> = Map.new()
+     /// The tick that the last frame of a document was for: `frame_slot`.
+     priv ticks: Map<u32,u64> = Map.new()
++    /// What `Host.living` found last, and how many documents there were then.
++    priv alive: Vec<u32> = []
++    priv counted: u32 = 0
+     priv checking: bool = false
+     priv turn: u64 = 0
+     /// Next refresh deadline for the document currently dispatching a frame.
+--- a/netio/exchange.blood
++++ b/netio/exchange.blood
+@@ -156,7 +156,7 @@
+     let g = io.jobs[j.to_u64()].group
+     // A stream has no total deadline. It must still time out if the peer
+     // opens a connection but never permits another stream.
+-    io.jobs[j.to_u64()].idle_ns = io.now + std.num.min(1u64 << 40, std.num.max(io.config.timeout_ms, io.config.connect_timeout_ms)) * 1000000
++    io.jobs[j.to_u64()].idle_ns = io.now + std.num.min(1u64 << 40, std.num.max(io.patience(j.to_u64()), io.config.connect_timeout_ms)) * 1000000
+     io.soon(io.jobs[j.to_u64()].idle_ns)
+     io.jobs[j.to_u64()].phase = .Waiting
+     io.jobs[j.to_u64()].conn = NONE
+@@ -164,9 +164,15 @@
+     io.touch(g)
+ }
+ 
++/// How long a server may stay silent. For the page itself there is someone who can say when they have waited enough.
++priv fn Io.patience(io: Io, ji: u64) -> u64 {
++    let quiet = std.num.min(io.config.timeout_ms, 1u64 << 40)
++    if io.jobs[ji].req.dest == .Document { quiet * 4 } else { quiet }
++}
++
+ /// The server showed signs of life.
+ pub fn Io.job_alive(mut io: Io, ji: u64) {
+-    io.jobs[ji].idle_ns = io.now + std.num.min(io.config.timeout_ms, 1u64 << 40) * 1_000_000
++    io.jobs[ji].idle_ns = io.now + std.num.min(io.patience(ji), 1u64 << 40) * 1_000_000
+     io.soon(io.jobs[ji].idle_ns)
+ }
+ 
+--- a/netio/files.blood
++++ b/netio/files.blood
+@@ -96,9 +96,23 @@
+     true
+ }
+ 
++/// Where a path leads when it names a symbolic link: on NixOS all of fontconfig's files are links, and
++/// the fonts of a profile too. Added by lood.
++priv fn real_path(path: str) -> str needs { std.sys.Fs } {
++    let at = base.own(path)
++    for _i in 0..16 {
++        let st = std.sys.Fs.stat(at) catch { std.sys.IoError { .. } => return at }
++        if !(st.kind is .Symlink) { return at }
++        let to = std.sys.Fs.read_link(at) catch { std.sys.IoError { .. } => return at }
++        at = if to.starts_with("/") { move to } else { std.path.join(std.path.parent(at) ?? "/", to) }
++    }
++    at
++}
++
+ /// Read the directory and include elements of a fontconfig file. Do not expand
+ /// entities or execute external tools. Bound includes, symlink cycles and tree depth.
+-priv fn font_config(c: Config, path: str, mut dirs: Vec<str>, mut seen: Set<str>, mut watch: Watch, depth: u64) needs { std.sys.Fs } {
++priv fn font_config(c: Config, named: str, mut dirs: Vec<str>, mut seen: Set<str>, mut watch: Watch, depth: u64) needs { std.sys.Fs } {
++    let path = real_path(named)
+     if depth > 8 || seen.len() >= 512 || !seen.insert(path.clone()) { return }
+     let .Some(s) = watched_stat(mut watch,path) else { return }
+     if s.kind is .Dir {
+@@ -110,7 +124,7 @@
+     }
+     if !(s.kind is .File) || s.len > 1_000_000 { return }
+     let xml = std.sys.Fs.read_text(path) catch { _ => { watch.valid = false; return } }
+-    let parent = std.path.parent(path) ?? "/etc/fonts"
++    let parent = std.path.parent(named) ?? "/etc/fonts"
+     let pos: u64 = 0
+     while (try xml.find_from("<", pos)).ok() is .Some(i) {
+         if xml[i..].starts_with("<!--") {
+@@ -139,7 +153,7 @@
+ priv fn list_fonts(c: Config, mut watch: Watch) -> Vec<FontFile> needs { std.sys.Fs } {
+     let dirs = c.font_dirs.clone()
+     let seen: Set<str> = Set.new()
+-    if dirs.is_empty() && !(std.os.target() is .Windows) {
++    if !(std.os.target() is .Windows) {
+         if std.os.target() is .MacOs {
+             dirs = ["/System/Library/Fonts", "/Library/Fonts", "/Network/Library/Fonts", "${c.home}/Library/Fonts"]
+         } else {
+@@ -147,6 +161,7 @@
+             if dirs.is_empty() { dirs = ["/usr/share/fonts", "/usr/local/share/fonts", "${c.home}/.fonts", "${c.data_home}/fonts"] }
+         }
+     }
++    for i in 0..dirs.len() { dirs[i] = real_path(dirs[i]) }
+     let visited: Set<str> = Set.new()
+     let files: Vec<FontFile> = []
+     while (try dirs.pop()).ok() is .Some(dir) && visited.len() < 16384 && files.len() < 100000 {
+@@ -162,6 +177,7 @@
+             // ordinary files we know we could not use (e.g. X11 bitmaps).
+             if !supported && item.kind is .File { continue }
+             let path = std.path.join(dir, item.name)
++            if item.kind is .Symlink { path = real_path(path) }
+             let .Some(s) = (try std.sys.Fs.stat(path)).ok() else { watch.valid = false; continue }
+             if s.kind is .Dir { dirs.push(move path); continue }
+             if supported && s.kind is .File {

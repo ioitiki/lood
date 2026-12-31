@@ -1,0 +1,260 @@
+/// While a script or a layout holds the page, the picture still follows the wheel: a thread of its own moves the last
+/// picture, brings in the rows that were painted ahead (pane.blood) and shows that. The page's own picture replaces it
+/// as soon as there is one.
+namespace page
+
+/// What the page thread lends to it whenever it doesn't paint. All of it is on the device, but for what is said to be
+/// on the page.
+struct Glass {
+    open: bool = false
+    last: Option<raster.Bitmap> = .None
+    pane: Option<raster.Bitmap> = .None
+    /// Where on the page the picture is, the scale, and how large the page is.
+    at: base.Point = base.Point { x: 0.0, y: 0.0 }
+    scale: f32 = 1.0
+    page: base.Size = base.Size { w: 0.0, h: 0.0 }
+    /// The row of the pane with the first of the picture, and which of its rows are painted.
+    row: i64 = 0
+    from: i64 = 0
+    to: i64 = 0
+    /// What doesn't move along with the page.
+    pins: Vec<Held> = []
+    /// Where on the page the wheel moves something else.
+    takers: Vec<base.Rect> = []
+    /// The wheel moves the page, which can go down this far and is here now.
+    free: bool = false
+    most: f32 = 0.0
+    scroll: f32 = 0.0
+
+    /// Commands that went to the page, and of those it hasn't obeyed how far they turn the wheel, NAN for all others.
+    said: u64 = 0
+    queue: Vec<(u64, f32)> = []
+    since: u64 = 0
+    x: f32 = 0.0
+    y: f32 = 0.0
+    /// How many rows what the window shows is further down than the picture, which command moved it there last, and
+    /// whether the window still has to say that it shows it. 0 commands: it is the page's own.
+    by: i64 = 0
+    upto: u64 = 0
+    waiting: bool = false
+    seq: u32 = 0
+    trace: bool = false
+    /// For the trace: why it isn't free.
+    why: str = ""
+}
+
+/// A fixed or sticky box: where it is in the picture, and what keeps a sticky one.
+@derive(Copy)
+struct Held {
+    q: base.Rect
+    fixed: bool
+    /// Where on the page it is by itself, its height, how far from the ends of the window it stays and how far it may go.
+    y: f32 = 0.0
+    h: f32 = 0.0
+    top: f32 = 0.0
+    low: f32 = 0.0
+    from: f32 = 0.0
+    to: f32 = 0.0
+}
+
+/// How far down from its own place it is with the page scrolled to `y` in a window `high`, as in `Tree.repin`.
+fn Held.down(p: Held, y: f32, high: f32) -> f32 {
+    if p.fixed { return y }
+    let at = std.f32.max(std.f32.min(p.y, y + high - p.low - p.h), y + p.top)
+    std.f32.min(std.f32.max(at - p.y, p.from), p.to)
+}
+
+/// These pictures have numbers of their own.
+const AHEAD_SEQ: u32 = 0x8000_0000
+/// A page that answers sooner needs no help.
+const PATIENT: u64 = 12_000_000
+
+/// A command from the window, before the page hears of it. True: the thread should know.
+fn Glass.hear(mut g: Glass, c: Cmd) -> bool {
+    if c.op == "shown" && c.seq & AHEAD_SEQ != 0 { g.waiting = false; return !g.queue.is_empty() }
+    g.said += 1
+    if c.op is "move" | "shown" { return false }
+    let turn = c.op == "wheel" && c.dx == 0.0 && c.mods == 0
+    if g.queue.is_empty() { g.since = std.perf.now_ns() }
+    g.queue.push((g.said, if turn { c.dy } else { std.f32.NAN }))
+    g.x = c.x
+    g.y = c.y
+    turn
+}
+
+fn Glass.show(mut g: Glass, fd: std.os.Fd) needs { std.os.Libc } {
+    if g.open && !g.free && g.trace && !g.queue.is_empty() { std.os.write_stderr("ahead: nothing, ${g.why}\n") }
+    if !g.open || g.waiting || !g.free || g.queue.is_empty() { return }
+    let turn: f32 = 0.0
+    for q in g.queue { if q.1.is_nan() { return }; turn += q.1 }
+    let aim = std.num.clamp(g.scroll + turn, 0.0, g.most)
+    let x = g.x + g.at.x
+    if g.takers.any({ r => r.contains(x, g.y + g.at.y) || r.contains(x, g.y + aim) }) {
+        if g.trace { std.os.write_stderr("ahead: nothing, something else takes the wheel here\n") }
+        return
+    }
+    let (w, h, bytes) = if g.last is .Some(b) { (b.w.to_u64(), b.h.to_i64(), b.px.len()) } else { return }
+    let wide = w * 4
+    let whole = g.pane.is_some() && g.from <= g.row && g.to >= g.row + h
+    if !whole || bytes != wide * h.to_u64() { return }
+    let by = std.num.clamp(((aim - g.at.y) * g.scale).round().to_i64(), g.from - g.row, g.to - g.row - h)
+    if by == g.by { return }
+    let px: Vec<u8> = Vec.with_capacity(bytes)
+    g.rows(mut px, wide, by, std.num.min(by + h, 0), false)
+    g.rows(mut px, wide, std.num.max(by, 0), std.num.min(by + h, h), true)
+    g.rows(mut px, wide, std.num.max(by, h), by + h, false)
+    if px.len() != bytes { return }
+    // What is held moved away with the picture. Put there what is below it, and it where it has to be.
+    let high = h.to_f32() / g.scale
+    let to = g.at.y + by.to_f32() / g.scale
+    let held = [((p.down(to, high) - p.down(g.at.y, high)) * g.scale).round().to_i64() - by for p in g.pins]
+    for i in 0..held.len() { if held[i] != 0 - by { g.piece(mut px, wide, g.pins[i].q, 0 - by, false, h) } }
+    for i in 0..held.len() { if held[i] != 0 - by { g.piece(mut px, wide, g.pins[i].q, held[i], true, h) } }
+    g.seq = (g.seq + 1) & 0x7FFF_FFFF
+    let head = picture_head(w.to_u32(), h.to_u32(), base.Point { x: g.at.x, y: to }, g.page, g.seq | AHEAD_SEQ, g.scale)
+    send(fd, head, px)
+    if g.trace { std.os.write_stderr("ahead: $by rows from the picture, ${(std.perf.now_ns() - g.since) / 1000} us after the wheel\n") }
+    g.by = by
+    g.waiting = true
+    g.upto = g.queue[g.queue.len() - 1].0
+}
+
+/// Rows of the picture, or else of the pane, counted from the first of the picture.
+fn Glass.rows(g: Glass, mut px: Vec<u8>, wide: u64, from: i64, to: i64, own: bool) {
+    if from >= to { return }
+    let first = if own { from } else { from + g.row }
+    let of: view Option<raster.Bitmap> = if own { g.last } else { g.pane }
+    if of is .Some(b) {
+        let at = first.to_u64() * wide
+        px.push_bytes(b.px[at..at + (to - from).to_u64() * wide])
+    }
+}
+
+/// `q` of the picture, or what the pane has there, goes `by` rows further down.
+fn Glass.piece(g: Glass, mut px: Vec<u8>, wide: u64, q: base.Rect, by: i64, own: bool, h: i64) {
+    let from = q.x.to_u64() * 4
+    let count = q.w.to_u64() * 4
+    let of: view Option<raster.Bitmap> = if own { g.last } else { g.pane }
+    let .Some(b) = of else { return }
+    for y in q.y.to_i64()..q.bottom().to_i64() {
+        if y + by < 0 || y + by >= h { continue }
+        let src = (if own { y } else { y + g.row }).to_u64() * wide + from
+        let at = (y + by).to_u64() * wide + from
+        let _ = std.slice.copy_from(mut px[at..at + count], b.px[src..src + count])
+    }
+}
+
+/// The thread. `nudges`: when a turn of the wheel came, 0 for no matter.
+fn glaze(fd: std.os.Fd, glass: std.sync.Mutex<Glass>, nudges: std.sync.Channel<u64>) needs { std.os.Libc, std.sys.Clock } {
+    while move (try nudges.recv()) is .Ok(at) {
+        let now = std.perf.now_ns()
+        if at + PATIENT > now { std.sys.Clock.sleep(std.time.nanos(at + PATIENT - now)) }
+        while move nudges.try_recv() is .Ok(_) {}
+        glass.with { mut g => g.show(fd) }
+    }
+}
+
+// -- The page thread's side --------------------------------------------------------------------------------------
+
+/// The page thread goes away for a while, to scripts or a layout.
+fn Tab.lend(mut t: Tab, mut p: web.Page, glass: std.sync.Mutex<Glass>, nudges: std.sync.Channel<u64>) {
+    if t.last.is_none() || t.kept.is_none() { return }
+    p.host.enter(p.top)
+    let size = p.host.view.size
+    let scroll = p.host.view.scroll
+    let most = std.f32.max(p.host.view.tree.page.h - size.h, 0.0)
+    let state = t.painted * 2 + (if p.hears_wheel() { 1 } else { 0 })
+    let news = t.lent_for != state
+    let takers: Vec<base.Rect> = []
+    let pins: Vec<Held> = []
+    let may = false
+    if news {
+        t.lent_for = state
+        if p.wheel_takers() is .Some(list) { may = true; takers = move list; pins = t.fixtures(p) }
+    }
+    let row = t.pane_row(t.last_at.y)
+    let same = if t.last is .Some(b) { t.kept is .Some(k) && k.at == t.last_at && k.scale == p.host.o.scale && b.w == (size.w * k.scale - 0.01).ceil().to_u32() && b.h == (size.h * k.scale - 0.01).ceil().to_u32() } else { false }
+    let ok = t.visible && t.pane.is_some() && !t.first && !t.holding && same && row.is_some() && t.pane_at.x == t.last_at.x && scroll.x == t.last_at.x && t.glide == 0.0
+    let why = if t.pane.is_none() { "no rows ahead" } else if !same { "the picture is an old one" } else if !ok { "not now" } else { "the page may stop it" }
+    let scale = p.host.o.scale
+    let page = base.Size { w: std.f32.max(p.host.view.tree.page.w, size.w), h: std.f32.max(p.host.view.tree.page.h, size.h) }
+    let since: u64 = 0
+    glass.with { mut g =>
+        g.open = true
+        g.last = std.mem.replace(mut t.last, .None)
+        g.pane = std.mem.replace(mut t.pane, .None)
+        if news { g.takers = move takers; g.pins = move pins; t.lends = may }
+        g.at = t.last_at
+        g.scale = scale
+        g.page = page
+        g.row = row ?? 0
+        g.from = t.pane_from.to_i64()
+        g.to = t.pane_to.to_i64()
+        g.free = ok && t.lends
+        g.why = why
+        g.most = most
+        g.scroll = scroll.y + t.left_over.y
+        g.queue.retain({ q => q.0 > t.heard })
+        if !g.queue.is_empty() { since = g.since }
+    }
+    if since != 0 { let _ = nudges.try_send(since) }
+}
+
+/// It is back.
+fn Tab.take_back(mut t: Tab, glass: std.sync.Mutex<Glass>) {
+    glass.with { mut g =>
+        if g.open {
+            t.last = std.mem.replace(mut g.last, .None)
+            t.pane = std.mem.replace(mut g.pane, .None)
+            g.open = false
+        }
+        g.queue.retain({ q => q.0 > t.heard })
+        t.outrun = g.upto
+    }
+}
+
+/// The page's own picture goes out: the next of the glass start from it.
+fn Tab.own_again(mut t: Tab, glass: std.sync.Mutex<Glass>) {
+    t.outrun = 0
+    t.behind = 0
+    glass.with { mut g => g.by = 0; g.upto = 0 }
+}
+
+/// The boxes that don't move along with the page, or won't when they get to the end of the window.
+fn Tab.fixtures(t: Tab, p: web.Page) -> Vec<Held> {
+    let out: Vec<Held> = []
+    let .Some(k) = t.kept else { return out }
+    let .Some(b) = t.last else { return out }
+    let all = base.Rect { x: 0.0, y: 0.0, w: b.w.to_f32(), h: b.h.to_f32() }
+    let tree: view layout.Tree = p.host.view.tree
+    let pinned = p.host.pinned_boxes()
+    for pin in tree.pins {
+        if !pin.fixed && pin.port != 0 { continue }
+        // One in another goes with that.
+        let up = tree.boxes[pin.box].origin
+        while up != layout.NONE && !pinned.contains(up) { up = tree.boxes[up].origin }
+        if up != layout.NONE { continue }
+        for i in k.inks {
+            if i.0 != pin.box { continue }
+            let (x0, y0) = (((i.1.x - k.at.x) * k.scale).floor() - 1.0, ((i.1.y - k.at.y) * k.scale).floor() - 1.0)
+            let (x1, y1) = (((i.1.right() - k.at.x) * k.scale).ceil() + 1.0, ((i.1.bottom() - k.at.y) * k.scale).ceil() + 1.0)
+            let q = base.Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }.intersect(all)
+            if i.1.is_empty() || q.is_empty() { continue }
+            let one = Held { q, fixed: pin.fixed }
+            if !pin.fixed {
+                let o = tree.boxes[pin.box].origin
+                let around = tree.page_rect(o)
+                let (edge, pad) = (tree.boxes[o].border, tree.boxes[o].padding)
+                one.y = around.y - tree.boxes[o].scroll_y + pin.y
+                one.h = tree.boxes[pin.box].h
+                // NAN for `auto`, which `min` and `max` pass over.
+                one.top = pin.inset.t
+                one.low = pin.inset.b
+                one.from = std.f32.min(edge.t + pad.t - pin.y, 0.0)
+                one.to = std.f32.max((if o == 0 { tree.boxes[0].scroll_h } else { around.h - edge.b }) - pad.b - one.h - pin.y, 0.0)
+            }
+            out.push(one)
+        }
+    }
+    out
+}

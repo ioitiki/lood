@@ -1,0 +1,1790 @@
+namespace lood
+
+priv fn with_tabs(n: u64) -> (St, Vec<u64>) {
+    let s = first_state()
+    let ids: Vec<u64> = []
+    for i in 0..n { s.open_url("https://site$i.com/", false); ids.push(s.focused()) }
+    (s, ids)
+}
+
+priv fn send(mut s: St, move m: Msg) {
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, move m, mut cmds)
+}
+
+priv fn drag(kind: ui.DragKind, x: f32, y: f32, dy: f32, top: f32) -> ui.DragEvent {
+    ui.DragEvent { kind, x, y, start_x: 100.0, start_y: y - dy, dx: x - 100.0, dy, rect: ui.Rect.new(8.0, top, 228.0, ROW_H) }
+}
+
+test "what is typed is an address or a search" {
+    assert as_url("example.com") == .Some("https://example.com")
+    assert as_url(" example.com/a b") == .None
+    assert as_url("news.ycombinator.com/item?id=1") == .Some("https://news.ycombinator.com/item?id=1")
+    assert as_url("http://a.b") == .Some("http://a.b")
+    assert as_url("localhost:3000/x") == .Some("http://localhost:3000/x")
+    assert as_url("127.0.0.1:80") == .Some("http://127.0.0.1:80")
+    assert as_url("192.168.1.4") == .Some("https://192.168.1.4")
+    assert as_url("how tall is a giraffe") == .None
+    assert as_url("blood") == .None
+    assert as_url("1.") == .None
+    assert as_url(".com") == .None
+    assert as_url("") == .None
+    assert as_url("what?a.b") == .None
+}
+
+test "the host of an address" {
+    assert host_of("https://www.example.com/a?b#c") == "example.com"
+    assert host_of("https://example.com") == "example.com"
+    assert host_of("https://example.com?q=1") == "example.com"
+    assert host_of("") == ""
+    assert host_of("about:blank") == "about:blank"
+    // Nothing passes for a host that isn't one.
+    assert host_of("data:text/html,<a href=\"https://www.bank.com/\">") == "data:"
+    assert host_of("https://www.bank.com@else.where/") == "else.where"
+    assert host_of("https://bank.com:pw@else.where:8080/a@b") == "else.where:8080"
+    assert host_of("https://else.where\\@bank.com/") == "else.where"
+    assert host_of("file:///etc/hosts") == "file:"
+}
+
+test "a search is encoded" { assert search_url("a b&c") == "https://duckduckgo.com/html/?q=a+b%26c" }
+
+test "a new tab starts its page and is on show" {
+    let (s, ids) = with_tabs(1)
+    assert s.focused() == ids[0]
+    assert s.orders.len() == 1
+    assert s.orders[0] is .Open { .. }
+}
+
+test "closing goes to the tab below, then above, then to the start page" {
+    let (s, ids) = with_tabs(3)
+    send(mut s, .Pick { id: ids[1] })
+    send(mut s, .CloseThis)
+    assert s.focused() == ids[2]
+    send(mut s, .CloseThis)
+    assert s.focused() == ids[0]
+    send(mut s, .CloseThis)
+    assert s.focused() == 0
+    send(mut s, .CloseThis)
+    assert s.focused() == 0
+}
+
+test "closing a tab nobody looks at leaves the one on show" {
+    let (s, ids) = with_tabs(3)
+    send(mut s, .Close { id: ids[0] })
+    assert s.focused() == ids[2]
+}
+
+test "a pinned tab goes to sleep and stays" {
+    let (s, ids) = with_tabs(1)
+    send(mut s, .Pin { id: ids[0] })
+    send(mut s, .CloseThis)
+    assert s.find(ids[0]) is .Some(_)
+    assert !s.awake(ids[0])
+    assert s.focused() == 0
+}
+
+test "a closed tab comes back" {
+    let (s, _ids) = with_tabs(2)
+    send(mut s, .CloseThis)
+    send(mut s, .Reopen)
+    assert s.focused_ix() is .Some(i) && s.tabs[i].url == "https://site1.com/"
+}
+
+test "Ctrl+Tab walks round and Ctrl+9 is the last" {
+    let (s, ids) = with_tabs(2)
+    send(mut s, .Step { by: 1 })
+    assert s.focused() == s.pin_ids(1)[0]
+    send(mut s, .Step { by: -1 })
+    assert s.focused() == ids[1]
+    send(mut s, .PickAt { n: 1 })
+    send(mut s, .PickAt { n: 9 })
+    assert s.focused() == ids[1]
+}
+
+test "a split shares the area and closing one half gives it back" {
+    let (s, ids) = with_tabs(2)
+    send(mut s, .Split { id: ids[0] })
+    assert s.on_show(ids[0]) && s.on_show(ids[1])
+    assert s.focused() == ids[0]
+    let a = s.area()
+    assert s.page_size(ids[0]).w + s.page_size(ids[1]).w + PAD == a.w
+    send(mut s, .Close { id: ids[1] })
+    assert s.spaces[0].at == ids[0] && s.spaces[0].beside == 0
+    assert s.page_size(ids[0]).w == a.w
+}
+
+test "a split of one tab with itself does nothing" {
+    let s = first_state()
+    s.open_url("https://a.com/", false)
+    let id = s.focused()
+    for p in s.pin_ids(1) { s.close(p) }
+    send(mut s, .Split { id })
+    assert s.spaces[0].beside != id
+}
+
+test "a dragged row takes the place it is held over" {
+    let (s, ids) = with_tabs(3)
+    let top: f32 = 200.0
+    let pitch = ROW_H + ROW_GAP
+    send(mut s, .TabDrag { id: ids[2], ev: drag(.Start, 100.0, top + 2.0 * pitch + 10.0, 0.0, top + 2.0 * pitch) })
+    send(mut s, .TabDrag { id: ids[2], ev: drag(.Move, 100.0, top + 12.0, -2.0 * pitch, top) })
+    assert s.row_ids(1) == [ids[2], ids[0], ids[1]]
+    send(mut s, .TabDrag { id: ids[2], ev: drag(.End, 100.0, top + 12.0, -2.0 * pitch, top) })
+    assert s.drag is .None
+    assert s.row_ids(1) == [ids[2], ids[0], ids[1]]
+}
+
+test "a row pulled over the page lands beside it" {
+    let (s, ids) = with_tabs(2)
+    send(mut s, .TabDrag { id: ids[0], ev: drag(.Start, 100.0, 210.0, 0.0, 200.0) })
+    send(mut s, .TabDrag { id: ids[0], ev: drag(.Move, 800.0, 400.0, 190.0, 200.0) })
+    send(mut s, .TabDrag { id: ids[0], ev: drag(.End, 800.0, 400.0, 190.0, 200.0) })
+    assert s.spaces[0].beside == ids[0]
+}
+
+test "each space keeps its own tab" {
+    let (s, ids) = with_tabs(1)
+    send(mut s, .ToSpace { at: 1 })
+    assert s.focused() == 0
+    s.open_url("https://work.com/", false)
+    let work = s.focused()
+    send(mut s, .ToSpace { at: 0 })
+    assert s.focused() == ids[0]
+    send(mut s, .Pick { id: work })
+    assert s.space == 1
+}
+
+test "a page hears its size once, and again only when it changes" {
+    let (s, _ids) = with_tabs(1)
+    s.orders.clear()
+    s.settle()
+    assert s.orders.is_empty()
+    s.now = 1_000_000_000
+    send(mut s, .Side)
+    s.settle()
+    assert s.orders.len() == 1
+    assert s.orders[0] is .Say { cmd, .. } && cmd.op == "size" && cmd.w == s.area().w
+    s.settle()
+    assert s.orders.len() == 1
+    assert !s.unsettled()
+}
+
+test "a hidden page is told so, and told again when it is back" {
+    let (s, ids) = with_tabs(2)
+    s.orders.clear()
+    s.settle()
+    assert s.orders.len() == 1 && s.orders[0] is .Say { tab, cmd } && tab == ids[0] && cmd.op == "visible" && !cmd.on
+    send(mut s, .Pick { id: ids[0] })
+    s.orders.clear()
+    s.settle()
+    assert s.orders.len() == 2
+}
+
+test "zoom makes the page smaller in its own points and denser" {
+    let (s, _ids) = with_tabs(1)
+    s.now = 1_000_000_000
+    for _i in 0..5u64 { send(mut s, .Zoom { by: 1.0 }) }
+    s.orders.clear()
+    s.settle()
+    assert s.orders[0] is .Say { cmd, .. } && (cmd.w - s.area().w / 1.5).abs() < 0.01 && (cmd.scale - 1.5).abs() < 0.001
+}
+
+test "the command bar offers the plain reading first, unless a tab's name starts so" {
+    let (s, ids) = with_tabs(2)
+    send(mut s, .BarOpen { edit: false })
+    s.bar.field.set("site0")
+    s.bar.hits = bar_hits(s)
+    assert s.bar.hits[0] is .Open { id } && id == ids[0]
+    assert s.bar.hits[1] is .Ask { .. }
+    s.bar.field.set("ite0")
+    s.bar.hits = bar_hits(s)
+    assert s.bar.hits[0] is .Ask { .. }
+    assert s.bar.hits[1] is .Open { id } && id == ids[0]
+    s.bar.field.set("mdn grid")
+    s.bar.hits = bar_hits(s)
+    assert s.bar.hits[0] is .Ask { .. }
+    s.bar.field.set("a.org")
+    s.bar.hits = bar_hits(s)
+    assert s.bar.hits[0] is .Go { url } && url == "https://a.org"
+    send(mut s, .BarGo)
+    assert !s.bar.open
+    assert s.tabs.len() == 7
+}
+
+test "an edited address goes to the tab it came from" {
+    let (s, ids) = with_tabs(1)
+    send(mut s, .BarOpen { edit: true })
+    assert s.bar.field.value == "https://site0.com/"
+    s.bar.field.set("other.com")
+    s.bar.hits = bar_hits(s)
+    s.orders.clear()
+    send(mut s, .BarGo)
+    assert s.focused() == ids[0]
+    assert s.orders.len() == 1 && s.orders[0] is .Say { cmd, .. } && cmd.op == "go" && cmd.url == "https://other.com"
+}
+
+test "a command's frame has its length, its kind and its fields" {
+    let b = cmd_frame(Cmd { op: "go", url: "https://a.b/" })
+    assert std.bytes.load_u32_le(b, 0).to_u64() == b.len() - 5
+    assert b[4] == KIND_JSON
+    let back = std.json.decode_bytes<Cmd>(b.view_of()[5..])?
+    assert back.op == "go" && back.url == "https://a.b/" && back.scale == 1.0
+}
+
+test "colours go to Oklab and back" {
+    for rgb in [0xff0000u32, 0x3366cc, 0x808080, 0xffffff, 0x101418] {
+        let l = lab_of(rgb)
+        let c = lab(l.l, l.a, l.b, 1.0)
+        let want = ui.Color.from_rgb(rgb, 1.0)
+        assert (c.r - want.r).abs() < 0.004 && (c.g - want.g).abs() < 0.004 && (c.b - want.b).abs() < 0.004
+    }
+}
+
+test "a grey page leaves the space its hue, a coloured one bends it" {
+    let own = mood(16.0, NO_TINT)
+    assert mood(16.0, 0xf6f6f6) == own
+    let blue = mood(16.0, 0x2244ee)
+    assert blue.1 < own.1
+}
+
+test "text can be read on every surface it is put on" {
+    for h in HUES {
+        for d in [0.0f32, 1.0] {
+            let (a, b) = hue(h, 0.078)
+            let p = palette(a, b, d)
+            for back in [p.top, p.low, p.sheet, p.blank, p.blank_low] {
+                assert contrast(p.ink, back) >= 7.0
+                assert contrast(p.soft, back) >= 4.5
+            }
+        }
+    }
+}
+
+priv fn light(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+priv fn contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let (x, y) = (light(a), light(b))
+    (std.f32.max(x, y) + 0.05) / (std.f32.min(x, y) + 0.05)
+}
+
+test "a session comes back as it was" {
+    let (s, ids) = with_tabs(3)
+    send(mut s, .Split { id: ids[0] })
+    send(mut s, .Theme)
+    send(mut s, .ToSpace { at: 1 })
+    s.open_url("https://work.com/", false)
+    let text = std.json.encode(s.kept())
+    let r = restored(std.json.decode<Kept>(text)?)
+    assert r.space == 1 && !r.dark
+    assert r.tabs.len() == s.tabs.len()
+    let p = r.spaces[0]
+    assert r.find(p.at) is .Some(i) && r.tabs[i].url == "https://site2.com/"
+    assert r.find(p.beside) is .Some(j) && r.tabs[j].url == "https://site0.com/"
+    // Nothing starts before it is looked at.
+    assert r.orders.is_empty()
+}
+
+test "a session that can't be read is a first start" {
+    assert restored(Kept {}).tabs.len() == 4
+    assert restored(Kept { version: 9 }).tabs.len() == 4
+}
+
+test "a letter typed into a page is a key, a longer text is not" {
+    let a = letter("A") ?? KeyName { key: "", code: "", vk: 0 }
+    assert a.key == "A" && a.code == "KeyA" && a.vk == 65 && a.text == "A"
+    let slash = letter("/") ?? KeyName { key: "", code: "", vk: 0 }
+    assert slash.key == "/" && slash.text == "/"
+    assert !(letter("é") is .None)
+    assert letter("ab") is .None
+    assert letter("") is .None
+}
+
+priv fn dots(colours: Vec<u32>) -> Vec<u8> {
+    let px: Vec<u8> = []
+    for c in colours {
+        px.push((c >> 24 & 0xff).to_u8())
+        px.push((c >> 16 & 0xff).to_u8())
+        px.push((c >> 8 & 0xff).to_u8())
+        px.push((c & 0xff).to_u8())
+    }
+    px
+}
+
+test "an icon gives its colour, unless it is grey or has many" {
+    let orange = icon_look(dots([0xff6600ff, 0xff6600ff, 0xffffffff, 0xff6600ff]).view_of())
+    assert orange.tint == 0xff6600
+    assert icon_look(dots([0x202020ff, 0x00000000, 0xffffffff, 0x808080ff]).view_of()).tint == NO_TINT
+    assert icon_look(dots([0xff0000ff, 0x00ff00ff, 0x0000ffff, 0xffff00ff]).view_of()).tint == NO_TINT
+    let black = icon_look(dots([0x101010ff, 0x00000000, 0x00000000, 0x101010ff]).view_of())
+    assert black.light < 0.1
+    assert orange.light == 0.5
+    assert icon_look(dots([]).view_of()).tint == NO_TINT
+    assert page_tint(0x3366cc, orange) == 0x3366cc
+    assert page_tint(0xf6f6ef, orange) == 0xff6600
+    assert page_tint(NO_TINT, IconLook {}) == NO_TINT
+}
+
+test "icons are kept beside the session, under names that stay there" {
+    assert icon_path("/a/lood/session.json", "news.site.org") == "/a/lood/icons/news.site.org"
+    for host in ["", "..", ".hidden", "a/b", "a:80", "A.org"] { assert icon_path("/a/s.json", host) == "" }
+    assert icon_path("", "a.org") == ""
+}
+
+test "a page opens one tab for one click, and only while it is on show" {
+    let (s, ids) = with_tabs(2)
+    s.now = 10_000_000_000
+    let n = s.tabs.len()
+    let ask = Note { op: "open", url: "https://new.org/" }
+    hear(mut s, s.focused(), ask)
+    assert s.tabs.len() == n
+    let on = s.focused()
+    let i = s.find(on) ?? 0
+    s.tabs[i].touched = s.now
+    hear(mut s, on, Note { op: "open", url: "file:///etc/passwd" })
+    hear(mut s, on, Note { op: "open", url: "--socket" })
+    assert s.tabs.len() == n
+    hear(mut s, on, Note { op: "open", url: "https://new.org/", on: true })
+    hear(mut s, on, ask)
+    assert s.tabs.len() == n + 1 && s.focused() == on
+    let hidden = if on == ids[0] { ids[1] } else { ids[0] }
+    let h = s.find(hidden) ?? 0
+    s.tabs[h].touched = s.now
+    hear(mut s, hidden, ask)
+    assert s.tabs.len() == n + 1 && s.focused() == on
+}
+
+test "only a page that was asked for a copy gets at the clipboard" {
+    let (s, _) = with_tabs(1)
+    s.now = 10_000_000_000
+    let id = s.focused()
+    hear(mut s, id, Note { op: "copied", text: "planted" })
+    assert s.clip is .None
+    let i = s.find(id) ?? 0
+    s.tabs[i].copied_at = s.now
+    hear(mut s, id, Note { op: "copied", text: "asked" })
+    assert s.clip is .Some(t) && t == "asked"
+}
+
+test "what a page says is cut to size" {
+    let (s, _) = with_tabs(1)
+    let id = s.focused()
+    let long = ""
+    for _ in 0..5000u64 { long.push("é") }
+    hear(mut s, id, Note { op: "state", url: "https://a.org/$long", title: long.clone(), tint: 0xffffffff, progress: 7.0 })
+    let i = s.find(id) ?? 0
+    assert s.tabs[i].title.len() <= 300 && s.tabs[i].title.starts_with("é")
+    assert s.tabs[i].progress == 1.0 && s.tabs[i].tint == NO_TINT
+    assert s.visits.find_index({ v => v.url.len() > MOST_URL }) is .None
+    assert cut("aé", 2) == "a" && cut("aé", 3) == "aé"
+}
+
+test "an empty page before the real one leaves the address alone" {
+    let (s, _) = with_tabs(1)
+    let id = s.focused()
+    hear(mut s, id, Note { op: "state", url: "about:blank" })
+    let i = s.find(id) ?? 0
+    assert s.tabs[i].url == "https://site0.com/" && !s.tabs[i].began
+    hear(mut s, id, Note { op: "state", url: "https://site0.com/", loading: true })
+    assert s.tabs[i].began
+}
+
+test "a page that wants to be kept says so once, and only while it is looked at" {
+    let (s, ids) = with_tabs(2)
+    hear(mut s, ids[0], Note { op: "stay" })
+    assert s.word == ""
+    let on = s.focused()
+    hear(mut s, on, Note { op: "stay" })
+    assert s.word != "" && s.toast == ""
+    send(mut s, .Tick)
+    assert s.word == "" && s.toast.contains("unsaved")
+    let n = s.toast_n
+    send(mut s, .Tick)
+    assert s.toast_n == n
+    // It stays while the page does, and goes with it.
+    let url = s.tabs[s.find(on) ?? 0].url.clone()
+    hear(mut s, on, Note { op: "state", url })
+    assert s.toast != ""
+    hear(mut s, on, Note { op: "state", url: "https://elsewhere.org/", loading: true })
+    assert s.toast == ""
+    // Going again from the bar takes it away too: the tab has the new address before the page answers.
+    hear(mut s, on, Note { op: "stay" })
+    send(mut s, .Tick)
+    assert s.toast != ""
+    bar_visit(mut s, "https://third.org/", on)
+    assert s.toast == "" && s.tabs[s.find(on) ?? 0].url == "https://third.org/"
+}
+
+test "a tab closing itself in another space takes its neighbour from there" {
+    let (s, _) = with_tabs(2)
+    send(mut s, .ToSpace { at: 1 })
+    s.open_url("https://w1.org/", false)
+    s.open_url("https://w2.org/", false)
+    let (first, second) = (s.row_ids(s.here())[0], s.row_ids(s.here())[1])
+    assert s.spaces[1].at == second
+    send(mut s, .ToSpace { at: 0 })
+    hear(mut s, second, Note { op: "close" })
+    assert s.spaces[1].at == first
+    assert s.space == 0
+}
+
+test "going to a tab in a split wakes its other half" {
+    let (s, ids) = with_tabs(3)
+    s.spaces[0].at = ids[0]
+    s.spaces[0].beside = ids[1]
+    for id in [ids[0], ids[1], ids[2]] { let i = s.find(id) ?? 0; s.tabs[i].live = false }
+    s.on_beside = false
+    s.show(ids[2])
+    let half = s.find(ids[1]) ?? 0
+    assert s.tabs[half].live
+}
+
+test "Ctrl+L and Enter stay on the page" {
+    let (s, _) = with_tabs(2)
+    let id = s.focused()
+    let i = s.find(id) ?? 0
+    send(mut s, .BarOpen { edit: true })
+    assert s.bar.hits[0] is .Go { url } && url == s.tabs[i].url
+    s.orders.clear()
+    send(mut s, .BarGo)
+    assert s.focused() == id
+    assert s.orders.len() == 1 && s.orders[0] is .Say { cmd, .. } && cmd.op == "go"
+}
+
+test "a tab nobody has looked at yet is found by its name" {
+    let (s, ids) = with_tabs(2)
+    let other = if s.focused() == ids[0] { ids[1] } else { ids[0] }
+    let i = s.find(other) ?? 0
+    s.tabs[i].live = false
+    s.tabs[i].title = "Zebra crossing"
+    send(mut s, .BarOpen { edit: false })
+    s.bar.field.set("zebra")
+    s.bar.hits = bar_hits(s)
+    assert s.bar.hits[0] is .Open { id } && id == other
+}
+
+test "nothing of the last page stays under the pointer" {
+    let (s, ids) = with_tabs(2)
+    let was = s.focused()
+    let i = s.find(was) ?? 0
+    s.over = was
+    s.tabs[i].link = "https://there.org/"
+    s.show(if was == ids[0] { ids[1] } else { ids[0] })
+    s.settle()
+    assert s.over == 0 && s.tabs[i].link == ""
+}
+
+test "hiding the sidebar lets go of what is dragged there" {
+    let (s, ids) = with_tabs(2)
+    s.drag = .Some(Drag { id: ids[0], x: 0.0, y: 0.0, grab: 0.0, moved: true })
+    s.resizing = true
+    send(mut s, .Side)
+    assert s.drag is .None && !s.resizing
+}
+
+test "trying again reloads the half that failed" {
+    let (s, ids) = with_tabs(2)
+    s.spaces[0].at = ids[0]
+    s.spaces[0].beside = ids[1]
+    s.on_beside = false
+    let i = s.find(ids[1]) ?? 0
+    s.tabs[i].live = false
+    s.orders.clear()
+    send(mut s, .Retry { id: ids[1] })
+    assert s.on_beside && s.tabs[i].live
+    assert s.orders.len() == 1 && s.orders[0] is .Open { tab, .. } && tab == ids[1]
+}
+
+priv fn ink_at(m: Mark, x: f32, y: f32) -> f32 { m.cover[((y - 31.0) / 8.0).to_u64() * 54 + ((x - 39.0) / 8.0).to_u64()] }
+
+priv fn ink(m: Mark, from: f32, to: f32) -> u64 {
+    let px = m.paint(from, to, 0.0)
+    let n: u64 = 0
+    for i in 0..m.side * m.side { n += px[i * 4 + 3].to_u64() }
+    n
+}
+
+test "the mark is where the drawing has it" {
+    let m = Mark.new(54)
+    // Points of assets/lood.svg: on the stroke, in the loop's hole, outside.
+    for p in [(320.0f32, 150.0f32), (95.0, 385.0), (190.0, 300.0), (420.0, 368.0), (300.0, 390.0)] { assert ink_at(m, p.0, p.1) > 0.99 }
+    for p in [(252.0f32, 190.0f32), (60.0, 60.0), (300.0, 320.0), (430.0, 250.0)] { assert ink_at(m, p.0, p.1) < 0.01 }
+}
+
+test "the mark is written from its start and drawn in after itself" {
+    let m = Mark.new(54)
+    let whole = ink(m, 0.0, 1.0)
+    assert ink(m, 0.0, 0.0) == 0 && ink(m, 1.0, 1.0) < whole / 50
+    let last = 0u64
+    for k in 1..=10u64 { let now = ink(m, 0.0, k.to_f32() / 10.0); assert now > last; last = now }
+    assert last == whole
+    assert pen_at(0, true) == (0.0, 0.0) && pen_at(160_000_000, false) == (0.0, 0.0)
+    assert pen_at(1_200_000_000, true) == (0.0, 1.0)
+    assert pen_at(60_000_000_000, false) == (0.0, 1.0)
+    let (from, to) = pen_at(1_870_000_000, true)
+    assert from > 0.0 && from < 1.0 && to == 1.0
+    // The next round starts at once, without the wait of the first.
+    assert pen_at(2_330_000_000, true).1 > 0.0
+}
+
+test "a written mark is drawn in before it is written again" {
+    // Still being written: it goes on.
+    assert pen_onward(1_000, 500_000_000) == 1_000
+    let now: u64 = 9_000_000_000
+    let at = now - pen_onward(1_000, now)
+    assert pen_at(at, true) == (0.0, 1.0)
+    assert pen_at(at + 300_000_000, true).0 > 0.0
+    // A clock that has only just started.
+    assert pen_onward(0, 1_200_000_000) == 0
+}
+
+test "the pen writes where a page is awaited, and once on a start page" {
+    let (s, _) = with_tabs(1)
+    assert s.pen_for() == .Again
+    let i = s.focused_ix() ?? 0
+    // Loaded while nobody looked, so there is no picture yet: written once, then it rests.
+    s.tabs[i].loading = false
+    assert s.pen_for() == .Once
+    s.tabs[i].img = some_picture()
+    assert s.pen_for() == .No
+    send(mut s, .CloseThis)
+    assert s.pen_for() == .Once
+}
+
+priv fn pressed(move kind: ui.InputKind, mods: ui.Mods) -> ui.InputEvent {
+    ui.InputEvent { kind, x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, mods, time_ns: 0 }
+}
+
+test "a page gets what is typed, the window its chords" {
+    assert page_wants(pressed(.Text { text: "2" }, ui.Mods {})) && page_wants(pressed(.Text { text: "A" }, ui.Mods { shift: true }))
+    assert !page_wants(pressed(.Text { text: "2" }, ui.Mods { opt: true }))
+    assert !page_wants(pressed(.Key { key: .Left, repeat: false }, ui.Mods { opt: true }))
+    assert page_wants(pressed(.Key { key: .Down, repeat: false }, ui.Mods { opt: true })) && page_wants(pressed(.Key { key: .F { n: 4 }, repeat: false }, ui.Mods {}))
+    assert !page_wants(pressed(.Key { key: .F { n: 5 }, repeat: false }, ui.Mods {})) && !page_wants(pressed(.Key { key: .F { n: 4 }, repeat: false }, ui.Mods { opt: true }))
+    assert page_wants(pressed(.Key { key: .Char { ch: 'c' }, repeat: false }, ui.Mods { cmd: true }))
+    assert !page_wants(pressed(.Key { key: .Char { ch: 'c' }, repeat: false }, ui.Mods { cmd: true, shift: true }))
+    assert !page_wants(pressed(.Key { key: .Char { ch: 't' }, repeat: false }, ui.Mods { cmd: true }))
+}
+
+priv fn some_picture() -> ui.ImageId { match ui.ExternalSlot.new(1) { .Some(x) => ui.ImageId.external(x), .None => ui.ImageId.none() } }
+
+priv fn said(s: St, k: u64) -> Cmd { match s.orders[k] { .Say { cmd, .. } => cmd.clone(), _ => Cmd {} } }
+
+test "stopping and loading again are two things" {
+    let (s, _ids) = with_tabs(1)
+    let i = s.focused_ix() ?? 0
+    s.orders.clear()
+    send(mut s, .Stop)
+    assert said(s, 0).op == "stop"
+    // Nothing has come yet, so there is no document to load again, only an address.
+    send(mut s, .Reload)
+    assert said(s, 1).op == "go" && said(s, 1).url == "https://site0.com/"
+    s.tabs[i].loading = false
+    s.tabs[i].img = some_picture()
+    send(mut s, .Reload)
+    assert said(s, 2).op == "reload"
+}
+
+test "an address is loaded in the tab it was edited in, whatever is on show by then" {
+    let (s, ids) = with_tabs(2)
+    send(mut s, .Pick { id: ids[0] })
+    send(mut s, .BarOpen { edit: true })
+    s.bar.field.set("other.com")
+    s.bar.hits = bar_hits(s)
+    s.show(ids[1])
+    s.orders.clear()
+    send(mut s, .BarGo)
+    assert s.tabs[s.find(ids[1]) ?? 0].url == "https://site1.com/"
+    assert s.tabs[s.find(ids[0]) ?? 0].url == "https://other.com"
+    // Gone meanwhile: a new one.
+    send(mut s, .Pick { id: ids[0] })
+    send(mut s, .BarOpen { edit: true })
+    s.bar.field.set("third.com")
+    s.bar.hits = bar_hits(s)
+    s.close(ids[0])
+    let n = s.tabs.len()
+    send(mut s, .BarGo)
+    assert s.tabs.len() == n + 1
+}
+
+test "another site doesn't keep the last one's look" {
+    let (s, _ids) = with_tabs(1)
+    let i = s.focused_ix() ?? 0
+    s.tabs[i].icon = some_picture()
+    s.tabs[i].icon_look = IconLook { tint: 0xff6600 }
+    s.tabs[i].seek = false
+    send(mut s, .BarOpen { edit: true })
+    s.bar.field.set("site0.com/other")
+    s.bar.hits = bar_hits(s)
+    send(mut s, .BarGo)
+    assert !s.tabs[i].icon.is_none()
+    send(mut s, .BarOpen { edit: true })
+    s.bar.field.set("plain.org")
+    s.bar.hits = bar_hits(s)
+    send(mut s, .BarGo)
+    assert s.tabs[i].icon.is_none() && s.tabs[i].icon_look.tint == NO_TINT && s.tabs[i].seek && s.spent.len() == 1
+}
+
+test "from the start page Ctrl+Tab leads to the first tab, and back to the last" {
+    let (s, ids) = with_tabs(3)
+    s.spaces[0].at = 0
+    send(mut s, .Step { by: 1 })
+    assert s.focused() == s.walk()[0]
+    s.spaces[0].at = 0
+    send(mut s, .Step { by: -1 })
+    assert s.focused() == ids[2]
+}
+
+test "a tab already beside has nowhere to land" {
+    let (s, ids) = with_tabs(3)
+    let far = s.side_w + 300.0
+    assert s.lands(ids[0], far) && !s.lands(ids[0], s.side_w) && !s.lands(ids[2], far)
+    send(mut s, .Split { id: ids[0] })
+    assert !s.lands(ids[0], far) && s.lands(ids[1], far)
+}
+
+test "a tab takes its menu with it, and the keyboard finds the page again" {
+    let (s, ids) = with_tabs(2)
+    send(mut s, .Menu { x: 10.0, y: 10.0, tab: ids[1] })
+    hear(mut s, ids[1], Note { op: "close" })
+    assert s.menu is .None && s.refocus
+    send(mut s, .Tick)
+    assert !s.refocus
+}
+
+test "only what is kept calls for saving" {
+    let (s, ids) = with_tabs(1)
+    s.changed = false
+    send(mut s, .Tick)
+    send(mut s, .Hint { id: ids[0], y: 0.0 })
+    hear(mut s, ids[0], Note { op: "hover", url: "https://a.b/" })
+    assert !s.changed
+    hear(mut s, ids[0], Note { op: "state", url: "https://site0.com/", title: "One" })
+    assert s.changed
+    s.changed = false
+    send(mut s, .Pin { id: ids[0] })
+    assert s.changed
+}
+
+test "the bar offers no more than there is room for" {
+    let (s, _ids) = with_tabs(1)
+    assert s.bar_most() == 7
+    s.win.h = 420.0
+    let most = s.bar_most()
+    assert most >= 5 && s.bar_top() + BAR_H + most.to_f32() * HIT_H + 11.0 <= 420.0
+    send(mut s, .BarOpen { edit: false })
+    assert s.bar.hits.len() <= most
+}
+
+test "a text cursor blinks for a while and then rests" {
+    let (s, ids) = with_tabs(1)
+    s.now = 5_000_000_000
+    assert s.blink_due() == 0
+    hear(mut s, ids[0], Note { op: "caret", on: true, h: 16.0 })
+    assert s.blink_due() == 0
+    s.win.focused = true
+    assert s.blink_due() == s.now + BLINK_NS
+    s.now += BLINK_NS
+    assert s.blink_due() == s.now + BLINK_NS
+    s.now += 60_000_000_000
+    assert s.blink_due() == 0
+}
+
+test "changing space lets go of the divider" {
+    let (s, _ids) = with_tabs(2)
+    s.resizing = true
+    send(mut s, .ToSpace { at: 1 })
+    assert !s.resizing
+}
+
+priv fn key(k: ui.KeyIn, mods: ui.Mods = ui.Mods {}) -> ui.InputEvent {
+    ui.InputEvent { kind: .Key { key: k, repeat: false }, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 10.0, 10.0), mods, time_ns: 0 }
+}
+
+/// The last thing `tab` was told with this `op`.
+priv fn told(s: St, tab: u64, op: str) -> Option<Cmd> {
+    let last: Option<Cmd> = .None
+    for o in s.orders { if o is .Say { tab: t, cmd } && t == tab && cmd.op == op { last = .Some(cmd.clone()) } }
+    last
+}
+
+priv fn asked(kind: str, seq: u32) -> Note { Note { op: "ask", kind: kind.clone(), seq, text: "Really?", title: "Home", url: "https://site0.com/a" } }
+
+test "a page's question is answered with Enter, Escape or a click, once" {
+    let (s, ids) = with_tabs(1)
+    let id = ids[0]
+    s.now = 1_000_000_000
+    hear(mut s, id, asked("confirm", 1))
+    assert s.asking(id)
+    assert s.refocus
+    // What was typed for the page is no answer.
+    send(mut s, .Page { id, ev: key(.Enter) })
+    assert s.asking(id)
+    s.now += HASTE_NS
+    send(mut s, .Page { id, ev: key(.Enter) })
+    assert !s.asking(id)
+    assert told(s, id, "answer") is .Some(c) && c.on && c.seq == 1
+    assert told(s, id, "key") is .None
+    hear(mut s, id, asked("confirm", 2))
+    s.now += HASTE_NS
+    send(mut s, .Page { id, ev: key(.Escape) })
+    assert told(s, id, "answer") is .Some(c) && !c.on && c.seq == 2
+    // To the other answer and back.
+    hear(mut s, id, asked("confirm", 3))
+    s.now += HASTE_NS
+    send(mut s, .Page { id, ev: key(.Tab) })
+    send(mut s, .Page { id, ev: key(.Enter) })
+    assert told(s, id, "answer") is .Some(c) && !c.on && c.seq == 3
+    hear(mut s, id, asked("alert", 4))
+    send(mut s, .Answer { id, how: .Yes })
+    let n = s.orders.len()
+    send(mut s, .Answer { id, how: .Yes })
+    assert s.orders.len() == n
+}
+
+test "a key held down answers nothing" {
+    let (s, ids) = with_tabs(1)
+    hear(mut s, ids[0], asked("confirm", 1))
+    s.now += HASTE_NS * 2
+    send(mut s, .Page { id: ids[0], ev: ui.InputEvent { kind: .Key { key: .Enter, repeat: true }, ..key(.Enter) } })
+    assert s.asking(ids[0])
+}
+
+test "a prompt gives back what stands in its field" {
+    let (s, ids) = with_tabs(1)
+    let id = ids[0]
+    hear(mut s, id, asked("prompt", 7))
+    let i = s.find(id) ?? 0
+    assert s.tabs[i].ask.field.value == "Home"
+    s.tabs[i].ask.field.set("Garden")
+    s.now += HASTE_NS
+    send(mut s, .AskKey { id, yes: true })
+    assert told(s, id, "answer") is .Some(c) && c.on && c.text == "Garden"
+    // Cancel says nothing of what was typed.
+    hear(mut s, id, asked("prompt", 8))
+    send(mut s, .Answer { id, how: .No })
+    assert told(s, id, "answer") is .Some(c) && !c.on && c.text == ""
+}
+
+test "a page that asks again can be silenced" {
+    let (s, ids) = with_tabs(1)
+    let id = ids[0]
+    hear(mut s, id, Note { on: true, ..asked("alert", 1) })
+    s.now += HASTE_NS
+    // Escape and Enter still mean what they do elsewhere.
+    send(mut s, .Page { id, ev: key(.Escape) })
+    assert told(s, id, "answer") is .Some(c) && !c.hush
+    hear(mut s, id, Note { on: true, ..asked("alert", 2) })
+    send(mut s, .Answer { id, how: .Hush })
+    assert told(s, id, "answer") is .Some(c) && c.hush && !c.on
+}
+
+test "going on, or the page itself, ends a question" {
+    let (s, ids) = with_tabs(2)
+    let id = ids[1]
+    hear(mut s, id, asked("confirm", 1))
+    send(mut s, .Reload)
+    assert !s.asking(id)
+    assert told(s, id, "answer") is .None
+    hear(mut s, id, asked("confirm", 2))
+    hear(mut s, id, Note { op: "ask", seq: 1 })
+    assert s.asking(id)
+    hear(mut s, id, Note { op: "ask", seq: 2 })
+    assert !s.asking(id)
+    // One in a tab behind waits there, and takes nothing from the page on show.
+    s.refocus = false
+    hear(mut s, ids[0], asked("alert", 1))
+    assert s.asking(ids[0])
+    assert !s.refocus
+    send(mut s, .Page { id, ev: key(.Enter) })
+    assert s.asking(ids[0])
+    assert told(s, id, "key") is .Some(_)
+}
+
+test "a question of an unknown kind is answered No" {
+    let (s, ids) = with_tabs(1)
+    hear(mut s, ids[0], asked("riddle", 3))
+    assert !s.asking(ids[0])
+    assert told(s, ids[0], "answer") is .Some(c) && !c.on && c.seq == 3
+}
+
+test "a frame that asks is named" {
+    let (s, ids) = with_tabs(1)
+    let i = s.find(ids[0]) ?? 0
+    hear(mut s, ids[0], asked("confirm", 1))
+    assert s.tabs[i].ask.guest == ""
+    hear(mut s, ids[0], Note { url: "https://ads.else.where/x", at: 1, ..asked("confirm", 2) })
+    assert s.tabs[i].ask.guest == "ads.else.where"
+    assert s.tabs[i].ask.site == "site0.com"
+    // A page that asks before it says that it is there.
+    hear(mut s, ids[0], Note { url: "https://new.place/", ..asked("confirm", 3) })
+    assert s.tabs[i].ask.guest == ""
+    assert s.tabs[i].ask.site == "new.place"
+}
+
+/// Colours in two groups, the last of them not to be had; the second is chosen.
+priv fn colours(seq: u32) -> Note {
+    Note { op: "choices", on: true, seq, at: 2, x: 100.0, y: 200.0, w: 160.0, h: 30.0, text: "#Plain\n Black\n White\n-Grey\n=\n Émeraude\n Blue\n Bronze" }
+}
+
+priv fn with_choice(note: Note) -> (St, u64) {
+    let (s, ids) = with_tabs(1)
+    s.now = 1_000_000_000
+    let i = s.find(ids[0]) ?? 0
+    s.tabs[i].touched = s.now
+    hear(mut s, ids[0], note)
+    (s, ids[0])
+}
+
+test "the menu of a field: keys go by what can be chosen" {
+    let (s, id) = with_choice(colours(1))
+    assert s.choosing(id)
+    assert s.choice.rows.len() == 8
+    assert s.choice.pick == .Some(2)
+    send(mut s, .Page { id, ev: key(.Down) })
+    assert s.choice.pick == .Some(5)
+    send(mut s, .Page { id, ev: key(.End) })
+    assert s.choice.pick == .Some(7)
+    send(mut s, .Page { id, ev: key(.Down) })
+    assert s.choice.pick == .Some(7)
+    send(mut s, .Page { id, ev: key(.Home) })
+    assert s.choice.pick == .Some(1)
+    send(mut s, .Page { id, ev: key(.Up) })
+    assert s.choice.pick == .Some(1)
+    assert told(s, id, "pick") is .None
+    send(mut s, .Page { id, ev: key(.Enter) })
+    assert !s.choosing(id)
+    assert told(s, id, "pick") is .Some(c) && c.at == 1 && c.seq == 1
+    assert told(s, id, "key") is .None
+}
+
+priv fn type_in(mut s: St, id: u64, text: str) { send(mut s, .Page { id, ev: ui.InputEvent { kind: .Text { text: text.clone() }, ..key(.Enter) } }) }
+
+test "the menu of a field: letters" {
+    let (s, id) = with_choice(colours(1))
+    type_in(mut s, id, "b")
+    assert s.choice.pick == .Some(6)
+    type_in(mut s, id, "b")
+    assert s.choice.pick == .Some(7)
+    type_in(mut s, id, "b")
+    assert s.choice.pick == .Some(1)
+    s.now += 2_000_000_000
+    type_in(mut s, id, "b")
+    type_in(mut s, id, "r")
+    assert s.choice.pick == .Some(7)
+    s.now += 2_000_000_000
+    type_in(mut s, id, "é")
+    assert s.choice.pick == .Some(5)
+    // What can't be chosen isn't found.
+    s.now += 2_000_000_000
+    type_in(mut s, id, "g")
+    assert s.choice.pick == .Some(5)
+}
+
+test "the menu of a field closes with Escape, on a click elsewhere, and with its tab" {
+    let (s, id) = with_choice(colours(1))
+    send(mut s, .Page { id, ev: key(.Escape) })
+    assert !s.choosing(id)
+    assert told(s, id, "pick") is .Some(c) && c.at == -1
+    // What the page says of it now is late.
+    hear(mut s, id, colours(1))
+    assert !s.choosing(id)
+    hear(mut s, id, colours(2))
+    assert s.choosing(id)
+    let all = ui.Rect.new(0.0, 0.0, s.win.w, s.win.h)
+    send(mut s, .Choice { ev: ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: 5.0, y: 5.0, rect: all, ..key(.Enter) } })
+    assert !s.choosing(id)
+    hear(mut s, id, colours(3))
+    s.open_url("https://else.where/", false)
+    s.settle()
+    assert !s.choosing(id)
+    assert told(s, id, "pick") is .Some(c) && c.seq == 3 && c.at == -1
+    // Nobody looks: nothing opens.
+    hear(mut s, id, colours(4))
+    assert !s.choosing(id)
+    assert told(s, id, "pick") is .Some(c) && c.seq == 4 && c.at == -1
+}
+
+test "a menu nobody asked for stays shut" {
+    let (s, ids) = with_tabs(1)
+    s.now = 9_000_000_000
+    hear(mut s, ids[0], colours(1))
+    assert !s.choosing(ids[0])
+}
+
+test "the menu of a field is under it, or above where there is more room, and always in the window" {
+    let (s, id) = with_choice(colours(1))
+    let card = s.card(id)
+    let p = s.choice_place()
+    assert !p.up
+    assert p.r.y >= card.y + 230.0
+    assert p.r.x == card.x + 100.0
+    assert p.r.w >= 160.0
+    hear(mut s, id, Note { y: card.h - 40.0, ..colours(2) })
+    let low = s.choice_place()
+    assert low.up
+    assert low.r.y + low.r.h <= card.y + card.h - 40.0
+    hear(mut s, id, Note { x: card.w - 60.0, ..colours(3) })
+    let side = s.choice_place()
+    assert side.r.x + side.r.w <= s.win.w
+    s.win.h = 100.0
+    let tight = s.choice_place()
+    assert tight.r.y >= 0.0
+}
+
+test "a long menu opens at what is chosen, and only its rows can be hit" {
+    let text = ""
+    for i in 0..300u64 { text.push(if i == 0 { " Row 0" } else { "\n Row $i" }) }
+    let (s, id) = with_choice(Note { text, at: 250, ..colours(1) })
+    let r = s.choice_place().r
+    let at = s.choice.tops[250] - s.choice.top
+    assert at > 0.0
+    assert at < r.h
+    assert s.choice_at(r.x + 20.0, r.y + at + 4.0) == .Some(250)
+    assert s.choice_at(r.x - 1.0, r.y + at + 4.0) == .None
+    assert s.choice_at(r.x + 20.0, r.y + r.h) == .None
+    // The wheel goes no further than the ends.
+    send(mut s, .Choice { ev: ui.InputEvent { kind: .Wheel { dx: 0.0, dy: 1e6, precise: true }, x: r.x + 20.0, y: r.y + 40.0, rect: ui.Rect.new(0.0, 0.0, s.win.w, s.win.h), ..key(.Enter) } })
+    assert s.choosing(id)
+    assert s.choice_at(r.x + 20.0, r.y + r.h - 10.0) == .Some(299)
+    send(mut s, .Page { id, ev: key(.Home) })
+    assert s.choice.top == 0.0
+}
+
+/// The pointer at a point of the window, as the card that has it caught hears of it.
+priv fn point(card: ui.Rect, move kind: ui.InputKind, x: f32, y: f32) -> ui.InputEvent { ui.InputEvent { kind, x: x - card.x, y: y - card.y, rect: card, ..key(.Enter) } }
+
+test "press, pull and let go chooses" {
+    let (s, id) = with_choice(colours(1))
+    let card = s.card(id)
+    s.held = 1
+    s.choice.held = true
+    let r = s.choice_place().r
+    send(mut s, .Page { id, ev: point(card, .Move, card.x + 110.0, card.y + 210.0) })
+    assert told(s, id, "move") is .None
+    // Up on the field leaves it open.
+    send(mut s, .Page { id, ev: point(card, .Up { button: .Left }, card.x + 110.0, card.y + 210.0) })
+    assert s.choosing(id)
+    s.held = 1
+    s.choice.held = true
+    let y = r.y + s.choice.tops[6] + 5.0
+    send(mut s, .Page { id, ev: point(card, .Move, r.x + 30.0, y) })
+    send(mut s, .Page { id, ev: point(card, .Up { button: .Left }, r.x + 30.0, y) })
+    assert told(s, id, "pick") is .Some(c) && c.at == 6
+    assert told(s, id, "up") is .Some(c) && c.x == 180.0 && c.y == 215.0
+    assert s.held == 0
+}
+
+test "a question takes the place of a menu" {
+    let (s, id) = with_choice(colours(1))
+    hear(mut s, id, asked("alert", 1))
+    assert !s.choosing(id)
+    assert s.asking(id)
+    hear(mut s, id, colours(2))
+    assert !s.choosing(id)
+}
+
+// The shelf and what moves: places, dragging, turning the list, and what is still on show while it goes.
+
+/// Take a tab at the middle of its place, and hold it at a point of the window.
+priv fn hold(mut s: St, id: u64, x: f32, y: f32) {
+    send(mut s, .TabDrag { id, ev: drag(.Start, 100.0, 300.0, 0.0, 300.0 - ROW_H * 0.5) })
+    send(mut s, .TabDrag { id, ev: drag(.Move, x, y, y - 300.0, 300.0 - ROW_H * 0.5) })
+}
+
+priv fn drop_at(mut s: St, id: u64, x: f32, y: f32) { send(mut s, .TabDrag { id, ev: drag(.End, x, y, y - 300.0, 0.0) }) }
+
+test "a tab goes to the place it is told among pins and rows" {
+    let (s, ids) = with_tabs(3)
+    let pins = s.pin_ids(1)
+    s.place(ids[2], true, 1)
+    assert s.pin_ids(1) == [pins[0], ids[2], pins[1], pins[2], pins[3]]
+    assert s.row_ids(1) == [ids[0], ids[1]]
+    s.place(ids[2], true, 4)
+    assert s.pin_ids(1) == [pins[0], pins[1], pins[2], pins[3], ids[2]]
+    s.place(pins[0], false, 9)
+    assert s.row_ids(1) == [ids[0], ids[1], pins[0]]
+}
+
+test "a row dragged among the pins becomes one there, and a pin dragged out a row" {
+    let (s, ids) = with_tabs(3)
+    let pins = s.pin_ids(1)
+    // Over the second tile of four.
+    let y = shelf_y() + TILE_H * 0.5
+    hold(mut s, ids[0], 8.0 + 60.0, y)
+    assert s.pin_ids(1) == [pins[0], ids[0], pins[1], pins[2], pins[3]]
+    // On to the last place, and past it.
+    send(mut s, .TabDrag { id: ids[0], ev: drag(.Move, 200.0, y + TILE_H + TILE_GAP, 0.0, 0.0) })
+    assert s.pin_ids(1) == [pins[0], pins[1], pins[2], pins[3], ids[0]]
+    drop_at(mut s, ids[0], 200.0, y + TILE_H + TILE_GAP)
+    assert s.tabs[s.find(ids[0]) ?? 0].pinned && s.drag is .None
+    // A little below the tiles it is still a pin; well among the rows it isn't.
+    let low = shelf_y() + pins_h(5)
+    hold(mut s, pins[0], 100.0, low + 10.0)
+    assert s.tabs[s.find(pins[0]) ?? 0].pinned
+    send(mut s, .TabDrag { id: pins[0], ev: drag(.Move, 100.0, shelf_y() + pins_h(4) + BETWEEN + (ROW_H + ROW_GAP) * 1.5, 0.0, 0.0) })
+    assert s.row_ids(1) == [ids[1], pins[0], ids[2]]
+    assert s.pin_ids(1).len() == 4
+}
+
+test "a tab dropped on the page stays there while it fades, and the sidebar that looked in goes" {
+    let (s, ids) = with_tabs(2)
+    send(mut s, .Side)
+    send(mut s, .Peek { on: true })
+    hold(mut s, ids[0], 800.0, 400.0)
+    assert s.peek
+    drop_at(mut s, ids[0], 800.0, 400.0)
+    assert s.spaces[0].beside == ids[0]
+    assert s.tabs[s.find(ids[0]) ?? 0].hand is .Some(d) && d.landed && d.x == 800.0
+    assert !s.peek
+    // Dropped in the sidebar it goes home, and the sidebar stays.
+    send(mut s, .Peek { on: true })
+    hold(mut s, ids[1], 100.0, 320.0)
+    drop_at(mut s, ids[1], 100.0, 320.0)
+    assert s.peek
+    assert s.tabs[s.find(ids[1]) ?? 0].hand is .Some(d) && !d.landed
+}
+
+test "the sidebar that looks in stays where it is when it is told to" {
+    let (s, _) = with_tabs(1)
+    send(mut s, .Side)
+    assert !s.side_on && !s.docks
+    send(mut s, .Side)
+    assert s.side_on && !s.docks
+    send(mut s, .Side)
+    send(mut s, .Peek { on: true })
+    send(mut s, .Side)
+    assert s.side_on && s.docks && !s.peek
+    send(mut s, .Side)
+    assert !s.docks
+}
+
+test "the list turns to the tab on show and no further than its ends" {
+    let (s, ids) = with_tabs(40)
+    let most = s.list_most(1)
+    assert most > 0.0
+    // The last one opened is on show, down at the end.
+    assert s.spaces[0].top == 0.0
+    s.settle()
+    assert s.spaces[0].top == most
+    send(mut s, .Pick { id: ids[0] })
+    assert s.spaces[0].top == 0.0
+    // A wheel turns it away from there, and it stays so.
+    send(mut s, .Roll { dy: 1e6, how: .Finger })
+    assert s.spaces[0].top == most
+    s.settle()
+    assert s.spaces[0].top == most
+    send(mut s, .Roll { dy: -3.0, how: .Wheel })
+    assert s.spaces[0].top < most
+    // One that can be seen turns nothing.
+    let was = s.spaces[0].top
+    send(mut s, .Pick { id: ids[34] })
+    assert s.spaces[0].top == was
+    // With fewer rows there is less to turn.
+    for i in 0..38u64 { s.close(ids[i]) }
+    s.settle()
+    assert s.spaces[0].top == 0.0
+}
+
+test "a row held at the end of the list turns it" {
+    let (s, ids) = with_tabs(40)
+    send(mut s, .Pick { id: ids[0] })
+    s.now = 1_000_000_000
+    let low = shelf_y() + pins_h(4) + BETWEEN + s.list_h(1)
+    hold(mut s, ids[1], 100.0, low - 100.0)
+    assert s.hauls() == 0.0
+    send(mut s, .TabDrag { id: ids[1], ev: drag(.Move, 100.0, low, 1.0, 0.0) })
+    assert s.hauls() == 1.0
+    let was = s.row_ids(1).find_index({ x => x == ids[1] }) ?? 0
+    for i in 0..20u64 { let before = s.now; s.now += FRAME; s.haul(before) }
+    assert s.spaces[0].top > 100.0
+    assert (s.row_ids(1).find_index({ x => x == ids[1] }) ?? 0) > was
+    // There is nothing more at the end, and none of it over the page.
+    s.roll(1e6, .Finger)
+    assert s.hauls() == 0.0
+    s.roll(-50.0, .Finger)
+    send(mut s, .TabDrag { id: ids[1], ev: drag(.Move, 700.0, low, 1.0, 0.0) })
+    assert s.hauls() == 0.0
+}
+
+test "the light in the address rises for each load of its own" {
+    let (s, ids) = with_tabs(1)
+    let id = ids[0]
+    let load = Note { op: "state", url: "https://site0.com/", loading: true, progress: 0.4 }
+    hear(mut s, id, load)
+    s.follow()
+    let at = s.tide_at
+    assert s.tide.on && s.tide.level == 0.4
+    hear(mut s, id, Note { progress: 0.7, ..load.clone() })
+    s.follow()
+    assert s.tide.level == 0.7 && s.tide_at == at
+    // It goes to the end before it goes.
+    hear(mut s, id, Note { op: "state", url: "https://site0.com/" })
+    s.follow()
+    assert !s.tide.on && s.tide.level == 1.0
+    // The next one starts at the beginning in the other place, and never runs back.
+    hear(mut s, id, Note { progress: 0.1, ..load.clone() })
+    s.follow()
+    assert s.tide.on && s.tide_at != at && s.tide.level == 0.1
+    assert s.ebb.level == 1.0 && !s.ebb.on
+    // Another tab that loads has its own.
+    s.open_url("https://other.org/", false)
+    s.follow()
+    assert s.tide_at == at && s.tide.tab == s.focused()
+}
+
+test "the preview passes from row to row without a wait" {
+    let (s, ids) = with_tabs(3)
+    for i in 0..2u64 { let k = s.find(ids[i]) ?? 0; s.tabs[k].thumb = ui.ImageId { raw: 7 }; s.tabs[k].thumb_w = 100.0; s.tabs[k].thumb_h = 60.0 }
+    s.now = 5_000_000_000
+    send(mut s, .Hint { id: ids[0], y: 200.0 })
+    s.look()
+    assert !s.hint_due() && s.hint_was == 0
+    s.now += HINT_NS
+    s.look()
+    assert s.hint_due() && s.hint_was == ids[0]
+    // Between two rows the pointer is on none for a moment.
+    send(mut s, .Hint { id: 0, y: 0.0 })
+    assert s.hint_stays > s.now
+    s.now += FRAME
+    send(mut s, .Hint { id: ids[1], y: 238.0 })
+    assert s.hint_due() && s.hint_was == ids[1] && s.hint_before == ids[0]
+    // After a while away it waits again.
+    send(mut s, .Hint { id: 0, y: 0.0 })
+    s.now += 1_000_000_000
+    send(mut s, .Hint { id: ids[0], y: 200.0 })
+    assert !s.hint_due()
+    assert s.hint_stays < s.now
+}
+
+test "a menu keeps its rows while it fades" {
+    let (s, ids) = with_tabs(2)
+    send(mut s, .Menu { x: 40.0, y: 300.0, tab: ids[0] })
+    let n = s.menu_rows.len()
+    assert n > 0
+    send(mut s, .Close { id: ids[0] })
+    assert s.menu is .None
+    assert s.menu_was is .Some(m) && m.tab == ids[0]
+    assert s.menu_rows.len() == n
+}
+
+test "a tab opened later comes in, those of the first moment are there" {
+    let (s, ids) = with_tabs(1)
+    assert !s.tabs[s.find(ids[0]) ?? 0].fresh
+    s.now = 1_000_000
+    s.open_url("https://new.org/", false)
+    let i = s.focused_ix() ?? 0
+    assert s.tabs[i].fresh
+    assert s.let_in()
+    assert !s.tabs[i].fresh && !s.let_in()
+}
+
+test "what went wrong is said until it is gone from sight" {
+    let (s, ids) = with_tabs(1)
+    hear(mut s, ids[0], Note { op: "state", url: "https://site0.com/", error: "No such host" })
+    s.follow()
+    hear(mut s, ids[0], Note { op: "state", url: "https://site0.com/", loading: true })
+    s.follow()
+    let t = s.tabs[s.find(ids[0]) ?? 0]
+    assert t.error == "" && t.woe == "No such host"
+}
+
+/// A picture `w` wide with a pattern of 40 points at `at`.
+priv fn painted(w: u64, h: u64, at: u64) -> Vec<u8> {
+    let px: Vec<u8> = []
+    for y in 0..h { for x in 0..w {
+        let c: u8 = if x >= at && x < at + 40 && (x - at) * (x - at + 3) % 7 < 3 { 20 } else { 250 }
+        px.push(c); px.push(c); px.push(c); px.push(255)
+    } }
+    px
+}
+
+test "a page that keeps its content in the middle is told from one that keeps it at the left" {
+    let (narrow, wide) = (lines_of(painted(100, 80, 30), 100, 80), lines_of(painted(160, 80, 60), 160, 80))
+    assert keeps_middle(narrow, 100, wide, 160) == .Some(true)
+    assert keeps_middle(wide, 160, narrow, 100) == .Some(true)
+    let left = lines_of(painted(160, 80, 30), 160, 80)
+    assert keeps_middle(narrow, 100, left, 160) == .Some(false)
+    // Nothing to tell by.
+    let none: Vec<u8> = []
+    assert keeps_middle(none, 0, wide, 160) is .None
+    assert keeps_middle(narrow, 100, narrow, 100) is .None
+    assert keeps_middle(lines_of(painted(100, 80, 200), 100, 80), 100, lines_of(painted(160, 80, 200), 160, 80), 160) is .None
+}
+
+test "the picture of such a page hangs in the middle of a card of another width" {
+    let t = Tab { id: 1, space: 1, url: "", iw: 1000.0, middle: true }
+    assert t.lean(800.0, 1.0) == -100.0
+    assert t.lean(600.0, 2.0) == 50.0
+    assert t.lean(1000.4, 1.0) == 0.0
+    t.middle = false
+    assert t.lean(800.0, 1.0) == 0.0
+}
+
+// Find in page, the menus of a page and of a space, and closing what has something unsaved.
+
+/// Typed where all there is is selected.
+priv fn typed(text: str) -> ui.FieldChange {
+    let all = ui.TextField {}
+    all.set("a text longer than any here")
+    all.select_all()
+    ui.FieldChange { operation: .Type, selection: all.selection, text: text.clone() }
+}
+
+test "find in page goes on, back and away" {
+    let (s, ids) = with_tabs(2)
+    let id = ids[1]
+    send(mut s, .FindOpen)
+    let i = s.find(id) ?? 0
+    assert s.tabs[i].find.open && !s.tabs[s.find(ids[0]) ?? 0].find.open
+    // Nothing to look for yet.
+    send(mut s, .FindStep { by: 1 })
+    assert s.tabs[i].find.words() == ""
+    send(mut s, .FindEdit { id, change: typed("blood") })
+    assert told(s, id, "find") is .Some(c) && c.text == "blood" && !c.on
+    hear(mut s, id, Note { op: "found", at: 3, seq: 17 })
+    assert s.tabs[i].find.words() == "3 of 17"
+    let n = s.orders.len()
+    send(mut s, .FindStep { by: -1 })
+    assert told(s, id, "find") is .Some(c) && c.text == "blood" && c.on
+    assert s.orders.len() == n + 1
+    hear(mut s, id, Note { op: "found", at: 0, seq: 0 })
+    assert s.tabs[i].find.words() == "No matches"
+    send(mut s, .FindShut)
+    assert !s.tabs[i].find.open
+    assert told(s, id, "find") is .Some(c) && c.text == ""
+    // What comes late says nothing any more, and the text is still there the next time.
+    hear(mut s, id, Note { op: "found", at: 1, seq: 9 })
+    assert s.tabs[i].find.words() == "No matches"
+    send(mut s, .FindOpen)
+    assert told(s, id, "find") is .Some(c) && c.text == "blood"
+    // Escape in the page ends it too, and only the next one is for the page.
+    send(mut s, .Page { id, ev: key(.Escape) })
+    assert !s.tabs[i].find.open && told(s, id, "key") is .None
+    send(mut s, .Page { id, ev: key(.Escape) })
+    assert told(s, id, "key") is .Some(c) && c.key == "Escape"
+}
+
+test "what was looked for goes with its page" {
+    let (s, ids) = with_tabs(1)
+    let id = ids[0]
+    hear(mut s, id, Note { op: "state", url: "https://site0.com/", title: "Zero" })
+    send(mut s, .FindOpen)
+    send(mut s, .FindEdit { id, change: typed("zero") })
+    hear(mut s, id, Note { op: "state", url: "https://site0.com/", title: "Zero, again" })
+    assert s.tabs[s.find(id) ?? 0].find.open
+    hear(mut s, id, Note { op: "state", url: "https://site0.com/", loading: true })
+    assert !s.tabs[s.find(id) ?? 0].find.open
+    // There is nothing to look through where nothing is on show.
+    send(mut s, .Close { id })
+    send(mut s, .FindOpen)
+    assert s.focused_ix() is .None
+}
+
+priv fn right_press(mut s: St, id: u64, mods: ui.Mods = ui.Mods {}) {
+    let card = s.card(id)
+    send(mut s, .Page { id, ev: ui.InputEvent { mods, ..point(card, .Down { button: .Right, clicks: 1 }, card.x + 40.0, card.y + 50.0) } })
+}
+
+test "a page's menu waits for what the page says of it" {
+    let (s, ids) = with_tabs(1)
+    let id = ids[0]
+    s.now = 5_000_000_000
+    right_press(mut s, id)
+    assert s.menu is .None
+    assert told(s, id, "up") is .Some(c) && c.button == 2 && c.seq == 0
+    let .Some(c) = told(s, id, "down") else { assert false; return }
+    assert c.button == 2 && c.seq != 0
+    // Not this press.
+    hear(mut s, id, Note { op: "edit", on: true, at: 1 })
+    assert s.menu is .None && s.tabs[s.find(id) ?? 0].takes
+    hear(mut s, id, Note { op: "hover", cursor: "pointer", url: "https://site0.com/next" })
+    hear(mut s, id, Note { op: "edit", on: true, at: 2, seq: c.seq })
+    assert s.menu is .Some(m) && m.page && m.tab == id && m.link == "https://site0.com/next"
+    assert s.tabs[s.find(id) ?? 0].chosen == 2
+    // The page has a menu of its own.
+    right_press(mut s, id)
+    assert s.menu is .None
+    let again = told(s, id, "down") ?? Cmd {}
+    assert again.seq != c.seq
+    hear(mut s, id, Note { op: "edit", kind: "own", seq: again.seq })
+    s.now += SOON_NS * 2
+    assert !s.menu_due() && s.menu is .None
+    // It is busy.
+    right_press(mut s, id)
+    assert !s.menu_due()
+    s.now += SOON_NS
+    assert s.menu_due() && s.menu is .Some(_)
+    // And with Shift nobody is asked.
+    send(mut s, .MenuShut)
+    let n = s.orders.len()
+    right_press(mut s, id, ui.Mods { shift: true })
+    assert s.menu is .Some(_) && s.orders.len() == n
+}
+
+test "the menu does what the keys do" {
+    let (s, ids) = with_tabs(1)
+    let id = ids[0]
+    s.now = 5_000_000_000
+    s.menu = .Some(Menu { x: 0.0, y: 0.0, tab: id, page: true })
+    send(mut s, .Clip { id, how: .Copy })
+    assert s.menu is .None
+    assert told(s, id, "copy") is .Some(_)
+    assert s.tabs[s.find(id) ?? 0].copied_at == s.now
+    send(mut s, .Clip { id, how: .Cut })
+    assert told(s, id, "cut") is .Some(_)
+    send(mut s, .Clip { id, how: .Paste })
+    assert s.want_paste == id
+}
+
+test "a space gets a name and a colour, and keeps them" {
+    let s = first_state()
+    let id = s.here()
+    send(mut s, .NameSpace { id })
+    assert s.naming is .Some(n) && n.field.value == s.spaces[0].name
+    send(mut s, .NameEdit { change: typed("  Reisen ") })
+    send(mut s, .NameDone { keep: true })
+    assert s.naming is .None && s.spaces[0].name == "Reisen"
+    // Escape leaves it, and nothing is no name.
+    send(mut s, .NameSpace { id })
+    send(mut s, .NameEdit { change: typed("Other") })
+    send(mut s, .NameDone { keep: false })
+    send(mut s, .NameSpace { id })
+    send(mut s, .NameEdit { change: typed(" ") })
+    send(mut s, .NameDone { keep: true })
+    assert s.spaces[0].name == "Reisen"
+    // Doing something else is as good as Enter.
+    send(mut s, .NameSpace { id })
+    send(mut s, .NameEdit { change: typed("Trips") })
+    send(mut s, .Theme)
+    assert s.naming is .None && s.spaces[0].name == "Trips"
+    send(mut s, .HueSpace { id, hue: 165.0 })
+    let r = restored(std.json.decode<Kept>(std.json.encode(s.kept()))?)
+    assert r.spaces[0].name == "Trips" && r.spaces[0].hue == 165.0
+}
+
+test "taking a space away moves its tabs next door" {
+    let (s, ids) = with_tabs(2)
+    let (home, work) = (s.spaces[0].id, s.spaces[1].id)
+    let n = s.tabs.len()
+    send(mut s, .DropSpace { id: home })
+    assert s.spaces.len() == 2 && s.here() == work
+    assert s.tabs.len() == n
+    for t in s.tabs { assert t.space == work }
+    // What was on show still is, and nothing was closed.
+    assert s.focused() == ids[1]
+    for o in s.orders { assert !(o is .Close { .. }) }
+    send(mut s, .Tick)
+    assert s.toast != ""
+    // One that isn't on show goes without a step aside.
+    send(mut s, .DropSpace { id: s.spaces[1].id })
+    assert s.spaces.len() == 1 && s.focused() == ids[1]
+    // The last one stays.
+    send(mut s, .DropSpace { id: work })
+    assert s.spaces.len() == 1
+    // A new one has a name of its own.
+    send(mut s, .NewSpace)
+    assert s.spaces.len() == 2 && s.spaces[1].name != s.spaces[0].name && s.spaces[1].hue != s.spaces[0].hue
+}
+
+test "closing asks a page that someone has worked in" {
+    let (s, ids) = with_tabs(3)
+    s.now = 5_000_000_000
+    let id = ids[2]
+    // Nobody has touched it.
+    send(mut s, .Close { id: ids[0] })
+    assert s.find(ids[0]) is .None
+    type_in(mut s, id, "a")
+    send(mut s, .CloseThis)
+    assert s.find(id) is .Some(_) && told(s, id, "close") is .Some(_)
+    hear(mut s, id, Note { op: "stay", kind: "close" })
+    send(mut s, .Tick)
+    assert s.toast == UNSAVED_CLOSE
+    // It doesn't go by itself after that.
+    s.now += LEAVE_NS * 3
+    assert !s.leave_due() && s.find(id) is .Some(_)
+    // Closing it again means it, and takes the note along.
+    send(mut s, .CloseThis)
+    assert s.find(id) is .None && s.toast == ""
+    // One that has nothing to say goes at once, one that doesn't answer soon after.
+    let last = ids[1]
+    type_in(mut s, last, "a")
+    send(mut s, .Close { id: last })
+    assert s.find(last) is .Some(_) && !s.leave_due()
+    s.now += LEAVE_NS
+    assert s.leave_due() && s.find(last) is .None
+}
+
+test "the note about unsaved changes goes with its tab" {
+    let (s, ids) = with_tabs(2)
+    hear(mut s, ids[1], Note { op: "stay" })
+    send(mut s, .Tick)
+    assert s.toast == UNSAVED
+    send(mut s, .Close { id: ids[1] })
+    assert s.toast == ""
+}
+
+test "a page that changes its colour all the time leaves the window's alone" {
+    let (s, ids) = with_tabs(1)
+    let id = ids[0]
+    let i = s.find(id) ?? 0
+    s.now = 5_000_000_000
+    let last: u32 = 0
+    for k in 0..40u32 {
+        s.now += 100_000_000
+        last = 0x100000 + k * 0x20
+        hear(mut s, id, Note { op: "state", url: "https://site0.com/", tint: last })
+        // The first few come through, as they do while a page is loading.
+        if k < 4 { assert s.tabs[i].tint == last }
+    }
+    assert s.tabs[i].tint != last && !s.tint_due()
+    let held = s.tabs[i].tint
+    s.now += CALM_NS
+    assert s.tint_due() && s.tabs[i].tint == last && last != held
+    // One now and then is followed at once.
+    for k in 0..9u32 {
+        s.now += CALM_NS * 2
+        hear(mut s, id, Note { op: "state", url: "https://site0.com/", tint: k * 7 })
+        assert s.tabs[i].tint == k * 7
+    }
+}
+
+test "an address without end is in the bar only as far as it can be read" {
+    let (s, ids) = with_tabs(1)
+    let long = "https://site0.com/#"
+    for _ in 0..4000u64 { long.push("abcdefgh") }
+    s.tabs[s.find(ids[0]) ?? 0].url = long.clone()
+    let cmds = ui.Cmds.new<Msg>()
+    bar_open(mut s, true, mut cmds)
+    assert s.bar.field.value.len() == MOST_URL
+    // Left as it was it is still all of it.
+    assert s.bar.hits[0] is .Go { url } && url == long
+    s.bar.field.set("https://site0.com/#ab")
+    assert bar_hits(s)[0] is .Go { url } && url == "https://site0.com/#ab"
+}
+
+test "find goes when the address is edited to another page" {
+    let (s, ids) = with_tabs(1)
+    let i = s.find(ids[0]) ?? 0
+    hear(mut s, ids[0], Note { op: "state", url: "https://site0.com/", title: "A" })
+    send(mut s, .FindOpen)
+    assert s.tabs[i].find.open
+    send(mut s, .BarOpen { edit: true })
+    s.bar.field.set("https://other.com/")
+    s.bar.hits = bar_hits(s)
+    send(mut s, .BarGo)
+    hear(mut s, ids[0], Note { op: "state", url: "https://other.com/", loading: true })
+    hear(mut s, ids[0], Note { op: "state", url: "https://other.com/", title: "B" })
+    assert !s.tabs[i].find.open
+}
+
+test "find goes when a link is followed while the page still loads" {
+    let (s, ids) = with_tabs(1)
+    let i = s.find(ids[0]) ?? 0
+    hear(mut s, ids[0], Note { op: "state", url: "https://site0.com/", title: "A", loading: true, progress: 0.8 })
+    send(mut s, .FindOpen)
+    hear(mut s, ids[0], Note { op: "state", url: "https://site0.com/two", loading: true, progress: 0.1 })
+    hear(mut s, ids[0], Note { op: "state", url: "https://site0.com/two", title: "B" })
+    assert !s.tabs[i].find.open
+}
+
+test "another page has no say in the menu of this one" {
+    let (s, ids) = with_tabs(2)
+    let other = s.find(ids[0]) ?? 0
+    s.now = 5_000_000_000
+    s.soon_n = 7
+    s.soon_at = s.now
+    s.soon = .Some(Menu { x: 10.0, y: 10.0, tab: ids[1], page: true })
+    hear_edit(mut s, other, Note { op: "edit", seq: 7, kind: "own" })
+    assert s.soon is .Some(_)
+}
+
+test "the name keeps the keyboard when a page elsewhere closes itself" {
+    let (s, ids) = with_tabs(2)
+    send(mut s, .NameSpace { id: 1 })
+    hear(mut s, ids[0], Note { op: "close" })
+    assert s.naming is .Some(_)
+    assert !s.refocus
+}
+
+test "taking away the split space next door leaves the keyboard" {
+    let (s, ids) = with_tabs(2)
+    send(mut s, .Split { id: ids[0] })
+    assert s.on_beside
+    send(mut s, .DropSpace { id: 3 })
+    assert s.on_beside
+}
+
+test "a waiting menu does not open over the command bar" {
+    let (s, ids) = with_tabs(1)
+    s.now = 5_000_000_000
+    s.soon_at = s.now
+    s.soon_n = 3
+    s.soon = .Some(Menu { x: 10.0, y: 10.0, tab: ids[0], page: true })
+    send(mut s, .BarOpen { edit: false })
+    s.now += 300_000_000
+    let _ = s.menu_due()
+    assert s.menu is .None
+}
+
+test "the tab on show has no preview that could stay when the pointer leaves its row" {
+    let (s, ids) = with_tabs(2)
+    for id in ids { let k = s.find(id) ?? 0; s.tabs[k].thumb = ui.ImageId { raw: 7 }; s.tabs[k].thumb_w = 100.0; s.tabs[k].thumb_h = 60.0 }
+    s.now = 5_000_000_000
+    send(mut s, .Hint { id: s.focused(), y: 200.0 })
+    s.now += HINT_NS * 2
+    s.look()
+    send(mut s, .Hint { id: 0, y: 0.0 })
+    assert s.hint_stays <= s.now && s.hint_next <= s.now
+}
+
+test "the list of a removed space becomes that of its heir" {
+    let (s, ids) = with_tabs(2)
+    let (first, last) = (s.spaces[0].id, s.spaces[2].id)
+    send(mut s, .ToSpace { at: 1 })
+    s.now = 1_000_000
+    s.open_url("https://b.org/", false)
+    let _ = s.let_in()
+    let gone = s.spaces[1]
+    let (key, tab, n) = (gone.key(), gone.at, s.counted)
+    send(mut s, .DropSpace { id: gone.id })
+    assert s.space == 0 && s.spaces[0].id == first && s.spaces[0].key() == key
+    assert s.counted == n + 1
+    // Those that were there already come in, the others are on show and only move.
+    assert s.tabs[s.find(ids[0]) ?? 0].fresh && tab != 0 && !s.tabs[s.find(tab) ?? 0].fresh
+    // One after the space on show changes nothing.
+    send(mut s, .DropSpace { id: last })
+    assert s.counted == n + 1 && s.spaces[0].key() == key
+}
+
+test "the half of a split that stays keeps its place in the tree" {
+    let (s, ids) = with_tabs(3)
+    s.now = 5_000_000_000
+    let left = s.focused()
+    send(mut s, .Split { id: ids[0] })
+    s.settle()
+    let (one, two) = (s.half(false), s.half(true))
+    assert one != two
+    // The right one goes: the left one stays what it is.
+    s.close(ids[0])
+    s.settle()
+    assert s.half(false) == one && !s.parted_left
+    assert s.parted is .Some(t) && t.id == ids[0]
+    // The left one goes, and the other has the place now.
+    send(mut s, .Split { id: ids[1] })
+    s.settle()
+    assert s.parted is .None
+    s.close(left)
+    s.settle()
+    assert s.half(false) == two && s.parted_left && s.focused() == ids[1]
+    assert s.parted is .Some(t) && t.id == left
+    // A tab that has all the room leaves nothing behind.
+    s.parted = .None
+    s.close(ids[1])
+    assert s.parted is .None
+}
+
+test "a find card is remembered for while it fades" {
+    let (s, _ids) = with_tabs(2)
+    let i = s.focused_ix() ?? 0
+    s.tabs[i].find.field.set("needle")
+    s.tabs[i].find.open = true
+    s.settle()
+    assert s.finds[0].field.value == "needle" && s.finds[1].field.value == ""
+}
+
+test "a session nobody can read is put aside" {
+    provide { std.sys.MemFs } {
+        let dir = "/state"
+        let path = "$dir/session.json"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        for text in ["{\"version\":1,\"spa", "{\"version\":2,\"spaces\":[]}"] {
+            let wrote = try std.sys.Fs.write_atomic(path, std.bytes.of_str(text))
+            assert wrote is .Ok(_)
+            let s = load_session(path)
+            assert s.spaces.len() > 0
+            assert (std.sys.Fs.read_text(path) catch { _ => "gone" }) == "gone"
+            assert (std.sys.Fs.read_text("$path.bad") catch { _ => "" }) == text
+        }
+    }
+}
+
+test "a tab taken while the sidebar comes to rest or goes" {
+    let (s, ids) = with_tabs(3)
+    s.now = 1_000_000_000
+    send(mut s, .Side)
+    // Hidden and not looking in, it slides out: a hand that takes a row then gets nothing.
+    send(mut s, .TabDrag { id: ids[1], ev: drag(.Start, 60.0, 320.0, 0.0, 300.0) })
+    assert s.drag is .None
+    send(mut s, .Peek { on: true })
+    send(mut s, .Side)
+    assert s.docks
+    // While one is held the sidebar isn't exchanged for the other.
+    send(mut s, .TabDrag { id: ids[1], ev: drag(.Start, 60.0, 320.0, 0.0, 300.0) })
+    s.now += DOCK_NS * 2
+    s.settle()
+    assert s.docks && s.drag is .Some(_)
+    drop_at(mut s, ids[1], 60.0, 340.0)
+    s.settle()
+    assert !s.docks && s.drag is .None
+}
+
+test "a new space waits for its name" {
+    let (s, _) = with_tabs(1)
+    send(mut s, .NewSpace)
+    let k = s.space
+    assert k + 1 == s.spaces.len() && s.naming is .Some(n) && n.space == s.spaces[k].id && n.field.value == s.spaces[k].name
+    send(mut s, .NameEdit { change: typed("Holiday") })
+    send(mut s, .NameDone { keep: true })
+    assert s.naming is .None && s.spaces[k].name.contains("Holiday")
+}
+
+test "a pinned tab goes home when it is closed" {
+    let (s, ids) = with_tabs(2)
+    let id = ids[0]
+    let at = s.find(id) ?? 0
+    s.tabs[at].url = "https://news.site/"
+    s.tabs[at].title = "News"
+    s.show(id)
+    send(mut s, .Pin { id })
+    let i = s.find(id) ?? 9
+    assert s.tabs[i].home == "https://news.site/" && !s.tabs[i].strays()
+    hear(mut s, id, Note { op: "state", url: "https://else.where/story", title: "A story" })
+    assert s.tabs[i].strays() && s.tabs[i].name() == "A story"
+    let again = restored(s.kept())
+    let j = again.tabs.find_index({ t => t.home == "https://news.site/" }) ?? 99
+    assert again.tabs[j].url == "https://else.where/story" && again.tabs[j].home_name == "News"
+    send(mut s, .GoHome { id })
+    assert told(s, id, "go") is .Some(c) && c.url == "https://news.site/"
+    s.close(id)
+    let k = s.find(id) ?? 9
+    assert s.tabs[k].url == "https://news.site/" && s.tabs[k].name() == "News" && !s.tabs[k].live && s.tabs[k].seek
+    // Loosened it has none any more.
+    send(mut s, .Pin { id })
+    assert s.tabs[s.find(id) ?? 9].home == ""
+}
+
+test "a new tab opens in the half that has the keyboard" {
+    let (s, ids) = with_tabs(3)
+    s.show(ids[0])
+    send(mut s, .Split { id: ids[1] })
+    assert s.on_beside
+    s.open_url("https://new.page/", false)
+    assert s.spaces[0].at == ids[0] && s.spaces[0].beside != ids[1] && s.on_beside
+}
+
+test "a sleeping tab keeps its name while it wakes" {
+    let (s, ids) = with_tabs(1)
+    let i = s.find(ids[0]) ?? 0
+    s.tabs[i].title = "Home"
+    let url = s.tabs[i].url.clone()
+    hear(mut s, ids[0], Note { op: "state", url: url.clone() })
+    assert s.tabs[i].title == "Home"
+    hear(mut s, ids[0], Note { op: "state", url: "$url/other" })
+    assert s.tabs[i].title == ""
+}
+
+test "what a form says goes when the page is touched, and after a while" {
+    let (s, ids) = with_tabs(1)
+    s.now = 1_000_000_000
+    let note = Note { op: "say", text: "Please fill out this field.", x: 20.0, y: 40.0, w: 200.0, h: 30.0 }
+    hear(mut s, ids[0], note.clone())
+    assert s.said.open && !s.said_due()
+    type_in(mut s, ids[0], "a")
+    assert !s.said.open
+    hear(mut s, ids[0], note.clone())
+    s.now += SAY_NS
+    assert s.said_due() && !s.said.open
+    hear(mut s, ids[0], Note { x: 1e9, ..note.clone() })
+    assert !s.said.open
+}
+
+test "the name of a thing shows once the pointer rests on it" {
+    let (s, ids) = with_tabs(1)
+    let id = ids[0]
+    s.now = 1_000_000_000
+    let card = s.card(id)
+    send(mut s, .Page { id, ev: point(card, .Move, card.x + 50.0, card.y + 60.0) })
+    hear(mut s, id, Note { op: "hover", text: "Print" })
+    assert !s.tip_up()
+    s.now += TIP_NS
+    assert s.tip_up() && s.tip_x == card.x + 50.0
+    // It stays where it is, and a press takes it away.
+    send(mut s, .Page { id, ev: point(card, .Move, card.x + 58.0, card.y + 60.0) })
+    assert s.tip_up() && s.tip_x == card.x + 50.0
+    send(mut s, .Page { id, ev: point(card, .Down { button: .Left, clicks: 1 }, card.x + 58.0, card.y + 60.0) })
+    assert !s.tip_up()
+}
+
+test "a page without a title doesn't take the name of the one before it" {
+    let (s, ids) = with_tabs(1)
+    let i = s.find(ids[0]) ?? 0
+    hear(mut s, ids[0], Note { op: "state", url: "https://one.site/a", title: "A" })
+    assert s.tabs[i].title == "A"
+    // On its way it still goes by the old name, and then by none.
+    hear(mut s, ids[0], Note { op: "state", url: "https://one.site/none", title: "A", loading: true })
+    hear(mut s, ids[0], Note { op: "state", url: "https://one.site/none", loading: true })
+    assert s.tabs[i].title == "A"
+    hear(mut s, ids[0], Note { op: "state", url: "https://one.site/none" })
+    assert s.tabs[i].title == ""
+}
+
+test "the pins of a first start have a home, and keep it while they are moved" {
+    let s = first_state()
+    for t in s.tabs { assert t.home == t.url && t.home != "" }
+    let id = s.tabs[0].id
+    let home = s.tabs[0].home.clone()
+    hear(mut s, id, Note { op: "state", url: "https://story.test/x", title: "A story" })
+    s.drag = .Some(Drag { id, x: 0.0, y: 0.0, grab: 0.5, across: 0.5, moved: true })
+    s.place(id, false, 0)
+    s.settle()
+    s.place(id, true, 2)
+    s.drag = .None
+    s.settle()
+    let i = s.find(id) ?? 9
+    assert s.tabs[i].pinned && s.tabs[i].home == home && s.tabs[i].strays()
+    // Let go among the rows it has none.
+    s.drag = .Some(Drag { id, x: 0.0, y: 0.0, grab: 0.5, across: 0.5, moved: true })
+    s.place(id, false, 0)
+    s.drag = .None
+    s.settle()
+    assert s.tabs[s.find(id) ?? 9].home == ""
+}
+
+test "a label goes with its page" {
+    let (s, ids) = with_tabs(2)
+    s.now = 1_000_000_000
+    s.show(ids[0])
+    let card = s.card(ids[0])
+    send(mut s, .Page { id: ids[0], ev: point(card, .Move, card.x + 50.0, card.y + 60.0) })
+    hear(mut s, ids[0], Note { op: "hover", text: "Print" })
+    s.now += TIP_NS
+    assert s.tip_up()
+    s.show(ids[1])
+    s.settle()
+    send(mut s, .Page { id: ids[1], ev: point(card, .Move, card.x + 52.0, card.y + 60.0) })
+    assert !s.tip_up()
+}
+
+test "the sidebar isn't changed for the other while a name is written" {
+    let (s, _) = with_tabs(1)
+    s.now = 1_000_000_000
+    s.side_on = true
+    s.docks = true
+    s.dock_at = s.now
+    send(mut s, .NewSpace)
+    s.now += DOCK_NS
+    s.settle()
+    assert s.docks && s.naming is .Some(_)
+    send(mut s, .NameDone { keep: true })
+    s.settle()
+    assert !s.docks
+}
+
+test "what a form says goes when the page is another size" {
+    let (s, ids) = with_tabs(1)
+    s.show(ids[0])
+    let note = Note { op: "say", text: "Please fill out this field.", x: 20.0, y: 40.0, w: 200.0, h: 30.0 }
+    hear(mut s, ids[0], note.clone())
+    assert s.said.open
+    send(mut s, .Zoom { by: 1.0 })
+    assert !s.said.open
+}

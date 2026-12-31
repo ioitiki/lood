@@ -1,0 +1,564 @@
+--- a/layout/balance.blood
++++ b/layout/balance.blood
+@@ -0,0 +1,108 @@
++/// `text-wrap: balance` for paragraphs with links, code and pictures in them. The lines get the breaks with the least
++/// squared slack, as in pretty_breaks, which knows only bare text. Added by lood.
++namespace layout
++
++/// What stays together between two places where a line may end: its advance, the spaces at its end that hang there, and
++/// where the next line would begin.
++@derive(Copy)
++priv struct Chunk { w: f32, sp: f32, end: Pos }
++
++/// Where the lines but the last end, or nothing where the narrowest width has to do.
++priv fn balanced_ends(mut c: Ctx, k: Cont, q: Ifc, indent: f32, budget: u32) -> Vec<Pos> {
++    if q.bidi || k.w <= 0.0 || !k.w.is_finite() || q.to-q.from > 512 || !wraps_in(c,k.b) { return [] }
++    let pieces: Vec<Chunk> = []
++    let w: f32 = 0.0
++    let sp: f32 = 0.0
++    let fresh = true
++    for i in q.from..q.to {
++        let it = c.items[i]
++        match it.k {
++            .Open => {
++                if c.st(it.box).clone || !wraps_in(c,it.box) { return [] }
++                let e = c.edge_l(it.box)
++                w += e
++                if e != 0.0 { sp = 0.0; fresh = false }
++            }
++            .Close => {
++                let e = c.edge_r(it.box)
++                let last = pieces.len()
++                // An element that ends where a line may ends on that line.
++                if fresh && w == 0.0 && last > 0 { pieces[last-1].w += e; pieces[last-1].end = c.start_of(i+1,q) } else { w += e }
++            }
++            .Text => {
++                if !(c.ts[it.tx].ws is .Normal) { return [] }
++                for s in it.s0..it.s1 {
++                    let sg = c.segs[s]
++                    w += sg.w
++                    sp = sg.sp
++                    fresh = false
++                    if sg.brk == 0 { continue }
++                    if sg.brk != 1 || pieces.len() >= 512 { return [] }
++                    pieces.push(Chunk { w,sp,end:if s+1 < it.s1 { Pos { i,s:s+1,g:sg.g,t:sg.to } } else { c.start_of(i+1,q) } })
++                    w = 0.0
++                    sp = 0.0
++                    fresh = true
++                }
++            }
++            .Atom => {
++                w += c.atom(it.box,k)
++                sp = 0.0
++                fresh = false
++                if it.boundary && wraps_in(c,c.t.boxes[it.box].parent) {
++                    pieces.push(Chunk { w,sp,end:c.start_of(i+1,q) })
++                    w = 0.0
++                    fresh = true
++                }
++            }
++            .Oof => {}
++            _ => return []
++        }
++    }
++    if !fresh || w > 0.0 { pieces.push(Chunk { w,sp,end:c.start_of(q.to,q) }) }
++    let n = pieces.len()
++    let lines: u64 = 1
++    let used = indent
++    for x in pieces {
++        if x.w-x.sp > k.w { return [] }
++        if used+x.w-x.sp > k.w+EPS { lines += 1; used = 0.0 }
++        used += x.w
++    }
++    if lines < 2 || lines > 6 || lines > budget.to_u64() { return [] }
++    let stride = n+1
++    let cost = Vec.filled(stride*(lines+1),std.f32.INFINITY)
++    let prev = Vec.filled(stride*(lines+1),0u64)
++    cost[0] = 0.0
++    for line in 0..lines {
++        for a in 0..n {
++            let sofar = cost[stride*line+a]
++            if !sofar.is_finite() { continue }
++            let width = if line == 0 { indent } else { 0.0 }
++            for b in a..n {
++                width += pieces[b].w
++                let slack = k.w-(width-pieces[b].sp)
++                if slack < 0.0-EPS { break }
++                if (line+1 == lines) != (b+1 == n) { continue }
++                let key = stride*(line+1)+b+1
++                if sofar+slack*slack <= cost[key] { cost[key] = sofar+slack*slack; prev[key] = a }
++            }
++        }
++    }
++    if !cost[stride*lines+n].is_finite() { return [] }
++    let ends: Vec<Pos> = []
++    let at = n
++    let line = lines
++    while line > 1 {
++        at = prev[stride*line+at]
++        if at == 0 { return [] }
++        ends.push(pieces[at-1].end)
++        line -= 1
++    }
++    ends.reverse()
++    ends
++}
++
++/// Lines that the page breaks itself aren't balanced.
++priv fn breaks_itself(c: Ctx, q: Ifc) -> bool {
++    for i in q.from..q.to { if c.items[i].k is .Br { return true } }
++    false
++}
+--- a/layout/build.blood
++++ b/layout/build.blood
+@@ -342,7 +342,7 @@
+             if doc.is_element(n, base.atom.CANVAS) { let zoom = s.texts[c.ls[ls].text].zoom; nat.w *= zoom; nat.h *= zoom }
+             c.w[x].nat = nat
+             replace(mut c, x)
+-        } else if is_replaced_tag(doc, n) {
++        } else if is_replaced_tag(doc, n) && !(c.t.boxes[x].kind is .Flex | .Grid && draws_itself(doc, s, n, pool)) {
+             if !picture_tag(doc.at(n).name) { c.w[x].sign = YIELDS }
+             if doc.is_element(n, base.atom.INPUT) || doc.is_element(n, base.atom.SELECT) || doc.is_element(n, base.atom.TEXTAREA) {
+                 c.set(x, W_SCROLLER_TEXT | W_FIELD)
+@@ -415,6 +415,13 @@
+     stack.push(Frame { next, box: inner, made, el: n, style: pool, cb_abs: abs, cb_fix: fix, host, slot: move slot, counters: mark, summary_only: closed })
+ }
+ 
++/// A checkbox or radio button that only has the looks its page gives it, which may place a mark in it with flex or grid.
++priv fn draws_itself(doc: dom.Document, s: css.Styles, n: base.NodeId, pool: u32) -> bool {
++    if !doc.is_element(n,base.atom.INPUT) || !s.pool[pool].appearance_none { return false }
++    let kind: view str = doc.attr(n,base.atom.TYPE) ?? ""
++    std.text.eq_ignore_ascii_case(kind,"checkbox") || std.text.eq_ignore_ascii_case(kind,"radio")
++}
++
+ /// What stands for a picture: its `alt`, or its `title` when it has none. "" for neither.
+ pub fn missing_label(doc: dom.Document, n: base.NodeId) -> view str from { doc } {
+     if doc.attr(n,base.atom.ALT) is .Some(alt) { return if alt.trim_view().is_empty() { "" } else { alt } }
+--- a/layout/controls.blood
++++ b/layout/controls.blood
+@@ -118,9 +118,10 @@
+     let size = c.tx(b).size
+     // Disclosure triangles use the compact disclosure gap, not an em.
+     if c.w[b].sign == 2 { return (1.06 * size * 64.0).floor() / 64.0 }
++    let two = (c.tx(b).ascent.round() * 2.0 / 3.0).floor()
+     // Inside markers include a separating em in addition to the bullet cell.
+-    if !c.has(b,W_MARKER_OUT) { return size + (size * 0.3 + 1.5).floor() }
+-    fmax(w,size)
++    if !c.has(b,W_MARKER_OUT) { return size + ((two + 1.0) / 2.0).floor() + 1.0 }
++    fmax(fmax(w,size),two + 8.0)
+ }
+ 
+ pub fn Ctx.layout_marker(mut c: Ctx, b: u32) -> f32 {
+@@ -314,7 +315,7 @@
+                 w = db.field_width(t.face,t.size,t.zero,if digits > 0.0 { digits } else { 20.0 }) ?? w
+                 if digits > 0.0 { w += 15.0 }
+             }
+-            "range" => { w = 129.0; h = 16.0; c.set(b,W_TICK) }
++            "range" => { w = 129.0; h = slider_height(s,n,!s.pool[ix].appearance_none); c.set(b,W_TICK) }
+             "color" => { w = 44.0; h = 23.0; c.set(b,W_SWATCH) }
+             "submit" | "button" | "reset" => {
+                 let text = if doc.attr(n,base.atom.VALUE) is .Some(v) { base.own(v) }
+@@ -327,26 +328,22 @@
+                 h = if t.normal_lh || native { fmax(letters,high) } else { t.line_height }
+             }
+             "file" => {
+-                // As wide as 34 zeros. Its button has Arial in it at this size, whatever font the field has.
++                // As wide as 34 zeros.
+                 w = (t.zero * 34.0).ceil()
+-                h = fmax(line,(t.size * 0.905_273).round() + (t.size * 0.211_914).round() + (t.size * 0.032_715).round() + 6.0)
++                let f = file_button(s,mut db,n,text_at(c,s,c.st(b).text),false)
++                h = fmax(line,f.h + f.margin.t + f.margin.b)
+             }
+             "date" | "month" | "week" | "time" | "datetime-local" => {
+                 // Include space for each independently padded editing
+                 // segment, separators and the picker. Resolve the font size
+                 // to layout units first, then snap the total advance once.
+                 // The time part includes a narrow space before AM/PM.
+-                let cell = if t.size > 0.0 { t.zero * ((t.size*64.0).floor()/64.0) / t.size } else { 0.0 }
+-                let picker = ((if k == "time" { t.size*1.05 } else { t.size })*64.0).floor()/64.0
+-                let (cells, inset) = match k {
+-                    "month" => (16.0f32, 9.0f32)
+-                    "week" => (15.0f32, 9.0f32)
+-                    "time" => (7.5f32, 21.0f32)
+-                    "datetime-local" => (21.5f32, 17.0f32)
+-                    _ => (12.0f32, 11.0f32)
+-                }
+-                w = (cells*cell + 0.05).floor() + inset + picker
+-                h = fmax(line + 2.0, picker + (if k == "time" { 6.0 } else { 4.0 }))
++                let snapped = if t.size > 0.0 { ((t.size*64.0).floor()/64.0) / t.size } else { 0.0 }
++                let icon = picker_icon(s,n,t.size,k == "time")
++                let inset: f32 = match k { "month" | "week" => 5.0, "datetime-local" => 13.0, _ => 7.0 }
++                w = (date_width(mut db,text_at(c,s,c.st(b).text),t.zero,k)*snapped + 0.05).floor() + inset
++                h = line + date_edges(s,n)
++                if !icon.apart { w += icon.gap.l+icon.w+icon.gap.r; h = fmax(h,icon.gap.t+icon.h+icon.gap.b) }
+             }
+             _ => {}
+         }
+--- a/layout/date_field.blood
++++ b/layout/date_field.blood
+@@ -0,0 +1,65 @@
++/// The room in date and time fields: of their text and of the picture that opens the picker. Added by lood.
++namespace layout
++
++/// The picture at the end: its box with the padding, and the space around that.
++@derive(Copy)
++pub struct PickerIcon {
++    pub w: f32 = 0.0
++    pub h: f32 = 0.0
++    pub pad: base.Edges = base.Edges { t:0.0,r:0.0,b:0.0,l:0.0 }
++    pub gap: base.Edges = base.Edges { t:0.0,r:0.0,b:0.0,l:0.0 }
++    /// Out of the flow: it takes no room from the text.
++    pub apart: bool = false
++}
++
++/// `size` is that of the field's letters.
++pub fn picker_icon(st: css.Styles, n: base.NodeId, size: f32, time: bool) -> PickerIcon {
++    let em = ((if time { size*1.05 } else { size })*64.0).floor()/64.0
++    let edge: f32 = if time { 3.0 } else { 2.0 }
++    let pad: [f32; 4] = [edge; 4]
++    let gap: [f32; 4] = [0.0,0.0,0.0,if time { 8.0 } else { 0.0 }]
++    let ix = st.pseudos.lookup((n.ix,css.Pseudo.PickerIcon)) ?? css.NO_STYLE
++    if ix >= st.pool.len() || ix >= st.resolved.len() { return PickerIcon { w:em+pad[1]+pad[3],h:em+pad[0]+pad[2],pad:base.Edges { t:edge,r:edge,b:edge,l:edge },gap:base.Edges { t:0.0,r:0.0,b:0.0,l:gap[3] } } }
++    let s: view css.ComputedStyle = st.pool[ix]
++    if s.display is .None { return PickerIcon {} }
++    for i in 0u16..4 {
++        if told(st,ix,css.prop.PADDING_TOP+i) || told(st,ix,css.prop.PADDING_BLOCK_START+i) { pad[i] = fmax(st.resolve(s.padding[i],0.0),0.0) }
++        if told(st,ix,css.prop.MARGIN_TOP+i) || told(st,ix,css.prop.MARGIN_BLOCK_START+i) { gap[i] = match s.margin[i] { .Len(l) => st.resolve(l,0.0), .Auto => 0.0 } }
++    }
++    let bordered = s.box_sizing is .BorderBox
++    let w = match s.width { .Len(.Pct(_)) => em+pad[1]+pad[3], .Len(l) => fmax(st.resolve(l,0.0),0.0)+(if bordered { 0.0 } else { pad[1]+pad[3] }), _ => em+pad[1]+pad[3] }
++    let h = match s.height { .Len(.Pct(_)) => em+pad[0]+pad[2], .Len(l) => fmax(st.resolve(l,0.0),0.0)+(if bordered { 0.0 } else { pad[0]+pad[2] }), _ => em+pad[0]+pad[2] }
++    PickerIcon { w,h,pad:base.Edges { t:pad[0],r:pad[1],b:pad[2],l:pad[3] },gap:base.Edges { t:gap[0],r:gap[1],b:gap[2],l:gap[3] },apart:s.position is .Absolute | .Fixed }
++}
++
++/// What the fields of such an input are together: each is as wide as the widest it can show, a year of up to six digits too.
++priv fn date_width(mut db: fonts.FontDb, t: css.TextStyle, zero: f32, kind: str) -> f32 {
++    let date = "mm|12;/;dd|31;/;yyyy|275760"
++    let time = "--|12;:;--|59;\u{202f};--|AM|PM"
++    let fields = match kind {
++        "time" => base.own(time)
++        "datetime-local" => "$date;, ;$time"
++        "month" => "---------|January|February|March|April|May|June|July|August|September|October|November|December; ;----|275760"
++        "week" => "Week ;--|53;, ;----|275760"
++        _ => base.own(date)
++    }
++    let face = db.select_language(fonts.Query { families:t.families.clone(),weight:t.weight,slant:t.slant,stretch:t.stretch },'0',t.lang)
++    let sum: f32 = 0.0
++    for field in fields.split(";") {
++        let widest: f32 = 0.0
++        for word in field.split("|") {
++            // A narrow space, which few fonts have.
++            if word == "\u{202f}" && db.glyph(face,0x202f) == 0 { widest = zero*0.5; continue }
++            widest = fmax(widest,db.shape(word,face,fonts.ShapeOptions { size:t.size,letter_spacing:t.letter_spacing,word_spacing:t.word_spacing,lang:t.lang.clone() }).width)
++        }
++        sum += widest
++    }
++    sum
++}
++
++/// Above and below the fields.
++priv fn date_edges(st: css.Styles, n: base.NodeId) -> f32 {
++    let ix = st.pseudos.lookup((n.ix,css.Pseudo.DateFields)) ?? css.NO_STYLE
++    if ix >= st.pool.len() { return 2.0 }
++    fmax(st.resolve(st.pool[ix].padding[0],0.0),0.0)+fmax(st.resolve(st.pool[ix].padding[2],0.0),0.0)
++}
+--- a/layout/file_button.blood
++++ b/layout/file_button.blood
+@@ -0,0 +1,72 @@
++/// The button in a file field, which layout gives room to and the painter draws. Added by lood.
++namespace layout
++
++pub struct FileButton {
++    /// `NO_STYLE` where the page has nothing to say about it.
++    pub style: u32
++    pub text: css.TextStyle
++    pub label: str
++    /// Border and padding together, and the space around it.
++    pub edges: base.Edges
++    pub margin: base.Edges
++    pub w: f32
++    pub h: f32
++}
++
++priv fn told(st: css.Styles, ix: u32, key: u16) -> bool { st.resolved[ix].props.get_view(key).is_some() }
++
++/// `own` is the style of the text beside it.
++pub fn file_button(st: css.Styles, mut db: fonts.FontDb, n: base.NodeId, own: css.TextStyle, many: bool) -> FileButton {
++    let ix = st.pseudos.lookup((n.ix,css.Pseudo.FileSelectorButton)) ?? css.NO_STYLE
++    let styled = ix < st.pool.len() && ix < st.resolved.len()
++    let text = if styled { st.texts[st.pool[ix].text].clone() } else { own.clone() }
++    // It takes over the size of the field's text, and nothing else of it unless the page says so.
++    if !styled || !told(st,ix,css.prop.FONT_FAMILY) { text.families = ["Arial"] }
++    if !styled || !told(st,ix,css.prop.FONT_WEIGHT) { text.weight = 400 }
++    if !styled || !told(st,ix,css.prop.FONT_STYLE) { text.slant = .Normal }
++    if !styled || !told(st,ix,css.prop.LETTER_SPACING) { text.letter_spacing = 0.0 }
++    if !styled || !told(st,ix,css.prop.WORD_SPACING) { text.word_spacing = 0.0 }
++    if !styled || !told(st,ix,css.prop.TEXT_TRANSFORM) { text.transform = .None }
++    if !styled || !told(st,ix,css.prop.LINE_HEIGHT) { text.line_height = .Normal }
++    text.indent = .Px(0.0)
++    let label = label_case(text,if many { "Choose Files" } else { "Choose File" })
++    let face = db.select_language(fonts.Query { families:text.families.clone(),weight:text.weight,slant:text.slant,stretch:text.stretch },'C',text.lang)
++    let w = db.shape(label,face,fonts.ShapeOptions { size:text.size,letter_spacing:text.letter_spacing,word_spacing:text.word_spacing,lang:text.lang.clone() }).width
++    let m = db.metrics(face,text.size)
++    let h = match text.line_height {
++        .Normal => m.ascent.round()+m.descent.round()+fmax(m.line_gap.round(),0.0)
++        .Px(x) => x
++        .Number(x) => x*text.size
++    }
++    let edges = base.Edges { t:3.0,r:8.0,b:3.0,l:8.0 }
++    let margin = base.Edges { t:0.0,r:4.0,b:0.0,l:0.0 }
++    let out = FileButton { style:css.NO_STYLE,text:move text,label:move label,edges,margin,w:w+edges.l+edges.r,h:h+edges.t+edges.b }
++    if !styled { return out }
++    let s: view css.ComputedStyle = st.pool[ix]
++    let line: [f32; 4] = [2.0; 4]
++    let pad: [f32; 4] = [1.0,6.0,1.0,6.0]
++    let gap: [f32; 4] = [0.0,4.0,0.0,0.0]
++    let logical = [css.prop.MARGIN_BLOCK_START,css.prop.MARGIN_INLINE_END,css.prop.MARGIN_BLOCK_END,css.prop.MARGIN_INLINE_START]
++    for i in 0u16..4 {
++        if told(st,ix,css.prop.BORDER_TOP_STYLE+i) || told(st,ix,css.prop.BORDER_TOP_WIDTH+i) { line[i] = if s.border[i].style is .None | .Hidden { 0.0 } else { s.border[i].width } }
++        let p = st.resolve(s.padding[i],0.0)
++        if told(st,ix,css.prop.PADDING_TOP+i) || p != 0.0 { pad[i] = fmax(p,0.0) }
++        let g = match s.margin[i] { .Len(l) => st.resolve(l,0.0), .Auto => 0.0 }
++        if told(st,ix,css.prop.MARGIN_TOP+i) || told(st,ix,logical[i]) || g != 0.0 { gap[i] = g }
++    }
++    out.style = ix
++    out.edges = base.Edges { t:line[0]+pad[0],r:line[1]+pad[1],b:line[2]+pad[2],l:line[3]+pad[3] }
++    out.margin = base.Edges { t:gap[0],r:gap[1],b:gap[2],l:gap[3] }
++    out.w = w+out.edges.l+out.edges.r
++    out.h = h+out.edges.t+out.edges.b
++    let full = told(st,ix,css.prop.BOX_SIZING) && s.box_sizing is .ContentBox
++    if s.width is .Len(.Px(x)) { out.w = if full { x+out.edges.l+out.edges.r } else { fmax(x,out.edges.l+out.edges.r) } }
++    if s.height is .Len(.Px(x)) { out.h = if full { x+out.edges.t+out.edges.b } else { fmax(x,out.edges.t+out.edges.b) } }
++    out
++}
++
++/// The name of a group in a list of options, which is bold.
++priv fn group_width(ts: css.TextStyle, mut db: fonts.FontDb, name: str) -> f32 {
++    let face = db.select_language(fonts.Query { families:ts.families.clone(),weight:700,slant:ts.slant,stretch:ts.stretch },'G',ts.lang)
++    db.shape(name,face,fonts.ShapeOptions { size:ts.size,letter_spacing:ts.letter_spacing,word_spacing:ts.word_spacing,lang:ts.lang.clone() }).width
++}
+--- a/layout/lines.blood
++++ b/layout/lines.blood
+@@ -57,12 +57,12 @@
+     Pos { i, s: it.s0, g: 0, t: it.from }
+ }
+ 
+-priv fn Ctx.edge_l(c: Ctx, b: u32) -> f32 {
++fn Ctx.edge_l(c: Ctx, b: u32) -> f32 {
+     let x = sides(c,b,c.tx(b).mode)
+     x.margin.l + x.border.l + x.padding.l
+ }
+ 
+-priv fn Ctx.edge_r(c: Ctx, b: u32) -> f32 {
++fn Ctx.edge_r(c: Ctx, b: u32) -> f32 {
+     let x = sides(c,b,c.tx(b).mode)
+     x.margin.r + x.border.r + x.padding.r
+ }
+@@ -114,7 +114,7 @@
+ }
+ 
+ /// Margin box advance of the atomic inline `b`, which this lays out.
+-priv fn Ctx.atom(mut c: Ctx, b: u32, k: Cont) -> f32 {
++fn Ctx.atom(mut c: Ctx, b: u32, k: Cont) -> f32 {
+     let vertical = c.turned(k.b)
+     let cw = if vertical { k.ph } else { k.w }
+     let ch = if vertical { k.w } else { k.ph }
+@@ -314,7 +314,8 @@
+     let pretty = if (q.head == NONE && c.ts[rtx].pretty || balance) && clear {
+         pretty_breaks(c,k,q,indent,clamp,balance)
+     } else { Pretty {} }
+-    if balance && pretty.first == NONE && clear {
++    let even: Vec<Pos> = if balance && pretty.first == NONE && clear && q.to - q.from > 1 { balanced_ends(mut c,k,q,indent,clamp) } else { [] }
++    if balance && pretty.first == NONE && clear && even.is_empty() && !breaks_itself(c,q) {
+         measure.w = balance_width(mut c,k,q,indent,clamp)
+     }
+     // Floats and blocks before this item have their place.
+@@ -374,6 +375,10 @@
+                 fill.end = Pos { i:p.i, s:at, g:seg.g, t:seg.to }
+                 fill.last = false
+             }
++        } else if count.to_u64() < even.len() && even[count].t > p.t && even[count].t <= fill.end.t && !(even[count] == fill.end) {
++            fill.end = even[count]
++            fill.last = false
++            fill.hyphen = false
+         } else if !lead && ((c.ts[rtx].pretty && q.to - q.from > 1) || measure.w < k.w) && !fill.last && !fill.hyphen &&
+             !q.has_boxes && clear && clamp == NONE && wraps_in(c,k.b) {
+             fill.end = c.pretty_break(measure,q,p,fill.end)
+--- a/layout/part_sizes.blood
++++ b/layout/part_sizes.blood
+@@ -0,0 +1,39 @@
++/// How large the parts of controls are that pages style, such as `::-webkit-slider-thumb`. The painter asks here too.
++/// Added by lood.
++namespace layout
++
++priv fn line_width(s: css.BorderSide) -> f32 { if s.style is .None | .Hidden { 0.0 } else { s.width } }
++
++/// Border and padding of a part.
++pub fn part_edges(st: css.Styles, s: css.ComputedStyle, whole: f32) -> base.Edges {
++    base.Edges { t:line_width(s.border[0])+fmax(st.resolve(s.padding[0],whole),0.0), r:line_width(s.border[1])+fmax(st.resolve(s.padding[1],whole),0.0)
++        b:line_width(s.border[2])+fmax(st.resolve(s.padding[2],whole),0.0), l:line_width(s.border[3])+fmax(st.resolve(s.padding[3],whole),0.0) }
++}
++
++pub fn part_margin(st: css.Styles, m: css.LenAuto, whole: f32) -> f32 { match m { .Len(l) => st.resolve(l,whole), .Auto => 0.0 } }
++
++/// A side of a part with border and padding, which count as in it: Chrome's own style has `border-box` for all of them.
++pub fn part_side(st: css.Styles, ix: u32, d: css.Dim, whole: f32, edges: f32) -> Option<f32> {
++    let .Len(l) = d else { return .None }
++    let x = fmax(st.resolve(l,whole),0.0)
++    .Some(if st.pool[ix].box_sizing is .ContentBox && ix < st.resolved.len() && told(st,ix,css.prop.BOX_SIZING) { x+edges } else { fmax(x,edges) })
++}
++
++/// A slider is as high as its track, and that one as its thumb unless the page says something else.
++priv fn slider_height(st: css.Styles, n: base.NodeId, native: bool) -> f32 {
++    let h: f32 = 16.0
++    for part in [css.Pseudo.SliderThumb,css.Pseudo.SliderTrack] {
++        let ix = st.pseudos.lookup((n.ix,part)) ?? css.NO_STYLE
++        if ix >= st.pool.len() { continue }
++        let s: view css.ComputedStyle = st.pool[ix]
++        // Chrome's own thumb takes nothing from the page but its margins.
++        if !(part is .SliderThumb) || !native && s.appearance_none {
++            let e = part_edges(st,s,0.0)
++            let inside = if part is .SliderThumb { 0.0 } else { h }
++            // There is no height yet to take a share of.
++            h = if s.height is .Len(.Pct(_)) { inside+e.t+e.b } else { part_side(st,ix,s.height,0.0,e.t+e.b) ?? (inside+e.t+e.b) }
++        }
++        h += part_margin(st,s.margin[0],0.0)+part_margin(st,s.margin[2],0.0)
++    }
++    fmax(h,0.0)
++}
+--- a/layout/prep.blood
++++ b/layout/prep.blood
+@@ -685,6 +685,13 @@
+     run
+ }
+ 
++/// The small capitals that the font itself has.
++priv fn own_capitals(mut db:fonts.FontDb,text:str,face:fonts.FaceId,move o:fonts.ShapeOptions,every:bool) -> fonts.Run {
++    o.features.push(("smcp",1))
++    if every { o.features.push(("c2sc",1)) }
++    db.shape(text,face,o)
++}
++
+ /// With `text-orientation: upright` a letter goes down by its height, not its width.
+ priv fn stand(mut run:fonts.Run,text:str,m:fonts.Metrics,letter:f32) {
+     let bytes:[u8] = text
+@@ -852,6 +859,7 @@
+                 let same = if prior == NONE || cased != 0 || standing { NONE }
+                     else { reuse_run(mut c,s,db,mut old_at,prior,it.tx,part,f,lv % 2 == 1) }
+                 let run = if same != NONE { fonts.Run { face:f,size:0.0,rtl:false,glyphs:[] } }
++                    else if cased == 2 && db.offers(f,"smcp") && (!every || db.offers(f,"c2sc")) { own_capitals(mut db,part,f,options(text_at(c,s,it.tx),c.ts[it.tx].size,lv % 2 == 1),every) }
+                     else if cased == 2 { small_capitals(mut db,part,f,options(text_at(c,s,it.tx),(c.ts[it.tx].size * 0.7).round(),lv % 2 == 1)) }
+                     else { shape_part(c, mut p.shaped, s, mut db, group, part, f, lv % 2 == 1) }
+                 if standing { stand(mut run, part, db.metrics(f,run.size), c.ts[it.tx].letter) }
+@@ -1054,6 +1062,7 @@
+     let budget: u64 = 65536
+     while at.is_some() && budget > 0 {
+         budget -= 1
++        if list && doc.is_element(at,base.atom.OPTGROUP) && doc.attr(at,base.atom.LABEL) is .Some(name) && !doc.has_attr(at,base.atom.HIDDEN) { w = fmax(w,group_width(s.texts[tx],mut db,name[..name.floor_char_boundary(std.num.min(name.len(),budget))])) }
+         if !doc.is_element(at,base.atom.OPTION) {
+             at = doc.next_in(at,select)
+             continue
+@@ -1064,7 +1073,7 @@
+         let (width,high) = label_size(mut c,mut p,s,mut db,tx,label_case(text_at(c,s,tx),label[..end].trim_view()))
+         row = fmax(row,high)
+         let group = doc.at(at).parent
+-        let inset = if group != select && doc.is_element(group,base.atom.OPTGROUP) { indent } else { 0.0 }
++        let inset = if group != select && doc.is_element(group,base.atom.OPTGROUP) { if list { 18.0 } else { indent } } else { 0.0 }
+         w = fmax(w,sane(width) + inset)
+         budget -= end
+         at = doc.next_skipping(at,select)
+--- a/layout/restyled.blood
++++ b/layout/restyled.blood
+@@ -7,8 +7,8 @@
+ /// boxes' style numbers change. False leaves the tree as it is, for a solve.
+ ///
+ /// The caller vouches for everything that isn't style: nodes, text, fonts, images, the viewport. `was` and
+-/// `pseudos` are the styles that the tree was solved or last rebound with.
+-pub fn Tree.try_styles(mut t:Tree, d:dom.Document, s:css.Styles, was:Vec<u32>, pseudos:Map<(u32,css.Pseudo),u32>) -> bool {
++/// `pseudos` are the styles that the tree was solved or last rebound with. `loosely`: see `Tree.loose`.
++pub fn Tree.try_styles(mut t:Tree, d:dom.Document, s:css.Styles, was:Vec<u32>, pseudos:Map<(u32,css.Pseudo),u32>, loosely:bool = false) -> bool {
+     if t.cut || d.version != s.version || d.nodes.len() < t.of_node.len() || was.len() > s.of_node.len() ||
+         pseudos.len() != s.pseudos.len() { return false }
+     // Most passes change nothing, or something that layout looks at. Tell both before looking at boxes.
+@@ -55,6 +55,7 @@
+         }
+     }
+     let fixes:Vec<(u32,u32)> = []
++    let loose = t.loose
+     for i in 1..t.boxes.len().to_u32() {
+         let b = t.boxes[i]
+         if b.style >= to.len() || to[b.style] == NONE || to[b.style] == b.style { continue }
+@@ -64,10 +65,15 @@
+             if id == NONE { return false }
+         }
+         if id == b.style { continue }
+-        if b.kind is .Replaced && reframed(s,b.style,id) || moving && !same_reach(t,s,i,id) { return false }
++        if b.kind is .Replaced && reframed(s,b.style,id) { return false }
++        if moving && !same_reach(t,s,i,id) {
++            if !loosely || !kept_in(t,s,i) { return false }
++            loose = true
++        }
+         fixes.push((i,id))
+     }
+     for f in fixes { t.boxes[f.0].style = f.1 }
++    t.loose = loose
+     while t.of_node.len() < d.nodes.len() { t.of_node.push(NONE) }
+     if !t.retained.is_empty() { t.retained[0].rebound = true; t.retained[0].prefix.clear() }
+     t.version = d.version
+@@ -106,6 +112,24 @@
+     s.of_node[n.ix]
+ }
+ 
++/// Whether something around `b` hides all that `b` reaches, and gives nobody but scripts a way to scroll there.
++priv fn kept_in(t:Tree, s:css.Styles, b:u32) -> bool {
++    let at = t.boxes[b].origin
++    while at != NONE && at != 0 {
++        // What the root or the body hides, the window may still scroll to.
++        let up = t.boxes[at].parent
++        if up == NONE || up == 0 || t.boxes[up].parent == 0 { return false }
++        let x:view css.ComputedStyle = s.pool[t.boxes[at].style]
++        if x.overflow_x is .Hidden | .Clip && x.overflow_y is .Hidden | .Clip {
++            for p in t.pins { if p.port == at { return false } }
++            return true
++        }
++        if !(x.overflow_x is .Visible && x.overflow_y is .Visible) { return false }
++        at = t.boxes[at].origin
++    }
++    false
++}
++
+ /// Whether the transform of a box can change without a change to any scrollable extent: the box stays
+ /// inside what something else reaches, before and after.
+ priv fn same_reach(t:Tree, s:css.Styles, b:u32, next:u32) -> bool {
+--- a/layout/reuse.blood
++++ b/layout/reuse.blood
+@@ -369,6 +369,7 @@
+     t.reused_lines = c.t.reused_text
+     t.resumed = 0
+     t.republished += 1
++    t.loose = false
+     if !held.leaves.index.is_empty() && held.leaves.entries.len() == c.leaves.entries.len() {
+         for i in 0..held.leaves.entries.len() {
+             let was = held.leaves.entries[i]
+--- a/layout/run.blood
++++ b/layout/run.blood
+@@ -528,6 +528,7 @@
+         }
+     }
+     settle_overflow(mut c,0,left[0],top[0])
++    c.t.loose = false
+     // The document scroll extent is in whole CSS pixels. Keep fractional
+     // box geometry, but don't let paint ceil a second time at device scale.
+     c.t.page = base.Size {
+--- a/layout/tree.blood
++++ b/layout/tree.blood
+@@ -163,6 +163,9 @@
+     pub all_awake: bool = true
+     /// The page has more boxes than layout makes; the last of them are missing.
+     pub cut: bool = false
++    /// Something moved on inside a box that hides what runs over, and how far that could scroll is from before. No box
++    /// is elsewhere for it: solve again before telling scripts.
++    pub loose: bool = false
+ }
+ 
+ priv fn record_control(mut t:Tree, at:u32) {

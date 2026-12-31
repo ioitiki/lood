@@ -1,0 +1,152 @@
+/// `lood-page`: one web page for one window, on the other end of a socket. See docs/protocol.md.
+namespace page
+
+struct Options {
+    socket: str = ""
+    url: str = ""
+    w: f32 = 1280.0
+    h: f32 = 800.0
+    scale: f32 = 1.0
+    dark: bool = false
+    /// There is no graphics card behind it: a page that draws with it all the time is slow, and slow to scroll.
+    webgl: bool = false
+}
+
+fn options(args: Vec<str>) -> Option<Options> {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if !a.starts_with("--") { o.url = move a; i += 1; continue }
+        if i + 1 >= args.len() { return .None }
+        let v = args[i + 1].clone()
+        match a {
+            "--socket" => o.socket = move v
+            "--width" => o.w = std.num.parse_f32(v) ?? return .None
+            "--height" => o.h = std.num.parse_f32(v) ?? return .None
+            "--scale" => o.scale = std.num.parse_f32(v) ?? return .None
+            "--dark" => o.dark = v == "1"
+            _ => return .None
+        }
+        i += 2
+    }
+    if o.socket == "" || !(o.w >= 1.0 && o.h >= 1.0 && o.scale > 0.05) { return .None }
+    .Some(move o)
+}
+
+/// The name of the time zone, as the system has it.
+fn zone_name() -> str needs { std.sys.Env, std.sys.Fs } {
+    let named = std.sys.Env.var("TZ") ?? ""
+    if named != "" { return if named.starts_with(":") { base.own(named[1..]) } else { named } }
+    let link = std.sys.Fs.read_link("/etc/localtime") ?? return ""
+    let at = link.find("zoneinfo/") ?? return ""
+    base.own(link[at + 9..])
+}
+
+/// A bell can't be shared with a thread, but it can be sent to one.
+fn network(settings: net.Config, cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Event>, boot: std.sync.Channel<net.Boot>, bells: std.sync.Channel<net.Bell>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process } {
+    if move (try bells.recv()) is .Ok(bell) { let _ = net.run_cycle(settings, cmds, events, boot, .Some(move bell)) }
+}
+
+fn lend(bells: std.sync.Channel<net.Bell>, bell: net.Bell) {
+    match move bells.send(bell.share()) {
+        .Ok(_) => {}
+        .Err(e) => match move e { .Full { item } => item.release(), .Closed { item } => item.release() }
+    }
+}
+
+fn run(o: Options, settings: net.Config, zone: str, trace: bool, check: bool, fd: std.os.Fd)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
+    let poller = std.sys.Poll.open() ?? return
+    let bell = match move (try poller.waker(std.sys.Token { raw: 1 })) {
+        .Ok(w) => net.Bell.new(move w)
+        .Err(_) => { let _ = try std.sys.Poll.close(mut poller); return }
+    }
+    let net_bell = std.sync.Channel.unbounded<net.Bell>()
+    let reader_bell = std.sync.Channel.unbounded<net.Bell>()
+    lend(net_bell, bell)
+    lend(reader_bell, bell)
+    let todo = std.sync.Channel.unbounded<Cmd>()
+    let todo_in = todo.sink()
+    let cmds = std.sync.Channel.unbounded<net.Cmd>()
+    let events = std.sync.Channel.unbounded<net.Event>()
+    let boot = std.sync.Channel.unbounded<net.Boot>()
+    let out = std.sync.Channel.unbounded<Vec<u8>>()
+    let tx = cmds.sink()
+    let events_in = events.sink()
+    let glass = std.sync.Mutex.new(Glass { trace })
+    let nudges = std.sync.Channel.unbounded<u64>()
+    scope {
+        let net_task = fork { network(settings, cmds, events_in, boot, net_bell) }
+        let reader = fork { read_commands(fd, glass, nudges, todo_in, events_in, reader_bell) }
+        let speaker = fork { speak(fd, glass, out, events_in) }
+        let glazier = fork { glaze(fd, glass, nudges) }
+        let b = match move (try boot.recv()) { .Ok(b) => b, .Err(_) => net.Boot.disabled(0.0, [0u8; 32]) }
+        let p = web.Page.open(net.Handle.make(move tx, move events, move b), web.PageOptions {
+            width: o.w, height: o.h, scale: o.scale, dark: o.dark, scripts: true, visuals: true, styles: true
+            native_depth: 640, memory_limit: 6_442_450_944, webgl: o.webgl
+        })
+        p.host.tools.connect(out.sink(), .None)
+        p.host.tools.desk = true
+        p.host.tools.automated = false
+        // Fields that ask for the keyboard get it in a tab behind others too.
+        p.host.tools.force_focus = true
+        p.host.tools.language = "en-US"
+        p.host.io.tap.mode = .Watch
+        let _ = p.set_content("", "about:blank")
+        let _ = p.set_zone(zone)
+        let t = Tab { trace, check, committed: std.perf.now_ns() }
+        if o.url != "" { go(mut t, mut p, o.url) }
+        // The network has the address first; the fonts of the system can be found meanwhile.
+        p.host.start_fonts()
+        turns(mut t, mut p, fd, glass, nudges, todo, mut poller, bell)
+        // The window has gone and nobody waits for us to tidy up.
+        std.os.exit(0)
+        p.close()
+        std.sync.Channel.close(cmds)
+        let _ = std.tasks.Task.join_ok(move net_task)
+        std.tasks.Task.join_ok(move reader)
+        std.sync.Channel.close(out)
+        std.tasks.Task.join_ok(move speaker)
+        std.sync.Channel.close(nudges)
+        std.tasks.Task.join_ok(move glazier)
+    }
+    let _ = std.sync.Mutex.into_inner(move glass)
+    nudges.release()
+    events_in.release()
+    cmds.release()
+    out.release()
+    todo_in.release()
+    todo.release()
+    std.sync.Channel.close_drain(move boot, { move b => b.release() })
+    std.sync.Channel.close_drain(move net_bell, { move b => b.release() })
+    std.sync.Channel.close_drain(move reader_bell, { move b => b.release() })
+    bell.release()
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let .Some(o) = options(std.os.args()) else {
+            std.sys.Stdio.eprintln("usage: lood-page --socket PATH --width W --height H --scale S --dark 0|1 [URL]")
+            return 2
+        }
+        let cache = std.path.join(std.sys.Env.var("XDG_CACHE_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? "/tmp", ".cache"), "lood")
+        let config = net.Config { profile_dir: cache.clone(), cache_dir: std.path.join(cache, "http") }
+        for dir in (std.sys.Env.var("LOOD_FONTS") ?? "").split(":") { if dir != "" { config.font_dirs.push(base.own(dir)) } }
+        let settings = net.host_paths(config)
+        let zone = zone_name()
+        let trace = (std.sys.Env.var("LOOD_TRACE") ?? "") != ""
+        o.webgl = (std.sys.Env.var("LOOD_WEBGL") ?? "") != ""
+        let check = (std.sys.Env.var("LOOD_CHECK") ?? "") != ""
+        let fd = std.os.unix_connect(o.socket) catch { _ => {
+            std.sys.Stdio.eprintln("lood-page: nobody listens at ${o.socket}")
+            return 3
+        } }
+        widen(fd.borrow().raw_fd())
+        run(o, settings, zone, trace, check, fd)
+        let _ = try std.os.close(move fd)
+        0
+    }
+}

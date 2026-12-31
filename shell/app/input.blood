@@ -1,0 +1,227 @@
+/// Pointer and keys over a page, turned into what the page is told.
+namespace lood
+
+struct KeyName { key: str, code: str, vk: u32, text: str = "" }
+
+priv fn named(key: str, vk: u32) -> KeyName { KeyName { key: key.clone(), code: key.clone(), vk } }
+
+priv fn key_name(k: ui.KeyIn) -> KeyName {
+    match k {
+        .Tab => named("Tab", 9)
+        .Enter => KeyName { text: "\r", ..named("Enter", 13) }
+        .Escape => named("Escape", 27)
+        .Backspace => named("Backspace", 8)
+        .Space => KeyName { key: " ", code: "Space", vk: 32, text: " " }
+        .Insert => named("Insert", 45)
+        .Delete => named("Delete", 46)
+        .Home => named("Home", 36)
+        .End => named("End", 35)
+        .PageUp => named("PageUp", 33)
+        .PageDown => named("PageDown", 34)
+        .Left => named("ArrowLeft", 37)
+        .Up => named("ArrowUp", 38)
+        .Right => named("ArrowRight", 39)
+        .Down => named("ArrowDown", 40)
+        .F { n } => named("F$n", 111 + n.to_u32())
+        .Char { ch } => {
+            let key = ""
+            key.push_scalar(ch)
+            let code = ""
+            let vk: u32 = 0
+            if ch >= 'a' && ch <= 'z' {
+                vk = ch - 32
+                code.push("Key")
+                code.push_scalar(vk)
+            } else if ch >= '0' && ch <= '9' {
+                vk = ch
+                code.push("Digit")
+                code.push_scalar(ch)
+            }
+            KeyName { key, code, vk }
+        }
+        _ => KeyName { key: "", code: "", vk: 0 }
+    }
+}
+
+/// One letter that came as text was one key, and pages listen for keys. Anything longer is not.
+fn letter(text: str) -> Option<KeyName> {
+    if text == "" || std.text.scalar_len(text.byte(0)) != text.len() { return .None }
+    let ch = std.text.scalar_at(text, 0)
+    let k = key_name(.Char { ch: if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch } })
+    .Some(KeyName { key: text.clone(), code: k.code.clone(), vk: k.vk, text: text.clone() })
+}
+
+priv fn mod_bits(m: ui.Mods) -> u32 {
+    (if m.shift { MOD_SHIFT } else { 0 }) | (if m.cmd { MOD_CTRL } else { 0 }) | (if m.opt { MOD_ALT } else { 0 })
+        | (if m.ctrl { MOD_SUPER } else { 0 })
+}
+
+/// `button` as the page counts it, and its bit in `buttons`.
+priv fn button_code(b: ui.Button) -> (i32, u32) {
+    match b { .Left => (0, 1), .Middle => (1, 4), .Right => (2, 2) }
+}
+
+/// Ctrl chords a page may have. The window keeps the others.
+priv fn page_chord(ch: u32) -> bool { ch == 'a' || ch == 'c' || ch == 'v' || ch == 'x' || ch == 'z' }
+
+/// Whether the page gets this, or the window's own shortcuts do.
+fn page_wants(e: ui.InputEvent) -> bool {
+    match e.kind {
+        .Key { key, .. } => {
+            // These open the menu of a field that has one.
+            if !e.mods.cmd && !e.mods.ctrl && (if e.mods.opt { key is .Up | .Down } else { key is .F { n: 4 } }) { return true }
+            if on_mac() && e.mods.opt && !e.mods.cmd && !e.mods.ctrl { return key is .Left | .Right | .Backspace | .Delete }
+            if e.mods.opt || e.mods.ctrl { return false }
+            if key is .F { .. } { return false }
+            if !e.mods.cmd { return true }
+            match key { .Char { ch } => page_chord(ch) && (!e.mods.shift || ch == 'z'), .Left | .Right | .Backspace | .Home | .End => true, _ => false }
+        }
+        // Alt with a digit comes as the digit, typed. On a Mac Option is for typing: `@` or an accent.
+        .Text { .. } => (!e.mods.opt || on_mac()) && !e.mods.ctrl
+        .Composing { .. } | .KeyUp { .. } | .Mods | .Focus | .Blur => false
+        _ => true
+    }
+}
+
+/// One notch of a wheel arrives as 24 points; pages expect about a hundred.
+const NOTCH: f32 = 4.4
+
+fn page_input(mut s: St, id: u64, e: ui.InputEvent) {
+    let .Some(i) = s.find(id) else { return }
+    if s.tabs[i].ask.open && ask_input(mut s, id, e) { return }
+    if s.choosing(id) && choice_keys(mut s, id, e) { return }
+    // The search ends first, also from within the page.
+    if s.tabs[i].find.open && e.kind is .Key { key: .Escape, .. } { s.find_shut(i); return }
+    let zoom = s.tabs[i].zoom
+    let x = e.x / zoom
+    let y = e.y / zoom
+    let mods = mod_bits(e.mods)
+    if e.kind is .Down { .. } || e.kind is .Up { .. } || e.kind is .Key { .. } || e.kind is .Text { .. } { s.tabs[i].touched = s.now; s.tabs[i].caret_at = s.now; s.tabs[i].used = true }
+    if !(e.kind is .Move | .Leave | .KeyUp { .. } | .Mods) { s.tip = ""; if !(e.kind is .Up { .. }) { s.hush(id) } }
+    match e.kind {
+        .Move => {
+            s.over = id
+            // It comes where the pointer rests, and then stays there.
+            if !s.tip_up() { s.tip_at = s.now; s.tip_x = e.rect.x + e.x; s.tip_y = e.rect.y + e.y }
+            s.tell(id, Cmd { op: "move", x, y, buttons: s.held, mods })
+        }
+        .Leave => {
+            s.over = 0
+            s.tip = ""
+            s.tabs[i].link = ""
+            s.tell(id, Cmd { op: "leave" })
+        }
+        .Down { button, clicks } => {
+            let p = s.spaces[s.space]
+            s.on_beside = p.beside == id
+            s.menu = .None
+            let (b, bit) = button_code(button)
+            s.held |= bit
+            s.soon = .None
+            s.keep_name()
+            if button is .Right && (s.tabs[i].link != "" || mods == 0 || mods == MOD_SHIFT) {
+                s.held &= ~bit
+                let m = Menu { x: e.rect.x + e.x, y: e.rect.y + e.y, tab: id, link: s.tabs[i].link.clone(), page: true }
+                // With Shift it is ours, whatever the page thinks of that.
+                if mods == MOD_SHIFT || !s.tabs[i].live || s.tabs[i].error != "" { s.menu = .Some(m) } else { s.ask_menu(move m, x, y, mods) }
+                return
+            }
+            s.tell(id, Cmd { op: "down", x, y, button: b, buttons: s.held, count: clicks.to_i32(), mods })
+        }
+        .Up { button } => {
+            let (b, bit) = button_code(button)
+            if s.held & bit == 0 { return }
+            s.held &= ~bit
+            s.tell(id, Cmd { op: "up", x, y, button: b, buttons: s.held, count: 1, mods })
+        }
+        .Cancel => {
+            if s.held != 0 { s.tell(id, Cmd { op: "up", x, y, button: 0, buttons: 0, count: 1, mods }) }
+            s.held = 0
+        }
+        .Wheel { dx, dy, precise } => {
+            if precise {
+                s.tell(id, Cmd { op: "wheel", x, y, dx: dx / zoom, dy: dy / zoom, mods })
+            } else {
+                // Spread over the next frames, so that a notch glides.
+                let left = if s.wheel.tab == id { s.wheel.left } else { 0.0 }
+                s.wheel = Wheel { tab: id, left: left + dy * NOTCH / zoom, x, y, mods, due: s.now }
+            }
+        }
+        .Key { key, .. } => {
+            if e.mods.cmd && key is .Char { ch } {
+                if ch == 'c' { s.clip_page(id, .Copy); return }
+                if ch == 'x' { s.clip_page(id, .Cut); return }
+                if ch == 'v' { s.clip_page(id, .Paste); return }
+            }
+            let k = key_name(key)
+            let text = if e.mods.cmd { "" } else { k.text.clone() }
+            s.tell(id, Cmd { op: "key", key: k.key.clone(), code: k.code.clone(), vk: k.vk, text, mods })
+        }
+        .Text { text } => match letter(text) {
+            .Some(k) => s.tell(id, Cmd { op: "key", key: k.key.clone(), code: k.code.clone(), vk: k.vk, text: k.text.clone(), mods })
+            .None => s.tell(id, Cmd { op: "text", text: text.clone(), mods })
+        }
+        _ => {}
+    }
+}
+
+fn St.clip_page(mut s: St, id: u64, how: Clip) {
+    let .Some(i) = s.find(id) else { return }
+    match how {
+        .Copy | .Cut => {
+            s.tabs[i].copied_at = s.now
+            s.tell(id, Cmd { op: if how == .Cut { "cut" } else { "copy" } })
+        }
+        .Paste => s.want_paste = id
+    }
+}
+
+/// A page that hasn't answered by then gets our menu.
+const SOON_NS: u64 = 200_000_000
+
+/// A press of the right button on a page. The page hears of it first: it may have a menu of its own, and it knows what
+/// is selected.
+priv fn St.ask_menu(mut s: St, move m: Menu, x: f32, y: f32, mods: u32) {
+    s.soon_n = s.soon_n.wrapping_add(1)
+    if s.soon_n == 0 { s.soon_n = 1 }
+    s.soon_at = s.now
+    let id = m.tab
+    s.tell(id, Cmd { op: "down", x, y, button: 2, buttons: s.held | 2, count: 1, mods, seq: s.soon_n })
+    s.tell(id, Cmd { op: "up", x, y, button: 2, buttons: s.held, count: 1, mods })
+    s.soon = .Some(m)
+}
+
+/// The page said what is selected, and maybe that it has a menu for this press.
+fn hear_edit(mut s: St, i: u64, n: Note) {
+    s.tabs[i].takes = n.on
+    s.tabs[i].chosen = n.at
+    if n.seq == 0 || n.seq != s.soon_n { return }
+    if !(s.soon is .Some(m) && m.tab == s.tabs[i].id) { return }
+    if n.kind == "own" { s.soon = .None } else { s.soon_menu() }
+}
+
+fn St.menu_due(mut s: St) -> bool {
+    let there = match s.soon { .Some(m) => s.on_show(m.tab), .None => return false }
+    if there && s.now < s.soon_at + SOON_NS { return false }
+    if there { s.soon_menu() } else { s.soon = .None }
+    there
+}
+
+/// The menu that was waiting, for the link the page has named by now.
+priv fn St.soon_menu(mut s: St) {
+    let m = std.mem.replace(mut s.soon, .None) ?? return
+    let link = match s.find(m.tab) { .Some(i) => s.tabs[i].link.clone(), .None => return }
+    s.menu = .Some(Menu { link, ..m })
+}
+
+/// The share of a notch this frame takes: fast at first, then slower.
+fn wheel_step(mut s: St) {
+    if s.wheel.tab == 0 || s.now < s.wheel.due { return }
+    let part = s.wheel.left * 0.22
+    if part.abs() < 0.8 { part = s.wheel.left }
+    let w = s.wheel
+    s.tell(w.tab, Cmd { op: "wheel", x: w.x, y: w.y, dx: 0.0, dy: part, mods: w.mods })
+    s.wheel.left -= part
+    s.wheel.due = s.now + FRAME
+    if s.wheel.left.abs() < 0.5 { s.wheel.tab = 0 }
+}

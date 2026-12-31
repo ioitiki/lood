@@ -1,0 +1,57 @@
+--- a/ui/linux/shaders.wgsl.inc
++++ b/ui/linux/shaders.wgsl.inc
+@@ -173,14 +173,8 @@
+     let base = 0.5 * (1.0 - poly_erf(d * inv_s));
+     let delta = 3.0 * s * s / (2.0 * max(rad, 1e-3));
+     let arc = 0.6666667 * base + 0.3333333 * (0.5 * (1.0 - poly_erf((d + delta) * inv_s)));
+-    var corner_w = 0.0;
+-    if (q.x > 0.0 && q.y > 0.0) {
+-        corner_w = 1.0;
+-    } else if (q.y > 0.0) {
+-        corner_w = clamp(0.5 + q.x * (0.5 / s), 0.0, 1.0);
+-    } else if (q.x > 0.0) {
+-        corner_w = clamp(0.5 + q.y * (0.5 / s), 0.0, 1.0);
+-    }
++    // One rule on both sides of the corner's edges, so that no step shows there.
++    let corner_w = clamp(0.5 + min(q.x, q.y) * (0.5 / s), 0.0, 1.0);
+     return clamp(mix(base, arc, corner_w), 0.0, 1.0);
+ }
+ 
+--- a/ui/mac/shaders.metal.inc
++++ b/ui/mac/shaders.metal.inc
+@@ -148,14 +148,8 @@
+     float base = 0.5f * (1.0f - poly_erf(d * inv_s));
+     float delta = 3.0f * s * s / (2.0f * max(rad, 1e-3f));
+     float arc = 0.6666667f * base + 0.3333333f * (0.5f * (1.0f - poly_erf((d + delta) * inv_s)));
+-    float corner_w = 0.0f;
+-    if (q.x > 0.0f && q.y > 0.0f) {
+-        corner_w = 1.0f;
+-    } else if (q.y > 0.0f) {
+-        corner_w = clamp(0.5f + q.x * (0.5f / s), 0.0f, 1.0f);
+-    } else if (q.x > 0.0f) {
+-        corner_w = clamp(0.5f + q.y * (0.5f / s), 0.0f, 1.0f);
+-    }
++    // One rule on both sides of the corner's edges, so that no step shows there.
++    float corner_w = clamp(0.5f + min(q.x, q.y) * (0.5f / s), 0.0f, 1.0f);
+     return clamp(mix(base, arc, corner_w), 0.0f, 1.0f);
+ }
+ 
+--- a/ui/slab/field.blood
++++ b/ui/slab/field.blood
+@@ -301,7 +301,6 @@
+     let carried_scroll = shown.field_scroll
+     shown.field_scroll = .None
+     if fields.len == 0 { return }
+-    let selection_color = ui.Color.srgb(88u8, 132u8, 255u8, 0.32)
+     for f in fields {
+         let i = f.node.to_u64()
+         if i >= shown.presented.len() || i >= decl.len() || i >= shown.style.len() { continue }
+@@ -316,6 +315,8 @@
+         }
+         let st = shown.style[i]
+         let caret_color = field_caret_color(decl, shown.style.view_of(), i)
++        // A field with a caret of its own colour has the selection in that too.
++        let selection_color = match st.caret_ink { .Some(c) => c.with_alpha(0.32), .None => ui.Color.srgb(88u8, 132u8, 255u8, 0.32) }
+         let tr = button_text_rect_in(at, st.pad, laid.is_cell_medium())
+         let value_len = f.value_len
+         let text_at = decl.text_at[i]

@@ -1,0 +1,183 @@
+/// The mark: an "l" in one stroke of the pen. The window knows the pen's way, so it can write it.
+namespace lood
+
+/// The one colour that is the same in every space.
+priv const INK: (u8, u8, u8) = (0xfd, 0x1e, 0x05)
+
+/// The pen's way in a square of 512: x, y and half the stroke's width, then how each of them changes
+/// there; a cubic runs from row to row. Fitted to assets/lood.svg, nowhere more than half a unit off.
+priv const PEN: [f32; 90] = [
+    101.7, 405.6, 23.7, -18.9, -21.3, 21.9
+    92.9, 377.0, 41.4, 11.4, -43.1, 9.2
+    134.4, 325.1, 40.2, 71.3, -47.6, -9.2
+    220.9, 282.4, 30.7, 87.3, -50.5, -4.2
+    292.0, 218.7, 32.8, 52.2, -69.6, 3.9
+    322.4, 152.9, 35.8, 8.6, -59.6, 3.9
+    309.0, 106.7, 38.2, -35.5, -28.1, -3.5
+    258.6, 106.0, 30.9, -57.8, 31.3, -4.8
+    204.7, 167.2, 30.6, -46.3, 84.4, -0.2
+    178.4, 261.9, 28.8, 2.3, 99.0, -0.9
+    210.5, 349.0, 30.7, 54.4, 64.7, 4.0
+    275.8, 385.8, 36.3, 72.4, 13.9, 7.4
+    347.7, 384.9, 44.4, 67.5, -12.4, 7.6
+    402.3, 370.6, 47.1, 37.0, -9.6, -5.4
+    424.3, 368.4, 34.3, 14.6, 1.4, -16.6
+]
+priv const ROWS: u64 = 15
+priv const FINE: u64 = 14
+/// The part of the square the mark fills, with a little air.
+priv const LEFT: f32 = 39.0
+priv const TOP: f32 = 31.0
+priv const SPAN: f32 = 432.0
+
+/// A point on the way: where, half how wide, and how much of the way is behind it.
+@derive(Copy)
+priv struct Dot { x: f32, y: f32, r: f32, at: f32 }
+
+/// The number at `p` of `PEN`, `t` of the way to the next row.
+priv fn cubic(p: u64, t: f32) -> f32 {
+    let (t2, t3) = (t * t, t * t * t)
+    (2.0 * t3 - 3.0 * t2 + 1.0) * PEN[p] + (t3 - 2.0 * t2 + t) * PEN[p + 3] + (3.0 * t2 - 2.0 * t3) * PEN[p + 6] + (t3 - t2) * PEN[p + 9]
+}
+
+priv fn way() -> Vec<Dot> {
+    let v: Vec<Dot> = []
+    let len = 0.0f32
+    for k in 0..(ROWS - 1) * FINE + 1 {
+        let row = std.num.min<u64>(k / FINE, ROWS - 2)
+        let t = (k - row * FINE).to_f32() / FINE.to_f32()
+        let p = row * 6
+        let (x, y, r) = (cubic(p, t), cubic(p + 1, t), cubic(p + 2, t))
+        if k > 0 { let b = v[k - 1]; len += std.f32.hypot(x - b.x, y - b.y) }
+        v.push(Dot { x, y, r, at: len })
+    }
+    for i in 0..v.len() { v[i].at = v[i].at / len }
+    v
+}
+
+/// The mark at one size: for each pixel how much of it is ink in the end, and when the pen comes to
+/// it and leaves it for good, from 0 to 1.
+pub struct Mark {
+    side: u64 = 0
+    cover: Vec<f32> = []
+    first: Vec<f32> = []
+    last: Vec<f32> = []
+}
+
+fn Mark.new(side: u64) -> Mark {
+    let m = Mark { side }
+    let dots = way()
+    let unit = SPAN / side.to_f32()
+    for py in 0..side {
+        for px in 0..side {
+            let x = LEFT + (px.to_f32() + 0.5) * unit
+            let y = TOP + (py.to_f32() + 0.5) * unit
+            let near = 1e9f32
+            let (first, last, best) = (2.0f32, -1.0f32, 0.0f32)
+            let (was, was_at) = (1e9f32, 0.0f32)
+            for d in dots {
+                let gap = std.f32.hypot(x - d.x, y - d.y) - d.r
+                if gap < near { near = gap; best = d.at }
+                if gap < 0.0 {
+                    // Between two points, for a tip that is round and not a row of steps.
+                    if first > 1.0 { first = if was < 1e8 { was_at + (d.at - was_at) * was / (was - gap) } else { 0.0 } }
+                    last = d.at
+                }
+                was = gap
+                was_at = d.at
+            }
+            if first > 1.0 { first = best }
+            if last < 0.0 { last = best }
+            m.cover.push(ui.clamp01(0.5 - near / unit))
+            m.first.push(first)
+            m.last.push(last)
+        }
+    }
+    m
+}
+
+/// The stroke from `from` to `to`, the rest at `ghost`, as RGBA. One of the two ends has to be the
+/// mark's own.
+fn Mark.paint(m: Mark, from: f32, to: f32, ghost: f32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(m.side * m.side * 4)
+    // About a pixel of the way, over which the ink comes and goes.
+    let soft = std.f32.max(SPAN / std.f32.max(m.side.to_f32(), 1.0) * 1.2 / 973.0, 0.0005)
+    let head = to * (1.0 + soft)
+    let tail = from * (1.0 + soft) - soft
+    for i in 0..m.cover.len() {
+        let seen = std.f32.min(ui.clamp01((head - m.first[i]) / soft), ui.clamp01((m.last[i] - tail) / soft))
+        out.push(INK.0)
+        out.push(INK.1)
+        out.push(INK.2)
+        out.push((m.cover[i] * mix(ghost, 1.0, seen) * 255.0 + 0.5).to_u8())
+    }
+    out
+}
+
+/// Until the pen is put down: what was there before has faded by then.
+priv const LEAD_NS: f32 = 170.0e6
+priv const WRITE_NS: f32 = 950.0e6
+priv const REST_NS: f32 = 380.0e6
+priv const LIFT_NS: f32 = 620.0e6
+priv const GAP_NS: f32 = 140.0e6
+
+priv fn ease(t: f32) -> f32 {
+    let x = ui.clamp01(t)
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// A hand sets off at once and slows down towards the end.
+priv fn hand(t: f32) -> f32 {
+    let x = ui.clamp01(t)
+    (ease(x) + x * (2.0 - x)) * 0.5
+}
+
+/// Where the stroke starts and ends `ns` after the pen was put down. Again and again if it is to
+/// `go_on`: written, there for a moment, then drawn in after itself.
+fn pen_at(ns: u64, go_on: bool) -> (f32, f32) {
+    let lead = LEAD_NS.to_u64()
+    if ns < lead { return (0.0, 0.0) }
+    let round = (WRITE_NS + REST_NS + LIFT_NS + GAP_NS).to_u64()
+    let t = (if go_on { (ns - lead) % round } else { ns - lead }).to_f32()
+    if t < WRITE_NS { return (0.0, hand(t / WRITE_NS)) }
+    if !go_on || t < WRITE_NS + REST_NS { return (0.0, 1.0) }
+    (ease((t - WRITE_NS - REST_NS) / LIFT_NS), 1.0)
+}
+
+/// What can be seen of the way ahead, while a page is awaited.
+const GHOST: f32 = 0.13
+
+/// How large the window shows it, in points.
+const MARK: f32 = 92.0
+
+@derive(Copy, Eq)
+pub enum Writing { No, Once, Again }
+
+/// What the pen is to do: write once on a start page, go on while a page is on its way.
+fn St.pen_for(s: St) -> Writing {
+    let p = s.spaces[s.space]
+    let still = p.at == 0
+    for id in [p.at, p.beside] {
+        let .Some(i) = s.find(id) else { continue }
+        if !s.tabs[i].awaited() { continue }
+        if s.tabs[i].loading { return .Again }
+        // Loaded unseen, or stopped: nothing is on its way, but the mark is there.
+        still = true
+    }
+    if still { .Once } else { .No }
+}
+
+/// Whether there is nothing of the page to see yet, but there will be.
+fn Tab.awaited(t: Tab) -> bool { t.img.is_none() && (t.error == "" || t.loading) }
+
+/// When the pen was put down, for a mark that has been written and is now to be drawn in after itself
+/// first, or goes on being written.
+fn pen_onward(from: u64, now: u64) -> u64 {
+    let whole = (LEAD_NS + WRITE_NS).to_u64()
+    if now < from + whole { from } else { now - std.num.min<u64>(now, whole + REST_NS.to_u64()) }
+}
+
+fn mark<Msg>(s: St, mut v: ui.View<Msg>, key: str) {
+    if s.mark.is_none() { v.spacer(key, fixed(MARK), fixed(MARK)) } else { v.image(key, ui.Size { w: MARK, h: MARK }, s.mark) }
+    v.decorative()
+}

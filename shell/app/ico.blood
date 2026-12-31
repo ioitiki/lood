@@ -1,0 +1,190 @@
+/// Icons, drawn as strokes on a 16 by 16 grid.
+namespace lood
+
+@derive(Copy, Eq)
+pub enum Ico {
+    Side, Back, Forward, Reload, Stop, Close, Plus, Search, Lock, Globe, Pin, Unpin, Split, Moon, Sun, Copy, Clock
+    Tabs, Drop, Go, Warn, Trash, Twin, Check, Up, Down, Pen, Cut, Paste
+}
+
+priv struct Pen { k: f32, st: ui.canvas.StrokeStyle }
+
+priv fn Pen.at(p: Pen, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x * p.k, y * p.k) }
+
+priv fn Pen.line(p: Pen, mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32) {
+    c.line(p.at(x0, y0), p.at(x1, y1), p.st)
+}
+
+priv fn Pen.arc(p: Pen, mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, from: f32, to: f32) {
+    c.arc(p.at(x, y), r * p.k, from, to, p.st)
+}
+
+/// A rectangle with round corners.
+priv fn Pen.box(p: Pen, mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) {
+    p.line(mut c, x0 + r, y0, x1 - r, y0)
+    p.line(mut c, x0 + r, y1, x1 - r, y1)
+    p.line(mut c, x0, y0 + r, x0, y1 - r)
+    p.line(mut c, x1, y0 + r, x1, y1 - r)
+    p.arc(mut c, x0 + r, y0 + r, r, 3.1416, 4.7124)
+    p.arc(mut c, x1 - r, y0 + r, r, 4.7124, 6.2832)
+    p.arc(mut c, x1 - r, y1 - r, r, 0.0, 1.5708)
+    p.arc(mut c, x0 + r, y1 - r, r, 1.5708, 3.1416)
+}
+
+/// A drop of blood: the point at the top, round below.
+priv fn Pen.drop(p: Pen, mut c: ui.canvas.Ctx) {
+    c.cubic_bezier(p.at(8.0, 1.8), p.at(9.2, 4.4), p.at(12.4, 6.6), p.at(12.4, 9.9), p.st)
+    c.cubic_bezier(p.at(8.0, 1.8), p.at(6.8, 4.4), p.at(3.6, 6.6), p.at(3.6, 9.9), p.st)
+    p.arc(mut c, 8.0, 9.9, 4.4, 0.0, 3.1416)
+}
+
+fn paint_ico(ico: Ico, ink: ui.Color, weight: f32, mut c: ui.canvas.Ctx) {
+    let k = c.bounds.w / 16.0
+    let p = Pen { k, st: ui.canvas.StrokeStyle { width: weight * k, ink, caps: ui.CAP_ROUND } }
+    match ico {
+        .Side => {
+            p.box(mut c, 2.2, 3.0, 13.8, 13.0, 2.6)
+            p.line(mut c, 6.4, 3.2, 6.4, 12.8)
+        }
+        .Back => {
+            p.line(mut c, 9.8, 3.6, 5.4, 8.0)
+            p.line(mut c, 5.4, 8.0, 9.8, 12.4)
+        }
+        .Forward => {
+            p.line(mut c, 6.2, 3.6, 10.6, 8.0)
+            p.line(mut c, 10.6, 8.0, 6.2, 12.4)
+        }
+        .Reload => {
+            p.arc(mut c, 8.0, 8.0, 4.9, 0.30, 5.55)
+            p.line(mut c, 11.9, 2.4, 11.9, 5.0)
+            p.line(mut c, 11.9, 5.0, 9.3, 5.0)
+        }
+        .Stop | .Close => {
+            p.line(mut c, 4.6, 4.6, 11.4, 11.4)
+            p.line(mut c, 11.4, 4.6, 4.6, 11.4)
+        }
+        .Plus => {
+            p.line(mut c, 8.0, 3.4, 8.0, 12.6)
+            p.line(mut c, 3.4, 8.0, 12.6, 8.0)
+        }
+        .Search => {
+            p.arc(mut c, 7.0, 7.0, 4.2, 0.0, 6.2832)
+            p.line(mut c, 10.2, 10.2, 13.2, 13.2)
+        }
+        .Lock => {
+            p.box(mut c, 3.8, 7.2, 12.2, 13.2, 1.8)
+            p.arc(mut c, 8.0, 5.4, 2.5, 3.1416, 6.2832)
+            p.line(mut c, 5.5, 5.4, 5.5, 7.0)
+            p.line(mut c, 10.5, 5.4, 10.5, 7.0)
+        }
+        .Globe => {
+            p.arc(mut c, 8.0, 8.0, 5.6, 0.0, 6.2832)
+            p.line(mut c, 2.6, 8.0, 13.4, 8.0)
+            c.cubic_bezier(p.at(8.0, 2.4), p.at(4.7, 5.4), p.at(4.7, 10.6), p.at(8.0, 13.6), p.st)
+            c.cubic_bezier(p.at(8.0, 2.4), p.at(11.3, 5.4), p.at(11.3, 10.6), p.at(8.0, 13.6), p.st)
+        }
+        .Pin | .Unpin => {
+            p.line(mut c, 5.6, 2.8, 10.4, 2.8)
+            p.line(mut c, 6.4, 2.8, 6.0, 7.0)
+            p.line(mut c, 9.6, 2.8, 10.0, 7.0)
+            p.line(mut c, 6.0, 7.0, 4.2, 9.2)
+            p.line(mut c, 10.0, 7.0, 11.8, 9.2)
+            p.line(mut c, 4.2, 9.2, 11.8, 9.2)
+            p.line(mut c, 8.0, 9.4, 8.0, 13.4)
+            if ico == .Unpin { p.line(mut c, 3.0, 3.0, 13.0, 13.0) }
+        }
+        .Split => {
+            p.box(mut c, 2.2, 3.0, 7.0, 13.0, 1.8)
+            p.box(mut c, 9.0, 3.0, 13.8, 13.0, 1.8)
+        }
+        .Moon => {
+            p.arc(mut c, 8.0, 8.0, 5.2, 0.15, 4.40)
+            c.cubic_bezier(p.at(6.4, 3.05), p.at(5.6, 7.2), p.at(8.8, 10.4), p.at(13.1, 8.8), p.st)
+        }
+        .Sun => {
+            p.arc(mut c, 8.0, 8.0, 2.7, 0.0, 6.2832)
+            for i in 0..8u64 {
+                let r = i.to_f32() * 0.7854
+                let (s, q) = std.f32.sin_cos(r)
+                p.line(mut c, 8.0 + q * 4.9, 8.0 + s * 4.9, 8.0 + q * 6.1, 8.0 + s * 6.1)
+            }
+        }
+        .Copy | .Twin => {
+            p.box(mut c, 5.8, 5.8, 13.2, 13.2, 1.8)
+            p.line(mut c, 3.0, 9.4, 3.0, 4.6)
+            p.arc(mut c, 4.6, 4.6, 1.6, 3.1416, 4.7124)
+            p.line(mut c, 4.6, 3.0, 9.4, 3.0)
+        }
+        .Clock => {
+            p.arc(mut c, 8.0, 8.0, 5.6, 0.0, 6.2832)
+            p.line(mut c, 8.0, 4.8, 8.0, 8.2)
+            p.line(mut c, 8.0, 8.2, 10.2, 9.6)
+        }
+        .Tabs => {
+            p.box(mut c, 2.4, 5.2, 13.6, 13.0, 2.0)
+            p.line(mut c, 4.4, 2.8, 11.6, 2.8)
+        }
+        .Drop => p.drop(mut c)
+        .Go => {
+            p.line(mut c, 3.4, 8.0, 12.4, 8.0)
+            p.line(mut c, 8.6, 4.2, 12.4, 8.0)
+            p.line(mut c, 8.6, 11.8, 12.4, 8.0)
+        }
+        .Warn => {
+            p.arc(mut c, 8.0, 8.0, 5.8, 0.0, 6.2832)
+            p.line(mut c, 8.0, 4.9, 8.0, 8.6)
+            p.line(mut c, 8.0, 11.0, 8.0, 11.1)
+        }
+        .Check => {
+            p.line(mut c, 3.4, 8.6, 6.6, 11.8)
+            p.line(mut c, 6.6, 11.8, 12.8, 4.6)
+        }
+        .Up => {
+            p.line(mut c, 3.8, 10.0, 8.0, 5.8)
+            p.line(mut c, 8.0, 5.8, 12.2, 10.0)
+        }
+        .Down => {
+            p.line(mut c, 3.8, 6.2, 8.0, 10.4)
+            p.line(mut c, 8.0, 10.4, 12.2, 6.2)
+        }
+        .Pen => {
+            p.line(mut c, 3.4, 12.6, 4.1, 9.7)
+            p.line(mut c, 4.1, 9.7, 10.6, 3.2)
+            p.line(mut c, 10.6, 3.2, 12.8, 5.4)
+            p.line(mut c, 12.8, 5.4, 6.3, 11.9)
+            p.line(mut c, 6.3, 11.9, 3.4, 12.6)
+        }
+        .Cut => {
+            p.arc(mut c, 4.6, 11.6, 1.8, 0.0, 6.2832)
+            p.arc(mut c, 11.4, 11.6, 1.8, 0.0, 6.2832)
+            p.line(mut c, 5.6, 10.1, 11.0, 2.6)
+            p.line(mut c, 10.4, 10.1, 5.0, 2.6)
+        }
+        .Paste => {
+            p.box(mut c, 3.4, 3.8, 12.6, 13.6, 1.8)
+            p.box(mut c, 6.0, 2.4, 10.0, 5.2, 1.0)
+        }
+        .Trash => {
+            p.line(mut c, 3.2, 4.4, 12.8, 4.4)
+            p.line(mut c, 6.2, 2.6, 9.8, 2.6)
+            p.line(mut c, 4.4, 4.4, 5.0, 13.2)
+            p.line(mut c, 11.6, 4.4, 11.0, 13.2)
+            p.line(mut c, 5.0, 13.2, 11.0, 13.2)
+        }
+    }
+}
+
+/// An icon `size` points square.
+fn icon<Msg>(mut v: ui.View<Msg>, key: str, ico: Ico, size: f32, ink: ui.Color, weight: f32 = 1.35) {
+    v.canvas_static_styled(key, ui.Size { w: size, h: size }, ui.StyleId.none(), { mut c => paint_ico(ico, ink, weight, mut c) })
+    v.decorative()
+}
+
+/// A ring with a gap that turns: something is on its way.
+fn spinner<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static_styled(key, ui.Size { w: size, h: size }, ui.StyleId.none(), { mut c =>
+        let st = ui.canvas.StrokeStyle { width: size * 0.115, ink, caps: ui.CAP_ROUND, drift: .Spin { rad_per_s: 6.6 } }
+        c.arc(ui.canvas.Pt.new(size * 0.5, size * 0.5), size * 0.38, 0.0, 4.2, ui.canvas.StrokeStyle { tail_feather_px: size * 1.1, ..st })
+    })
+    v.decorative()
+}

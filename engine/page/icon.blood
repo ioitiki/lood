@@ -1,0 +1,105 @@
+/// The page's icon: which one, fetched, decoded, 32 or more pixels wide.
+namespace page
+
+/// How well an icon would do. Bigger is better, up to what a tab needs. A drawing is for sites that have no
+/// picture: the engine doesn't know all of SVG.
+fn icon_worth(rel: Vec<str>, sizes: str, kind: str, url: str) -> i32 {
+    let path = web.lower(url[..url.find("?") ?? url.len()])
+    if kind.contains("svg") || path.ends_with(".svg") { return if rel.contains("icon") { 1 } else { -1 } }
+    let worth: i32 = 0
+    if rel.contains("icon") { worth = 50 } else if rel.contains("apple-touch-icon") || rel.contains("apple-touch-icon-precomposed") { worth = 30 } else { return -1 }
+    let best: i32 = 0
+    for s in web.lower(sizes).split(" ") {
+        let w = (std.num.parse_u64(s[..s.find("x") ?? s.len()]) ?? 0).to_i32()
+        let score: i32 = if w == 0 { 0 } else if w < 32 { 5 } else if w <= 64 { 40 } else if w <= 128 { 30 } else { 20 }
+        best = std.num.max(best, score)
+    }
+    worth + best
+}
+
+/// Start fetching the icon once the page's head is there.
+fn want_icon(mut t: Tab, mut p: web.Page) {
+    if !t.icon_due || t.nav.is_some() { return }
+    p.host.enter(p.top)
+    if !(p.host.view.phase is .Interactive | .Complete) { return }
+    if p.host.doc.url.starts_with("about:") || !p.host.doc.url.starts_with("http") { t.icon_due = false; return }
+    t.icon_due = false
+    let best: i32 = 0
+    let from = ""
+    for n in head_nodes(p.host.doc, base.atom.LINK) {
+        let rel = words(attr(p.host.doc, n, "rel"))
+        let url = p.host.resolve(attr(p.host.doc, n, "href")) ?? ""
+        if url == "" { continue }
+        let worth = icon_worth(rel, attr(p.host.doc, n, "sizes"), web.lower(attr(p.host.doc, n, "type")), url)
+        if worth > best { best = worth; from = move url }
+    }
+    if from == "" { from = p.host.resolve("/favicon.ico") ?? "" }
+    if from == "" || from == t.icon_url { return }
+    t.icon_url = from.clone()
+    t.icon_body = std.bytes.Bytes.new()
+    p.host.io.tap.bodies = true
+    let id = p.host.io.start(net.Request { url: move from, dest: .Image, stream: true, referrer: p.host.doc.url.clone() })
+    t.icon_req = id.raw
+}
+
+fn icon_data(mut t: Tab, bytes: [u8]) {
+    if t.icon_body.len() + bytes.len() <= 4_194_304 { t.icon_body.push_bytes(bytes) }
+}
+
+fn icon_done(mut t: Tab, mut p: web.Page, fd: std.os.Fd, ok: bool) needs { std.os.Libc } {
+    t.icon_req = 0
+    p.host.io.tap.bodies = false
+    let body = std.mem.replace(mut t.icon_body, std.bytes.Bytes.new()).into_vec()
+    if !ok || body.is_empty() { return }
+    let made = p.host.svg_picture(body.clone(), 64)
+    if made.is_none() {
+        made = match paint.probe(move body) {
+            .Encoded(e) => e.decode(32.0, 32.0)
+            .Pixels(b) => .Some(b.clone())
+            _ => .None
+        }
+    }
+    if made is .Some(b) {
+        if b.w == 0 || b.h == 0 { return }
+        let small = if b.w > 128 { shrink(b, 64) } else { b.clone() }
+        web.unpremultiply(mut small.px)
+        send_image(fd, KIND_ICON, small.w, small.h, small.px)
+    }
+}
+
+/// `m` at a width of `most` pixels at most, every pixel the mean of those it covers.
+fn shrink(m: raster.Bitmap, most: u32) -> raster.Bitmap {
+    if m.w <= most { return m.clone() }
+    let w = most
+    let h = std.num.max((m.h.to_u64() * most.to_u64() / m.w.to_u64()).to_u32(), 1)
+    let out = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4)
+    let stride = m.w.to_u64() * 4
+    for y in 0u32..h {
+        let y0 = y.to_u64() * m.h.to_u64() / h.to_u64()
+        let y1 = std.num.max((y.to_u64() + 1) * m.h.to_u64() / h.to_u64(), y0 + 1)
+        for x in 0u32..w {
+            let x0 = x.to_u64() * m.w.to_u64() / w.to_u64()
+            let x1 = std.num.max((x.to_u64() + 1) * m.w.to_u64() / w.to_u64(), x0 + 1)
+            let r: u32 = 0
+            let g: u32 = 0
+            let b: u32 = 0
+            let a: u32 = 0
+            for v in y0..y1 {
+                let at = v * stride + x0 * 4
+                for _u in x0..x1 {
+                    r += m.px[at].to_u32()
+                    g += m.px[at + 1].to_u32()
+                    b += m.px[at + 2].to_u32()
+                    a += m.px[at + 3].to_u32()
+                    at += 4
+                }
+            }
+            let n = ((y1 - y0) * (x1 - x0)).to_u32()
+            out.push((r / n).to_u8())
+            out.push((g / n).to_u8())
+            out.push((b / n).to_u8())
+            out.push((a / n).to_u8())
+        }
+    }
+    raster.Bitmap { w, h, px: move out }
+}

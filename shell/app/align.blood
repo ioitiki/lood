@@ -1,0 +1,47 @@
+/// Where a page keeps its content when it becomes wider or narrower. The card slides to its new size over a picture that
+/// has it already, and the content must not jump meanwhile: what stands in the middle of the page has to stay in the
+/// middle of the card.
+namespace lood
+
+/// A picture is remembered by some of its lines, one byte for a point: enough to find it again further along.
+priv const LINE_FIRST: u64 = 12
+priv const LINE_STEP: u64 = 29
+priv const LINES: u64 = 36
+
+fn lines_of(px: [u8], w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for k in 0..LINES {
+        let y = LINE_FIRST + k * LINE_STEP
+        if y >= h { break }
+        for x in 0..w { out.push(px[(y * w + x) * 4 + 1]) }
+    }
+    out
+}
+
+/// Whether what was on `old`, `ow` wide, went along with the middle from there to `new`, or else with the left edge.
+/// Nothing if the two don't tell, being almost of one width or blank or too different.
+fn keeps_middle(old: [u8], ow: u64, new: [u8], nw: u64) -> Option<bool> {
+    if ow == 0 || nw == 0 { return .None }
+    let (thin, tw, wide, ww) = if ow < nw { (old, ow, new, nw) } else { (new, nw, old, ow) }
+    if ww - tw < 8 { return .None }
+    let half = (ww - tw) / 2
+    let (left, middle) = (0u64, 0u64)
+    for k in 0..std.num.min<u64>(thin.len() / tw, wide.len() / ww) {
+        for x in 0..tw {
+            let a = thin[k * tw + x]
+            left += apart(a, wide[k * ww + x])
+            middle += apart(a, wide[k * ww + x + half])
+        }
+    }
+    if middle * 4 < left * 3 { return .Some(true) }
+    if left * 4 < middle * 3 { return .Some(false) }
+    .None
+}
+
+priv fn apart(a: u8, b: u8) -> u64 { if a > b { (a - b).to_u64() } else { (b - a).to_u64() } }
+
+/// How far right of the card's left edge the picture of a page belongs while the card, `w` wide, isn't as wide as it.
+fn Tab.lean(t: Tab, w: f32, scale: f32) -> f32 {
+    let off = (w - t.iw / scale) * 0.5
+    if t.middle && off.abs() >= 1.0 { off } else { 0.0 }
+}

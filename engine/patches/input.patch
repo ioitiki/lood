@@ -1,0 +1,3263 @@
+--- a/engine/web/date_edit.blood
++++ b/engine/web/date_edit.blood
+@@ -0,0 +1,428 @@
++/// Dates, times and colours typed into their fields, a part at a time. Added by lood.
++namespace web
++
++@derive(Copy, Eq)
++priv enum DatePart { Month, Day, Year, Week, Hour, Minute, Second, Half }
++
++priv const MONTH_NAMES: [str; 12] = ["January","February","March","April","May","June","July","August","September","October","November","December"]
++
++/// The parts of a kind of field as they are drawn: `date_label` in paint/fields.blood.
++priv fn date_order(kind: str, seconds: bool) -> Vec<DatePart> {
++    let out: Vec<DatePart> = match kind {
++        "month" => [.Month, .Year]
++        "week" => [.Week, .Year]
++        "time" => []
++        _ => [.Month, .Day, .Year]
++    }
++    if kind is "time" | "datetime-local" {
++        out.push(.Hour)
++        out.push(.Minute)
++        if seconds { out.push(.Second) }
++        out.push(.Half)
++    }
++    out
++}
++
++/// The parts of the field, and what is in them.
++priv fn date_parts(h: Host, n: base.NodeId, kind: str) -> (Vec<DatePart>, Vec<i32>) {
++    let ix = h.html_api.fields.get(html_key(h, n)) ?? NO_SLOT
++    if ix < h.html_api.data.len() && h.html_api.data[ix].dirty && !h.html_api.data[ix].parts.is_empty() {
++        let parts: Vec<i32> = []
++        for x in h.html_api.data[ix].parts { parts.push(x.to_i32() - 1) }
++        let short = date_order(kind, false)
++        if parts.len() == short.len() { return (short, parts) }
++        let long = date_order(kind, true)
++        if parts.len() == long.len() { return (long, parts) }
++    }
++    let value = field_raw(h, n)
++    let t = value.find("T") ?? value.len()
++    let clock: view str = if kind == "time" { value } else { value[std.num.min(t + 1, value.len())..] }
++    let order = date_order(kind, clock.len() >= 8)
++    let day = base.own(value[..t])
++    let fields: Vec<str> = []
++    for x in day.split("-") { fields.push(base.own(x)) }
++    let hour = if clock.len() >= 5 { decimal_field(clock[..2], 2, 2).to_i32() } else { -1 }
++    let parts: Vec<i32> = []
++    for p in order {
++        parts.push(if value == "" { -1 } else {
++            match p {
++                .Year => decimal_field(fields[0], 4, 48).to_i32()
++                .Month => decimal_field(fields[1], 2, 2).to_i32()
++                .Day => decimal_field(fields[2], 2, 2).to_i32()
++                .Week => decimal_field(fields[1][1..], 2, 2).to_i32()
++                .Hour => (hour + 11) % 12 + 1
++                .Minute => decimal_field(clock[3..5], 2, 2).to_i32()
++                .Second => decimal_field(clock[6..8], 2, 2).to_i32()
++                .Half => hour / 12
++            }
++        })
++    }
++    (order, parts)
++}
++
++priv fn part_of(order: Vec<DatePart>, parts: Vec<i32>, p: DatePart) -> i32 {
++    for i in 0..order.len() { if order[i] == p { return parts[i] } }
++    -1
++}
++
++/// The value that the parts make, "" while something is missing or there is no such day.
++priv fn date_value(kind: str, order: Vec<DatePart>, parts: Vec<i32>) -> str {
++    if parts.any({ x => x < 0 }) { return "" }
++    let year = digits(part_of(order, parts, .Year).to_i64(), 4)
++    let month = digits(part_of(order, parts, .Month).to_i64(), 2)
++    let out = match kind {
++        "month" => "$year-$month"
++        "week" => "$year-W${digits(part_of(order, parts, .Week).to_i64(), 2)}"
++        "time" => ""
++        _ => "$year-$month-${digits(part_of(order, parts, .Day).to_i64(), 2)}"
++    }
++    if kind is "time" | "datetime-local" {
++        if kind != "time" { out.push("T") }
++        out.push(digits((part_of(order, parts, .Hour) % 12 + part_of(order, parts, .Half) * 12).to_i64(), 2))
++        out.push(":${digits(part_of(order, parts, .Minute).to_i64(), 2)}")
++        let s = part_of(order, parts, .Second)
++        if s >= 0 { out.push(":${digits(s.to_i64(), 2)}") }
++    }
++    if input_parse(kind, out).is_finite() { out } else { "" }
++}
++
++/// What a field shows for its parts.
++priv fn date_shown(kind: str, order: Vec<DatePart>, parts: Vec<i32>) -> str {
++    let out = if kind == "week" { "Week " } else { "" }
++    for i in 0..order.len() {
++        let p = order[i]
++        let x = parts[i]
++        if i > 0 {
++            out.push(match p {
++                .Hour => ", "
++                .Minute | .Second => ":"
++                .Half => " "
++                .Year if kind == "month" => " "
++                .Year if kind == "week" => ", "
++                _ => "/"
++            })
++        }
++        let named = p == .Month && kind == "month"
++        out.push(match p {
++            .Half => if x < 0 { "--" } else if x == 0 { "AM" } else { "PM" }
++            .Month if named => if x < 1 { "---------" } else { base.own(MONTH_NAMES[(x - 1).to_u64()]) }
++            .Month if x < 0 => "mm"
++            .Day if x < 0 => "dd"
++            .Year if x < 0 => if kind is "month" | "week" { "----" } else { "yyyy" }
++            _ if x < 0 => "--"
++            _ => digits(x.to_i64(), if p == .Year { 4 } else { 2 })
++        })
++    }
++    out
++}
++
++/// What the painter shows of a field in place of its value: a date that isn't complete, or a colour being typed.
++priv fn unfinished(h: Host, n: base.NodeId, kind: str) -> Option<str> {
++    let ix = h.html_api.fields.get(html_key(h, n)) ?? NO_SLOT
++    if ix >= h.html_api.data.len() { return .None }
++    if kind == "color" {
++        let typed: view str = h.html_api.data[ix].typed
++        return if typed == "" { .None } else { .Some("${paint.UNFINISHED}$typed") }
++    }
++    if !temporal(kind) || h.html_api.data[ix].parts.is_empty() { return .None }
++    let (order, parts) = date_parts(h, n, kind)
++    .Some("${paint.UNFINISHED}${date_shown(kind, order, parts)}")
++}
++
++/// The label of a date field, whether finished or not.
++priv fn date_now(h: Host, n: base.NodeId, kind: str) -> str {
++    let (order, parts) = date_parts(h, n, kind)
++    date_shown(kind, order, parts)
++}
++
++/// Where the part with the keys is in what the field shows.
++priv fn date_marked(h: Host, n: base.NodeId) -> Option<(u64, u64)> {
++    let kind = input_type(h.doc, n)
++    if !temporal(kind) || control_disabled(h.doc, n) || has_html(h.doc, n, "readonly") { return .None }
++    let ix = h.html_api.fields.get(html_key(h, n)) ?? NO_SLOT
++    let at = if ix < h.html_api.data.len() { h.html_api.data[ix].part.to_u64() } else { 0 }
++    let spans = paint.date_spans(date_now(h, n, kind))
++    if spans.is_empty() { return .None }
++    .Some(spans[std.num.min(at, spans.len() - 1)])
++}
++
++/// Which part has the keys when Tab gets to a date field.
++priv fn date_enter(mut h: Host, n: base.NodeId, back: bool) {
++    let kind = input_type(h.doc, n)
++    if html_tag(h.doc, n) != "input" || !temporal(kind) { return }
++    let last = date_parts(h, n, kind).0.len() - 1
++    let i = field_ix(mut h, n)
++    h.html_api.data[i].part = if back { last.to_u32() } else { 0 }
++}
++
++/// Tab goes from part to part first. False when it leaves the field.
++priv fn date_tab(mut rt: js.Runtime, n: base.NodeId, back: bool) -> bool {
++    if n.is_none() || html_tag(rt.host.doc, n) != "input" || !temporal(input_type(rt.host.doc, n)) { return false }
++    date_done(mut rt, n)
++    let kind = input_type(rt.host.doc, n)
++    let count = date_parts(rt.host, n, kind).0.len().to_u32()
++    let i = field_ix(mut rt.host, n)
++    let at = rt.host.html_api.data[i].part
++    if if back { at == 0 } else { at + 1 >= count } { return false }
++    rt.host.html_api.data[i].part = if back { at - 1 } else { at + 1 }
++    rt.host.doc.note_state(n)
++    true
++}
++
++/// A press on a date field: the part under it gets the keys.
++priv fn date_press(mut rt: js.Runtime, n: base.NodeId, p: base.Point) {
++    let kind = input_type(rt.host.doc, n)
++    let b = fresh_box(mut rt.host, n)
++    if b == layout.NONE { return }
++    let .Some(back) = turned_back(box_matrix(rt.host, b, layout.NONE)) else { return }
++    let edge = rt.host.view.tree.boxes[b].border
++    let pad = rt.host.view.tree.boxes[b].padding
++    let wide = rt.host.view.tree.boxes[b].w - edge.l - edge.r - pad.l - pad.r
++    let style = rt.host.view.tree.boxes[b].style
++    if style >= rt.host.view.styles.pool.len() { return }
++    let text = rt.host.view.styles.pool[style].text
++    if text >= rt.host.view.styles.texts.len() { return }
++    let ts = rt.host.view.styles.texts[text].clone()
++    date_done(mut rt, n)
++    let label = date_now(rt.host, n, kind)
++    let at = paint.date_part(mut rt.host.db, ts, label, back.apply(p.x, p.y).x - edge.l - pad.l, wide)
++    let i = field_ix(mut rt.host, n)
++    rt.host.html_api.data[i].part = at.to_u32()
++}
++
++/// The numbers a part can have. `most` days are in the month that stands there.
++priv fn part_range(order: Vec<DatePart>, parts: Vec<i32>, p: DatePart) -> (i32, i32) {
++    match p {
++        .Month | .Hour => (1, 12)
++        .Day => {
++            let m = part_of(order, parts, .Month)
++            let y = part_of(order, parts, .Year)
++            (1, if m < 1 { 31 } else if m == 2 { if y < 1 || (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)) { 29 } else { 28 } } else if m is 4 | 6 | 9 | 11 { 30 } else { 31 })
++        }
++        .Year => (1, 9999)
++        .Week => (1, 53)
++        .Minute | .Second => (0, 59)
++        .Half => (0, 1)
++    }
++}
++
++/// The parts of a date while keys change them.
++priv struct Parts {
++    kind: str
++    order: Vec<DatePart>
++    parts: Vec<i32>
++    at: u64
++    typed: str
++}
++
++priv fn Parts.next(mut d: Parts) {
++    d.typed = ""
++    if d.at + 1 < d.order.len() { d.at += 1 }
++}
++
++/// Type a letter. False for one that has no place in a date.
++priv fn Parts.take(mut d: Parts, ch: u32) -> bool {
++    let p = d.order[d.at]
++    if ch >= '0' && ch <= '9' {
++        if p == .Half { return true }
++        if d.typed != "" && !(d.typed.byte(0) >= '0' && d.typed.byte(0) <= '9') { d.typed = "" }
++        let before = d.typed.clone()
++        d.typed.push_scalar(ch)
++        let x = decimal_field(d.typed, 1, 4).to_i32()
++        let most = if p == .Day { 31 } else { part_range(d.order, d.parts, p).1 }
++        if p == .Hour && x > 12 && x < 24 {
++            // The hour of a clock with 24 of them.
++            d.parts[d.at] = x - 12
++            d.parts[d.parts.len() - 1] = 1
++            d.next()
++            return true
++        }
++        if x > most && before != "" {
++            // It can't belong to this part any more: it begins the next one.
++            if d.at + 1 < d.order.len() { d.next(); return d.take(ch) }
++            d.typed = ""
++            return d.take(ch)
++        }
++        d.parts[d.at] = std.num.min(x, most)
++        if p == .Hour && x == 0 && d.typed.len() == 2 { d.parts[d.at] = 12; d.parts[d.parts.len() - 1] = 0 }
++        if d.typed.len() >= (if p == .Year { 4u64 } else { 2 }) || (p != .Year && x * 10 > most) { d.next() }
++        return true
++    }
++    let low = if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch }
++    if low >= 'a' && low <= 'z' {
++        // The half of the day can be typed from where the minutes are.
++        if low is 'a' | 'p' && d.order[d.order.len() - 1] == .Half && p is .Minute | .Second | .Half {
++            d.parts[d.parts.len() - 1] = if low == 'a' { 0 } else { 1 }
++            d.at = d.order.len() - 1
++            d.typed = ""
++            return true
++        }
++        if p != .Month || d.kind != "month" { return true }
++        if d.typed != "" && d.typed.byte(0) <= '9' { d.typed = "" }
++        d.typed.push_scalar(low)
++        let fits: Vec<i32> = []
++        for i in 0..12u64 { if lower(MONTH_NAMES[i]).starts_with(d.typed) { fits.push(i.to_i32() + 1) } }
++        if fits.is_empty() {
++            let again = d.typed.len() > 1
++            d.typed = ""
++            return if again { d.take(ch) } else { true }
++        }
++        d.parts[d.at] = fits[0]
++        if fits.len() == 1 && d.typed.len() >= 3 { d.next() }
++        return true
++    }
++    if !(ch is '/' | '-' | '.' | ':' | ',' | ' ') { return false }
++    // The mark after a part that was full has nothing left to do.
++    if d.typed != "" { d.close(); d.next() }
++    true
++}
++
++/// The keys leave the part they are in. A year of one or two figures is one of ours, and a day, a month or an
++/// hour can't stay 0.
++priv fn Parts.close(mut d: Parts) {
++    let p = d.order[d.at]
++    if p == .Year && d.typed != "" && d.typed.len() < 3 { d.parts[d.at] += if d.parts[d.at] < 50 { 2000 } else { 1900 } }
++    if d.typed != "" && d.parts[d.at] == 0 && !(p is .Minute | .Second | .Half) { d.parts[d.at] = if p == .Hour { 12 } else { 1 } }
++    d.typed = ""
++}
++
++priv fn parts_of(mut h: Host, n: base.NodeId, kind: str) -> Parts {
++    let (order, parts) = date_parts(h, n, kind)
++    let i = field_ix(mut h, n)
++    let at = std.num.min(h.html_api.data[i].part.to_u64(), order.len() - 1)
++    Parts { kind: base.own(kind), order, parts, at, typed: h.html_api.data[i].typed.clone() }
++}
++
++/// Put changed parts back, and tell the page when the value is another. A year is one with its fourth figure,
++/// or when the keys leave it.
++priv fn date_put(mut rt: js.Runtime, n: base.NodeId, d: Parts) {
++    let i = field_ix(mut rt.host, n)
++    let old = field_raw(rt.host, n)
++    let going = d.order[d.at] == .Year && d.typed != ""
++    let value = if going { old.clone() } else { date_value(d.kind, d.order, d.parts) }
++    if value != old || !rt.host.html_api.data[i].dirty { field_set(mut rt.host, n, value.clone(), true) }
++    let whole = !going && value != ""
++    let kept: Vec<u32> = []
++    if !whole { for x in d.parts { kept.push((x + 1).to_u32()) } }
++    rt.host.html_api.data[i].parts = move kept
++    rt.host.html_api.data[i].part = d.at.to_u32()
++    rt.host.html_api.data[i].typed = d.typed.clone()
++    rt.host.html_api.data[i].user_edited = true
++    rt.host.html_api.data[i].bad_input = !whole && d.parts.any({ x => x >= 0 })
++    rt.host.doc.note_state(n)
++    if value != old { input_changed(mut rt, n) }
++}
++
++/// The keys leave the field, or Enter sends it: what is typed counts as it is.
++priv fn date_done(mut rt: js.Runtime, n: base.NodeId) {
++    if n.is_none() || !rt.host.doc.is_element(n, base.atom.INPUT) { return }
++    let kind = input_type(rt.host.doc, n)
++    let ix = rt.host.html_api.fields.get(html_key(rt.host, n)) ?? NO_SLOT
++    if !(temporal(kind) || kind == "color") || ix >= rt.host.html_api.data.len() || rt.host.html_api.data[ix].typed == "" { return }
++    if kind == "color" {
++        let typed = std.mem.take(mut rt.host.html_api.data[ix].typed)
++        if typed.len() == 4 { color_put(mut rt, n, typed) }
++        rt.host.doc.note_state(n)
++        return
++    }
++    let d = parts_of(mut rt.host, n, kind)
++    d.close()
++    date_put(mut rt, n, d)
++}
++
++/// A key in a date or time field.
++priv fn date_key(mut rt: js.Runtime, n: base.NodeId, kind: str, k: KeyStroke) {
++    let d = parts_of(mut rt.host, n, kind)
++    let fixed = has_html(rt.host.doc, n, "readonly")
++    match k.key {
++        "ArrowLeft" => { d.close(); if d.at > 0 { d.at -= 1 } }
++        "ArrowRight" => { d.close(); d.next() }
++        _ if fixed => return
++        "ArrowUp" | "ArrowDown" => { d.close(); date_step(mut rt, n, mut d, k.key == "ArrowUp") }
++        "Backspace" | "Delete" => {
++            d.typed = ""
++            if d.parts[d.at] >= 0 { d.parts[d.at] = -1 } else if d.at > 0 && k.key == "Backspace" { d.at -= 1 }
++        }
++        _ => if k.character == 0 || !d.take(k.character) { return }
++    }
++    date_put(mut rt, n, d)
++}
++
++/// One up or down in the part with the keys, round and round.
++priv fn date_step(mut rt: js.Runtime, n: base.NodeId, mut d: Parts, up: bool) {
++    let p = d.order[d.at]
++    let (lo, hi) = part_range(d.order, d.parts, p)
++    let by = 1
++    if p == .Minute {
++        // As far as the field's own step goes, when that is minutes.
++        let m = input_step(rt.host.doc, n, d.kind) / 60000.0
++        if m >= 1.0 && m <= 30.0 && m == m.round() && 60 % m.to_i32() == 0 { by = m.to_i32() }
++    }
++    let x = d.parts[d.at]
++    let to = if x < 0 {
++        if p == .Year { js.date.parts(rt.host.page_time_ms().to_i64()).year } else if up { lo } else { hi / by * by }
++    } else if up { (x / by + 1) * by } else { (x + by - 1) / by * by - by }
++    d.parts[d.at] = if to > hi { lo } else if to < lo { hi / by * by } else { to }
++    for i in 0..d.order.len() {
++        if d.order[i] == .Day { d.parts[i] = std.num.min(d.parts[i], part_range(d.order, d.parts, .Day).1) }
++    }
++}
++
++/// A key in a colour field: `#rrggbb`, or `#rgb` and Enter.
++priv fn color_key(mut rt: js.Runtime, n: base.NodeId, k: KeyStroke) {
++    if has_html(rt.host.doc, n, "readonly") { return }
++    let i = field_ix(mut rt.host, n)
++    let typed = rt.host.html_api.data[i].typed.clone()
++    let ch = k.character
++    if k.key == "Backspace" { typed = if typed.len() > 2 { base.own(typed[..typed.len() - 1]) } else { "" } }
++    else if ch == '#' { typed = "#" }
++    else if (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F') {
++        if typed == "" { typed = "#" }
++        typed.push_scalar(ch)
++    } else { return }
++    rt.host.html_api.data[i].typed = typed.clone()
++    if !rt.host.html_api.data[i].dirty { let now = field_raw(rt.host, n); field_set(mut rt.host, n, move now, false); rt.host.html_api.data[i].typed = typed.clone() }
++    if typed.len() == 7 {
++        rt.host.html_api.data[i].typed = ""
++        color_put(mut rt, n, typed)
++    }
++    rt.host.doc.note_state(n)
++}
++
++priv fn color_put(mut rt: js.Runtime, n: base.NodeId, color: str) {
++    let old = field_raw(rt.host, n)
++    HTMLInputElement_set_value(mut rt, n, color) catch { js.Throw { .. } => return }
++    if field_raw(rt.host, n) != old { input_changed(mut rt, n) }
++}
++
++/// Text put into a date or a colour field as a whole. True when it became the value.
++priv fn pick_text(mut rt: js.Runtime, n: base.NodeId, text: str) -> bool {
++    let kind = input_type(rt.host.doc, n)
++    let to = input_trim(text)
++    if kind == "color" {
++        if to.len() is 3 | 6 && !to.starts_with("#") && user_takes(rt.host.doc, n, "#$to") { to = "#$to" }
++        if !user_takes(rt.host.doc, n, to) { return false }
++    } else if !input_parse(kind, to).is_finite() {
++        let short = if kind == "date" { to.len() > 10 && to.byte(10) is 'T' | ' ' } else { kind == "month" && to.len() == 10 }
++        let head = if short { base.own(to[..if kind == "date" { 10u64 } else { 7 }]) } else { "" }
++        if short && input_parse(kind, head).is_finite() { to = head }
++        else {
++            // Not as programs write it: read it as if it were typed.
++            if !to.contains(if kind == "time" { ":" } else { "/" }) { return false }
++            let order = date_order(kind, false)
++            let none: Vec<i32> = []
++            for _ in order { none.push(-1) }
++            let d = Parts { kind: kind.clone(), order, parts: none, at: 0, typed: "" }
++            for c in to.chars() { if !d.take(0u32 + c) { return false } }
++            d.close()
++            to = date_value(kind, d.order, d.parts)
++        }
++    }
++    let old = field_raw(rt.host, n)
++    if to == "" { return false }
++    HTMLInputElement_set_value(mut rt, n, to) catch { js.Throw { .. } => return false }
++    rt.host.events.input.edited = n
++    let i = field_ix(mut rt.host, n)
++    rt.host.html_api.data[i].user_edited = true
++    field_raw(rt.host, n) != old
++}
+--- a/engine/web/dialog_desk.blood
++++ b/engine/web/dialog_desk.blood
+@@ -0,0 +1,130 @@
++/// `alert`, `confirm` and `prompt` for a window that is asked by one thread and answers through another, while the
++/// script stands still. Questions go out where the tools write, and words come back among the events of the network,
++/// both as JSON. What is kept of it are plain numbers in `Tools`: a page may only hold so many different types before
++/// the compiler gives up on it. Added by lood.
++namespace web
++
++/// What a script wants to know.
++@derive(std.Json)
++pub struct Question {
++    pub id: u32
++    /// `alert`, `confirm` or `prompt`. "": the question is over, however it ended.
++    pub kind: str = ""
++    pub message: str = ""
++    pub fallback: str = ""
++    /// The document that asks, and whether it is one in a frame.
++    pub url: str = ""
++    pub framed: bool = false
++    /// The page asked only just before: the window may offer to hear no more of it.
++    pub again: bool = false
++}
++
++/// What comes back.
++@derive(std.Json)
++pub struct Word {
++    /// The question that is answered, or 0.
++    pub id: u32 = 0
++    pub yes: bool = false
++    pub text: str = ""
++    pub hush: bool = false
++    /// All of a question is out: the page thread may write to the window again.
++    pub said: bool = false
++    /// So many commands have come that end a page, if not 0. The page hears of each before it gets the command itself.
++    pub ends: u32 = 0
++}
++
++pub fn Word.event(w: Word) -> net.Event { .WsMessage { id: net.WIRE, text: true, bytes: packed(std.json.encode(w)) } }
++
++priv fn packed(text: str) -> Vec<u8> {
++    let b = std.bytes.Bytes.with_capacity(text.len())
++    b.push_str(text)
++    std.bytes.Bytes.into_vec(move b)
++}
++
++priv fn read_word(b: [u8]) -> Word { match try std.json.decode_bytes<Word>(b) { .Ok(w) => w.clone(), .Err(_) => Word {} } }
++
++/// Asking again this soon may be a page that never stops.
++priv const AGAIN_NS: u64 = 3_000_000_000
++/// How long a script goes on that asks for ever, when nobody hears it, and when its page is to go.
++priv const HUSHED_NS: u64 = 5_000_000_000
++priv const ENDING_NS: u64 = 1_000_000_000
++priv const HOUR_NS: u64 = 3_600_000_000_000
++
++/// Another page is here, and may ask.
++pub fn Host.new_talk(mut h: Host) {
++    overhear(mut h)
++    h.tools.hushed = false
++    h.tools.questioned = 0
++}
++
++priv fn note_ends(mut t: Tools, w: Word) { if w.ends > t.ends { t.ends = w.ends } }
++
++/// Words that came while nobody waited for one. All that still counts of them is whether the page is to go.
++priv fn overhear(mut h: Host) {
++    for b in std.mem.take(mut h.tools.wire) { note_ends(mut h.tools, read_word(b)) }
++    while move h.io.next(0) is .Some(ev) { h.backlog.push(move ev) }
++    for e in h.backlog { if e is .WsMessage { id, bytes, .. } && id == net.WIRE { note_ends(mut h.tools, read_word(bytes)) } }
++}
++
++/// A command has come, and waits, that ends the page.
++priv fn ending(t: Tools) -> bool { t.ends > t.ended }
++
++/// `ask_dialog` by way of the desk.
++priv fn ask_desk(mut rt: js.Runtime, kind: str, message: str, fallback: str) -> Dialog {
++    let d = Dialog { kind: base.own(kind), message: base.own(message), fallback: base.own(fallback) }
++    let from = now()
++    overhear(mut rt.host)
++    if !rt.host.tools.hushed && !ending(rt.host.tools) { wait_answer(mut rt.host, mut d) }
++    let t = now()
++    let stood = t.saturating_sub(from)
++    rt.host.tools.stood += stood
++    // The time someone took to answer isn't the script's. Where that has no limit, one that asks in a loop needs one.
++    let limit = if rt.deadline_ns == 0 { 0 } else { rt.deadline_ns.saturating_add(stood) }
++    let most = if ending(rt.host.tools) { t + ENDING_NS } else if rt.host.tools.hushed { t + HUSHED_NS } else { 0 }
++    rt.deadline_ns = if most != 0 && (limit == 0 || most < limit) { most } else { limit }
++    d
++}
++
++priv fn put_question(t: Tools, q: Question) -> bool {
++    if t.out is .Some(o) { o.tx.sink.send(packed(std.json.encode(q))).is_ok() } else { false }
++}
++
++priv fn wait_answer(mut h: Host, mut d: Dialog) {
++    h.tools.questions += 1
++    let q = Question {
++        id: h.tools.questions, kind: d.kind.clone(), message: d.message.clone(), fallback: d.fallback.clone(), url: h.doc.url.clone()
++        framed: h.view.parent != NO_SLOT, again: h.tools.questioned != 0 && now().saturating_sub(h.tools.questioned) < AGAIN_NS
++    }
++    if !put_question(h.tools, q) { return }
++    let hush = false
++    // Not before all of it is out: two threads must not write at once.
++    let unsaid: u32 = 1
++    let over = false
++    while !over || unsaid > 0 {
++        let until = now() + HOUR_NS
++        match move h.io.next_until(until) {
++            .None => if now() < until { break }
++            .Some(ev) => match move ev {
++                .WsMessage { id, text, bytes } => {
++                    if id != net.WIRE { h.backlog.push(.WsMessage { id, text, bytes: move bytes }); continue }
++                    let w = read_word(bytes)
++                    if w.said && unsaid > 0 { unsaid -= 1 }
++                    note_ends(mut h.tools, w)
++                    if over { continue }
++                    if w.id == q.id {
++                        over = true
++                        d.accepted = w.yes
++                        d.text = w.text.clone()
++                        hush = w.hush
++                    } else if ending(h.tools) {
++                        over = true
++                        if put_question(h.tools, Question { id: q.id }) { unsaid += 1 }
++                    }
++                }
++                other => h.backlog.push(move other)
++            }
++        }
++    }
++    h.tools.hushed = hush
++    h.tools.questioned = now()
++}
+--- a/engine/web/dom_flat.blood
++++ b/engine/web/dom_flat.blood
+@@ -112,6 +112,13 @@
+     up
+ }
+ 
++/// Whether `n` is `top` or in it as rendered.
++pub fn shown_inside(h: Host, n: base.NodeId, top: base.NodeId) -> bool {
++    let at = n
++    while at.is_some() && at != top { at = shown_parent(h, at) }
++    at.is_some()
++}
++
+ /// The marker of a list item as text, "" when it has none.
+ pub fn marker_text(h: Host, n: base.NodeId) -> str {
+     if n.ix >= h.view.tree.of_node.len() { return "" }
+--- a/engine/web/edit_caret.blood
++++ b/engine/web/edit_caret.blood
+@@ -247,8 +247,12 @@
+ 
+ /// Whether things `i` and `i + 1` are on different lines though no break is between them.
+ priv fn wraps_after(mut h: Host, c: Spots, i: u64) -> bool {
+-    let .Some(a) = spot_rect(mut h, c, i) else { return false }
++    if c.field { return false }
+     let .Some(b) = spot_rect(mut h, c, i + 1) else { return false }
++    // The space a line wraps at isn't drawn: what counts is the letter before it.
++    let k = i
++    while k > 0 && c.list[k].ch == ' ' && spot_rect(mut h, c, k).is_none() { k -= 1 }
++    let .Some(a) = spot_rect(mut h, c, k) else { return false }
+     b.y > a.y + a.h * 0.5 && b.x < a.x
+ }
+ 
+@@ -282,7 +286,9 @@
+ 
+ priv fn caret_line(mut h: Host, c: Spots, k: u64, down: bool) -> u64 {
+     let from = line_from(mut h, c, k)
+-    let x = caret_x(mut h, c, from, k)
++    // Through shorter lines the caret keeps to where it began.
++    let here = caret_place(c, k)
++    let x = if h.events.input.goal_node == here.node && h.events.input.goal_unit == here.at { h.events.input.goal_x } else { caret_x(mut h, c, from, k) }
+     let start: u64 = 0
+     let stop: u64 = 0
+     if down {
+@@ -302,6 +308,7 @@
+         let d = (caret_x(mut h, c, start, i) - x).abs()
+         if d < gap { gap = d; best = i }
+     }
++    keep_goal(mut h, caret_place(c, best), x)
+     best
+ }
+ 
+--- a/engine/web/edit_history.blood
++++ b/engine/web/edit_history.blood
+@@ -62,8 +62,7 @@
+     }
+     let to = if back { step.before.clone() } else { step.after.clone() }
+     if is_field(rt.host.doc, n) {
+-        if html_tag(rt.host.doc, n) == "textarea" { HTMLTextAreaElement_set_value(mut rt, n, to.text) }
+-        else { HTMLInputElement_set_value(mut rt, n, to.text) catch { js.Throw { .. } => {} } }
++        field_put(mut rt, n, to.text) catch { js.Throw { .. } => {} }
+         edit_set(mut rt.host, n, to.from, to.to)
+         rt.host.events.input.edited = n
+     } else {
+@@ -74,6 +73,7 @@
+     if back { h.undone.push(step) } else { h.done.push(step) }
+     rt.host.events.edits = h
+     let _ = edit_notify(mut rt, n, kind, .None, false)
++    follow_caret(mut rt, n)
+     true
+ }
+ 
+--- a/engine/web/edit_point.blood
++++ b/engine/web/edit_point.blood
+@@ -50,34 +50,6 @@
+     .Some(Bound { node, at: units(text[..text.floor_char_boundary(at.to_u64())]) })
+ }
+ 
+-/// The unit of a control's text at a point of the viewport.
+-priv fn field_place(mut rt: js.Runtime, n: base.NodeId, p: base.Point) -> u32 {
+-    if html_tag(rt.host.doc, n) == "input" {
+-        let b = fresh_box(mut rt.host, n)
+-        if b == layout.NONE { return 0 }
+-        let r = bounding_rect(mut rt.host, n)
+-        let bx: view layout.LBox = rt.host.view.tree.boxes[b]
+-        let x = p.x - r.x - bx.padding.l - bx.border.l + bx.scroll_x
+-        return input_line(mut rt.host, n, .Some(x))
+-    }
+-    let b = fresh_box(mut rt.host, n)
+-    if b == layout.NONE { return 0 }
+-    let r = bounding_rect(mut rt.host, n)
+-    let bx = rt.host.view.tree.boxes[b]
+-    let style = bx.style
+-    if style >= rt.host.view.styles.pool.len() { return 0 }
+-    let text = rt.host.view.styles.pool[style].text
+-    if text >= rt.host.view.styles.texts.len() { return 0 }
+-    let value = edit_value(rt, n)
+-    let x = p.x - r.x - bx.padding.l - bx.border.l + bx.scroll_x
+-    let y = p.y - r.y - bx.padding.t - bx.border.t + bx.scroll_y
+-    let width = r.w - bx.padding.l - bx.padding.r - bx.border.l - bx.border.r
+-    let wrap = lower(ha(rt.host.doc, n, "wrap")) != "off"
+-    let ts = rt.host.view.styles.texts[text].clone()
+-    let at = paint.editor_place(mut rt.host.db, ts, value, width, wrap, x, y)
+-    html_units(value[..value.floor_char_boundary(at)])
+-}
+-
+ /// A flex or grid item has its own paragraph. Bare text in an inline
+ /// container still belongs to the surrounding paragraph.
+ priv fn click_paragraph(h: Host, n: base.NodeId, block: base.NodeId) -> base.NodeId {
+@@ -103,12 +75,18 @@
+     rt.host.events.input.styles.clear()
+     if !connected(rt.host.doc, n) { return }
+     if is_slider(rt.host.doc, n) {
++        rt.host.events.input.grip = slider_grip(mut rt.host, n, p.at)
+         slide(mut rt, n, p.at)
+         rt.host.events.input.press = .Some((Bound { node: n }, Bound { node: n }))
+         return
+     }
+     if is_field(rt.host.doc, n) {
+-        if input_focused(rt.host) != n || (html_tag(rt.host.doc, n) == "input" && !input_scrolls(rt.host.doc, n) && input_type(rt.host.doc, n) != "number") { return }
++        if input_focused(rt.host) != n { return }
++        if html_tag(rt.host.doc, n) == "input" && !input_scrolls(rt.host.doc, n) {
++            if temporal(input_type(rt.host.doc, n)) { date_press(mut rt, n, p.at) }
++            return
++        }
++        if press_field_end(mut rt, n, p.at) { return }
+         let at = field_place(mut rt, n, p.at)
+         let c = field_spots(edit_value(rt, n), n)
+         let k = caret_index(rt.host.doc, c, Bound { node: n, at })
+@@ -189,18 +167,68 @@
+ 
+ priv fn is_slider(d: dom.Document, n: base.NodeId) -> bool { html_tag(d, n) == "input" && input_type(d, n) == "range" }
+ 
++/// The least and the greatest value of a slider, and how far its value is between them.
++priv fn slider_range(h: Host, n: base.NodeId) -> (f64, f64, f32) {
++    let lo = input_parse("range", ha(h.doc, n, "min"))
++    let hi = input_parse("range", ha(h.doc, n, "max"))
++    if !lo.is_finite() { lo = 0.0 }
++    if !hi.is_finite() { hi = 100.0 }
++    let x = input_parse("range", field_raw(h, n))
++    (lo, hi, if hi > lo && x.is_finite() { ((x - lo) / (hi - lo)).to_f32() } else { 0.0 })
++}
++
++/// Where the track and the thumb of a slider are that the page has given its own look, from the corner of box `b`.
++priv fn slider_parts(h: Host, b: u32) -> Option<(base.Rect, base.Rect)> {
++    let n = h.view.tree.boxes[b].node
++    if n.is_none() || !(h.view.tree.boxes[b].kind is .Replaced) || !is_slider(h.doc, n) { return .None }
++    paint.slider_places(h.view.styles, h.view.tree.boxes[b], slider_range(h, n).2)
++}
++
++/// How far from the middle of the thumb it was taken, so that it doesn't jump. A press beside it brings it there.
++priv fn slider_grip(mut h: Host, n: base.NodeId, p: base.Point) -> f32 {
++    let r = bounding_rect(mut h, n)
++    let b = fresh_box(mut h, n)
++    if b == layout.NONE || h.view.tree.boxes[b].w <= 0.0 { return 0.0 }
++    let k = r.w / h.view.tree.boxes[b].w
++    let own = slider_parts(h, b)
++    let share = slider_range(h, n).2
++    let rtl = css.computed_text(h.view.styles, n, .None, "direction") == "rtl"
++    let x = if own is .Some(parts) { (parts.1.x + parts.1.w * 0.5) * k } else { 8.0 + (if rtl { 1.0 - share } else { share }) * (r.w - 16.0) }
++    let wide = if own is .Some(parts) { parts.1.w * k } else { 16.0 }
++    let off = p.x - r.x - x
++    if off.abs() <= wide * 0.5 { off } else { 0.0 }
++}
++
++/// Whether a point is on a part of a slider that sticks out of its box, as many thumbs do.
++priv fn on_slider_part(h: Host, b: u32, x: f32, y: f32) -> bool {
++    let .Some(parts) = slider_parts(h, b) else { return false }
++    !clips(h, b) && (parts.0.contains(x, y) || parts.1.contains(x, y))
++}
++
+ /// Take the thumb of an `<input type=range>` to a point.
+ priv fn slide(mut rt: js.Runtime, n: base.NodeId, p: base.Point) {
+     if control_disabled(rt.host.doc, n) { return }
+     let r = bounding_rect(mut rt.host, n)
+-    let lo = input_parse("range", ha(rt.host.doc, n, "min"))
+-    let hi = input_parse("range", ha(rt.host.doc, n, "max"))
+-    if !lo.is_finite() { lo = 0.0 }
+-    if !hi.is_finite() { hi = 100.0 }
+-    // The middle of the thumb, 16 pixels wide, goes from one end to the other.
+-    let way = r.w.to_f64() - 16.0
++    let (lo, hi, _) = slider_range(rt.host, n)
++    // The middle of the thumb goes from one end of its track to the other.
++    let start: f32 = 0.0
++    let room = r.w
++    let wide: f32 = 16.0
++    let b = fresh_box(mut rt.host, n)
++    if b != layout.NONE && slider_parts(rt.host, b) is .Some(parts) && rt.host.view.tree.boxes[b].w > 0.0 {
++        // The rectangle is that of the box after its transforms.
++        let k = r.w / rt.host.view.tree.boxes[b].w
++        let ends = paint.slider_places(rt.host.view.styles, rt.host.view.tree.boxes[b], 0.0)
++        let far = paint.slider_places(rt.host.view.styles, rt.host.view.tree.boxes[b], 1.0)
++        if ends is .Some(a) && far is .Some(z) {
++            start = std.f32.min(a.1.x, z.1.x) * k
++            wide = parts.1.w * k
++            room = (a.1.x - z.1.x).abs() * k + wide
++        }
++    }
++    let way = room.to_f64() - wide.to_f64()
+     if hi <= lo || way <= 0.0 { return }
+-    let part = std.f64.max(0.0, std.f64.min(1.0, (p.x - r.x).to_f64() / way - 8.0 / way))
++    let part = std.f64.max(0.0, std.f64.min(1.0, (p.x - rt.host.events.input.grip - r.x - start - wide * 0.5).to_f64() / way))
+     if css.computed_text(rt.host.view.styles, n, .None, "direction") == "rtl" { part = 1.0 - part }
+     let x = lo + part * (hi - lo)
+     let step = input_step(rt.host.doc, n, "range")
+@@ -225,6 +253,7 @@
+     if is_field(rt.host.doc, n) {
+         let at = field_place(mut rt, n, p)
+         edit_set(mut rt.host, n, if at < span.0.at { span.1.at } else { span.0.at }, if at >= span.0.at && at < span.1.at { span.1.at } else { at })
++        let _ = follow_inside(mut rt.host, n)
+         return
+     }
+     let top = editing_host(rt.host.doc, n)
+--- a/engine/web/edit_state.blood
++++ b/engine/web/edit_state.blood
+@@ -0,0 +1,26 @@
++/// What Copy, Cut and Paste could do now, for a window that shows a menu with them.
++namespace web
++
++/// Whether what has the keyboard takes text, and what is selected: 0 for nothing that can be copied, 1 for something,
++/// 2 when it can be cut as well.
++pub fn edit_state(mut rt: js.Runtime) -> (bool, i32) {
++    let n = input_focused(rt.host)
++    if n.is_some() && is_field(rt.host.doc, n) && takes_words(rt.host.doc, n) {
++        let locked = rt.host.doc.has_attr(n, base.atom.READONLY) || rt.host.doc.has_attr(n, base.atom.DISABLED)
++        let i = field_ix(mut rt.host, n)
++        let some = rt.host.html_api.data[i].end > rt.host.html_api.data[i].start && input_type(rt.host.doc, n) != "password"
++        return (!locked, if !some { 0 } else if locked { 1 } else { 2 })
++    }
++    let edits = editing_host(rt.host.doc, key_node(rt.host)).is_some()
++    let h = rt.host.dom.selection.range
++    if h.is_none() { return (edits, 0) }
++    let r = range_at(rt, h)
++    (edits, if r.start == r.end { 0 } else if edits { 2 } else { 1 })
++}
++
++priv fn takes_words(d: dom.Document, n: base.NodeId) -> bool {
++    html_tag(d, n) == "textarea" || !(input_type(d, n) is "button" | "submit" | "reset" | "image" | "checkbox" | "radio" | "range" | "color" | "file" | "hidden")
++}
++
++/// Whether the page has a menu of its own for the press of the right button just now.
++pub fn has_own_menu(h: Host) -> bool { h.events.input.own_menu }
+--- a/engine/web/embed_keys.blood
++++ b/engine/web/embed_keys.blood
+@@ -0,0 +1,296 @@
++/// What a key does when the page itself has no use for it: which ones a control keeps, and what the others scroll.
++/// Added by lood.
++namespace web
++
++/// Whether what has the keyboard has a use of its own for this key. All others are left for scrolling.
++priv fn keeps_key(d: dom.Document, n: base.NodeId, key: str) -> bool {
++    if n.is_none() { return false }
++    if editing_host(d, n).is_some() { return true }
++    let paging = key is "PageUp" | "PageDown"
++    let presses = key is " " | "Enter"
++    match html_tag(d, n) {
++        "textarea" | "select" => true
++        "button" | "summary" => presses
++        "video" | "audio" => !paging
++        "input" => match input_type(d, n) {
++            "button" | "submit" | "reset" | "image" | "file" | "color" | "checkbox" => presses
++            "radio" => presses || key.starts_with("Arrow")
++            "range" => key != " "
++            _ => !paging
++        }
++        _ => false
++    }
++}
++
++/// Page Up and Page Down take a slider a tenth of its way, Home and End to its ends.
++priv fn slide_far(mut rt: js.Runtime, n: base.NodeId, key: str) {
++    if !(key is "PageUp" | "PageDown" | "Home" | "End") { return }
++    let lo = input_num(ha(rt.host.doc, n, "min"))
++    let hi = input_num(ha(rt.host.doc, n, "max"))
++    if !lo.is_finite() { lo = 0.0 }
++    if !hi.is_finite() { hi = 100.0 }
++    let old = HTMLInputElement_value(rt, n)
++    let leap = std.f64.max((hi - lo) / 10.0, input_step(rt.host.doc, n, "range"))
++    let to = match key { "Home" => lo, "End" => hi, "PageUp" => input_num(old) + leap, _ => input_num(old) - leap }
++    let next = range_value(rt.host.doc, n, js.num.to_text(to))
++    HTMLInputElement_set_value(mut rt, n, next) catch { js.Throw { .. } => return }
++    if HTMLInputElement_value(rt, n) != old { input_changed(mut rt, n) }
++}
++
++/// What a key scrolls: what it is in, how much of it shows at once, and how far it can go that way.
++@derive(Copy)
++pub struct KeyScroll {
++    pub doc: u32
++    pub at: Scroller
++    pub port: f32
++    pub room: f32
++    /// How much further it may go, on the way to the end, when that has moved away meanwhile.
++    pub more: f32 = 0.0
++    /// Where it has to come to rest, when it has places for that.
++    priv rest: Option<f32> = .None
++}
++
++priv fn key_room(h: Host, s: Scroller, down: bool) -> f32 {
++    let now = scroll_offset(h, s)
++    within_range(h, s, base.Point { x: now.x, y: if down { 1.0e9 } else { -1.0e9 } }).y - now.y
++}
++
++/// `.None` when all of it shows.
++priv fn key_scroll(h: Host, at: Scroller, down: bool) -> Option<KeyScroll> {
++    let room = key_room(h, at, down)
++    if room == 0.0 && key_room(h, at, !down) == 0.0 { return .None }
++    let (_, port) = size_of(h, at)
++    .Some(KeyScroll { doc: h.at, at, port: port.h, room })
++}
++
++/// What a key pressed with `n` of document `doc` in hand scrolls: the nearest thing around it that can go that way, also
++/// in the pages around a frame. When all are at their ends, the nearest of them, which has no room then.
++pub fn Page.key_scroller(mut p: Page, doc: u32, n: base.NodeId, down: bool) -> Option<KeyScroll> {
++    let back = p.host.at
++    let best: Option<KeyScroll> = .None
++    let d = doc
++    let at = n
++    for _i in 0..32 {
++        p.host.enter(d)
++        p.host.ensure_layout()
++        let found: Vec<Scroller> = []
++        while at.is_some() {
++            if scrolls(p.host, at) {
++                let style = p.host.view.tree.boxes[p.host.view.tree.of_node[at.ix]].style
++                if p.host.view.styles.pool[style].overflow_y is .Auto | .Scroll { found.push(.Box(at)) }
++            }
++            at = shown_parent(p.host, at)
++        }
++        if viewport_yields(p.host).1 { found.push(.Viewport) }
++        for s in found {
++            if best is .Some(b) && b.room != 0.0 { break }
++            if key_scroll(p.host, s, down) is .Some(k) { if best.is_none() || k.room != 0.0 { best = .Some(k) } }
++        }
++        if best is .Some(b) && b.room != 0.0 { break }
++        let up = p.host.view.parent
++        at = p.host.view.owner
++        if up == NO_SLOT { break }
++        p.host.enter(up)
++        if !connected(p.host.doc, at) { break }
++        d = up
++    }
++    p.host.enter(back)
++    best
++}
++
++/// How far `s` goes for a key that asks for `by`, with `left` still to go from the keys before.
++pub fn Page.key_way(mut p: Page, mut s: KeyScroll, left: f32, by: f32) -> f32 {
++    let back = p.host.at
++    p.host.enter(s.doc)
++    let now = scroll_offset(p.host, s.at)
++    // It stops at the end, and slows down before it.
++    let first = within_range(p.host, s.at, base.Point { x: now.x, y: now.y + left })
++    let last = within_range(p.host, s.at, base.Point { x: now.x, y: now.y + left + by })
++    let end = snapped_end(mut p.host, s.at, last, true, .Some(first))
++    s.rest = if end == last { .None } else { .Some(end.y) }
++    p.host.enter(back)
++    end.y - now.y
++}
++
++/// Go to the document of `s`. False when that is gone, or `s` doesn't scroll any more.
++priv fn Page.key_enter(mut p: Page, s: KeyScroll) -> bool {
++    if s.doc >= p.host.documents() { return false }
++    p.host.enter(s.doc)
++    if p.host.view.retired || p.host.view.gone { return false }
++    p.host.ensure_layout()
++    match s.at { .Viewport => true, .Box(n) => connected(p.host.doc, n) && scrolls(p.host, n) }
++}
++
++/// What is left of the way. A layout may have moved the end meanwhile, or put `s` to rest already.
++pub fn Page.key_left(mut p: Page, mut s: KeyScroll, left: f32) -> f32 {
++    if s.rest.is_none() && s.more == 0.0 { return left }
++    let back = p.host.at
++    let to = left
++    if p.key_enter(s) {
++        if s.rest is .Some(end) { to = end - scroll_offset(p.host, s.at).y } else {
++            let far = std.num.clamp(key_room(p.host, s.at, left > 0.0).abs() - left.abs(), 0.0, s.more)
++            s.more -= far
++            to = if left > 0.0 { left + far } else { left - far }
++        }
++    }
++    p.host.enter(back)
++    to
++}
++
++/// Scroll `s` by `dy`. False when it didn't move, or is gone.
++pub fn Page.key_move(mut p: Page, s: KeyScroll, dy: f32) -> bool {
++    let back = p.host.at
++    let moved = false
++    if p.key_enter(s) {
++        let now = scroll_offset(p.host, s.at)
++        moved = scroll_to(mut p.host, s.at, base.Point { x: now.x, y: now.y + dy })
++    }
++    p.host.enter(back)
++    if moved { p.wake(s.doc) }
++    moved
++}
++
++pub fn Page.has_node(mut p: Page, doc: u32, n: base.NodeId) -> bool {
++    if doc >= p.host.documents() { return false }
++    let back = p.host.at
++    p.host.enter(doc)
++    let there = !p.host.view.retired && !p.host.view.gone && n.ix < p.host.doc.nodes.len() && connected(p.host.doc, n)
++    p.host.enter(back)
++    there
++}
++
++/// A press on `n` in document `doc` selects text as long as it lasts.
++pub fn Page.selecting(mut p: Page, doc: u32, n: base.NodeId) -> bool {
++    if doc >= p.host.documents() { return false }
++    let v = frame_view(p.host, doc)
++    if v.scripts.realm == NO_SLOT || v.retired || v.gone { return false }
++    let .Some(h) = p.open_heap(doc) else { return false }
++    // A link or a picture may be on its way to somewhere else.
++    let carries = p.runtimes[h.ix].host.events.input.dragging || p.runtimes[h.ix].host.events.input.grabbed.is_some()
++    let out = if carries || unselectable(p.runtimes[h.ix].host, n) { false } else if p.runtimes[h.ix].host.events.input.press is .Some(span) {
++        let d: view dom.Document = p.runtimes[h.ix].host.doc
++        span.0.node.ix < d.nodes.len() && connected(d, span.0.node) && !is_slider(d, span.0.node)
++    } else { false }
++    p.close_heap(h)
++    out
++}
++
++/// Handles, tabs and the like say so themselves. What one can write in is not meant.
++priv fn unselectable(h: Host, n: base.NodeId) -> bool {
++    if is_field(h.doc, n) || editing_host(h.doc, n).is_some() { return false }
++    let at = n
++    while at.is_some() {
++        if h.doc.at(at).kind is .Element {
++            let s = css.computed_text(h.view.styles, at, .None, "user-select")
++            if s == "none" { return true }
++            if s != "auto" { return false }
++        }
++        at = shown_parent(h, at)
++    }
++    false
++}
++
++/// The pointer is at `at` in document `doc` with a selection in hand that began on `n`. Past the edge of what that is in,
++/// this scrolls on for `ms`, the faster the further out. True when it may have to go on.
++pub fn Page.pull(mut p: Page, doc: u32, n: base.NodeId, at: base.Point, ms: f32) -> bool {
++    let back = p.host.at
++    let d = doc
++    let up = n
++    let q = at
++    let moved = false
++    for _i in 0..32 {
++        p.host.enter(d)
++        p.host.ensure_layout()
++        let found: Vec<Scroller> = []
++        while up.is_some() {
++            if scrolls(p.host, up) { found.push(.Box(up)) }
++            up = shown_parent(p.host, up)
++        }
++        found.push(.Viewport)
++        for s in found {
++            // A window that fills the screen has nothing beyond its edge.
++            let r = match s {
++                .Viewport => base.Rect { x: 2.0, y: 2.0, w: p.host.view.size.w - 4.0, h: p.host.view.size.h - 4.0 }
++                .Box(b) => bounding_rect(mut p.host, b)
++            }
++            let k = p.host.o.scale
++            let by = base.Point { x: past(q.x, r.x, r.right(), ms, k), y: past(q.y, r.y, r.bottom(), ms, k) }
++            if by.x == 0.0 && by.y == 0.0 { continue }
++            let now = scroll_offset(p.host, s)
++            let (across, down) = match s {
++                .Viewport => viewport_yields(p.host)
++                .Box(b) => {
++                    let id = p.host.view.tree.boxes[p.host.view.tree.of_node[b.ix]].style
++                    (p.host.view.styles.pool[id].overflow_x is .Auto | .Scroll, p.host.view.styles.pool[id].overflow_y is .Auto | .Scroll)
++                }
++            }
++            if scroll_to(mut p.host, s, base.Point { x: if across { now.x + by.x } else { now.x }, y: if down { now.y + by.y } else { now.y } }) { moved = true; break }
++        }
++        if moved { break }
++        let outer = p.host.view.parent
++        let owner = p.host.view.owner
++        if outer == NO_SLOT { break }
++        p.host.enter(outer)
++        if !connected(p.host.doc, owner) { break }
++        let .Some(m) = frame_matrix(mut p.host, owner) else { break }
++        q = m.apply(q.x, q.y)
++        d = outer
++        up = owner
++    }
++    p.host.enter(back)
++    if moved { p.wake(d) }
++    moved
++}
++priv fn past(v: f32, low: f32, high: f32, ms: f32, scale: f32) -> f32 {
++    let out = if v < low { v - low } else if v > high { v - high } else { return 0.0 }
++    let by = std.num.clamp(out.abs() / 5.0 + 2.0, 2.0, 60.0) * ms / 16.0
++    let whole = std.f32.max((by * scale).round(), 1.0) / scale
++    if out < 0.0 { 0.0 - whole } else { whole }
++}
++
++/// Shift and an arrow lead the selection of the page's text on. False when there is none.
++pub fn extend_selection(mut rt: js.Runtime, key: str, words: bool) -> bool {
++    if selected(rt).is_none() { return false }
++    let (way, by) = match key {
++        "ArrowLeft" => ("left", if words { "word" } else { "character" })
++        "ArrowRight" => ("right", if words { "word" } else { "character" })
++        "ArrowUp" => ("backward", "line")
++        "ArrowDown" => ("forward", "line")
++        "Home" => ("backward", "lineboundary")
++        "End" => ("forward", "lineboundary")
++        _ => return false
++    }
++    Selection_modify(mut rt, NO_HANDLE, .Some("extend"), .Some(way), .Some(by))
++    true
++}
++
++/// Something of document `doc` changed that its scripts hear of with the next frame: have it ask for one.
++pub fn Page.wake(mut p: Page, doc: u32) {
++    if doc >= p.host.documents() { return }
++    let v = frame_view(p.host, doc)
++    if v.scripts.realm == NO_SLOT || v.retired || v.gone { return }
++    if p.open_heap(doc) is .Some(h) { p.close_heap(h) }
++}
++
++/// A point of the page's viewport as document `doc` sees it, in or out of its frame. `.None` when it isn't in the page.
++pub fn Page.point_in(mut p: Page, doc: u32, at: base.Point) -> Option<base.Point> {
++    if doc >= p.host.documents() { return .None }
++    let back = p.host.at
++    let m = base.IDENTITY
++    let d = doc
++    for _i in 0..32 {
++        if d == p.top { break }
++        p.host.enter(d)
++        let up = p.host.view.parent
++        let owner = p.host.view.owner
++        if up == NO_SLOT || p.host.view.retired || p.host.view.gone { break }
++        p.host.enter(up)
++        if !connected(p.host.doc, owner) { break }
++        let .Some(f) = frame_matrix(mut p.host, owner) else { break }
++        m = f.mul(m)
++        d = up
++    }
++    p.host.enter(back)
++    if d != p.top { return .None }
++    .Some(turned_back(m)?.apply(at.x, at.y))
++}
+--- a/engine/web/event_activation.blood
++++ b/engine/web/event_activation.blood
+@@ -155,7 +155,7 @@
+ /// The middle button opens links the same way.
+ priv fn middle_click(mut rt: js.Runtime, on: base.NodeId) {
+     let n = on
+-    while n.is_some() && !(html_tag(rt.host.doc, n) is "a" | "area" && rt.host.doc.has_attr(n, base.atom.HREF)) { n = rt.host.doc.at(n).parent }
++    while n.is_some() && !(html_tag(rt.host.doc, n) is "a" | "area" && rt.host.doc.has_attr(n, base.atom.HREF)) { n = shown_parent(rt.host, n) }
+     if n.is_none() || !rt.host.tools.on { return }
+     if rt.host.resolve(ha(rt.host.doc, n, "href")) is .Some(url) { if url.starts_with("http") { open_apart(mut rt.host, url, false, "", true) } }
+ }
+--- a/engine/web/event_target.blood
++++ b/engine/web/event_target.blood
+@@ -125,6 +125,7 @@
+         if !x.removed && !x.handler && x.callback == callback && x.capture == l.capture && x.name == name { return }
+     }
+     listen(mut rt.host.events, i, move l)
++    if name == "repeatEvent" { heed_repeats(mut rt.host) }
+ }
+ 
+ pub fn EventTarget_remove_event_listener(mut rt: js.Runtime, this: Ref, name: str, callback: js.Value, options: js.Value) fails { js.Throw } {
+@@ -162,4 +163,5 @@
+         }
+     }
+     if v.is_object() { listen(mut rt.host.events, i, EventListenerRecord { name: base.own(event), callback: v, handler: true, world }) }
++    if event == "repeat" { heed_repeats(mut rt.host) }
+ }
+--- a/engine/web/field_ends.blood
++++ b/engine/web/field_ends.blood
+@@ -0,0 +1,21 @@
++/// A press on what stands at the end of a text field: the cross of a search field empties it, the arrows of a number
++/// go a step up or down. Added by lood.
++namespace web
++
++/// Whether the press at `p` was for one of them, not for the text.
++priv fn press_field_end(mut rt: js.Runtime, n: base.NodeId, p: base.Point) -> bool {
++    if control_disabled(rt.host.doc, n) || rt.host.doc.has_attr(n, base.atom.READONLY) { return false }
++    let .Some(f) = field_text(mut rt.host, n) else { return false }
++    let .Some(end) = paint.field_end(rt.host.view.styles, rt.host.doc, n, f.ts) else { return false }
++    let .Some(back) = turned_back(box_matrix(rt.host, f.box, layout.NONE)) else { return false }
++    let q = back.apply(p.x, p.y)
++    let x = if f.ts.direction is .Rtl { f.inner.x - q.x } else { q.x - f.inner.x - f.inner.w }
++    if x < 0.0 || x >= end.w || q.y < f.port.y || q.y >= f.port.y + f.port.h { return false }
++    if !end.cross { step_input(mut rt, n, q.y < f.inner.y + f.inner.h * 0.5); return true }
++    if f.raw.is_empty() { return false }
++    edit_set(mut rt.host, n, 0, html_units(f.raw))
++    if edit_apply(mut rt, n, "deleteContentBackward", .None) && connected(rt.host.doc, n) {
++        let _ = fire_event(mut rt, node_target(rt.host.doc, n), "search", true, false, false)
++    }
++    true
++}
+--- a/engine/web/field_text.blood
++++ b/engine/web/field_text.blood
+@@ -0,0 +1,389 @@
++/// Text fields as they are drawn: what they show, where each letter of it is, how the keys move the text cursor
++/// between their rows, and how they scroll along with it. Added by lood.
++namespace web
++
++/// The most of a text, in bytes, that the text cursor is looked for in.
++priv const MAX_FIELD: u64 = 262144
++
++priv struct FieldText {
++    box: u32
++    ts: css.TextStyle
++    /// The text a person edits, and what is drawn of it: dots for a password, capitals for `text-transform`.
++    raw: str
++    shown: str
++    /// A `<textarea>`, and whether its lines wrap.
++    area: bool
++    wrap: bool
++    /// The content box and the padding box, from the corner of the border box.
++    inner: base.Rect
++    port: base.Rect
++    scroll: base.Point
++}
++
++/// The text of a control as it is edited. A number can be something that isn't one yet.
++priv fn field_raw(h: Host, n: base.NodeId) -> str {
++    let ix = h.html_api.fields.get(html_key(h, n)) ?? NO_SLOT
++    let dirty = ix < h.html_api.data.len() && h.html_api.data[ix].dirty
++    if h.doc.is_element(n, base.atom.TEXTAREA) {
++        return if dirty { h.html_api.data[ix].value.clone() } else { html_lf(child_text(h.doc, n)) }
++    }
++    let t = input_type(h.doc, n)
++    if !dirty { return input_clean(h.doc, n, t, base.own(ha(h.doc, n, "value"))) }
++    if t == "number" { return h.html_api.data[ix].value.clone() }
++    input_clean(h.doc, n, t, h.html_api.data[ix].value)
++}
++
++priv fn field_shown(d: dom.Document, n: base.NodeId, ts: css.TextStyle, raw: str) -> str {
++    if !(d.is_element(n, base.atom.INPUT) && input_type(d, n) == "password") { return layout.label_case(ts, raw) }
++    let masked = ""
++    for _ in raw.chars() { masked.push("•") }
++    masked
++}
++
++priv fn field_text(mut h: Host, n: base.NodeId) -> Option<FieldText> {
++    let area = h.doc.is_element(n, base.atom.TEXTAREA)
++    if !area && !input_scrolls(h.doc, n) { return .None }
++    let b = fresh_box(mut h, n)
++    if b == layout.NONE { return .None }
++    let x = h.view.tree.boxes[b]
++    if x.style >= h.view.styles.pool.len() { return .None }
++    let i = h.view.styles.pool[x.style].text
++    if i >= h.view.styles.texts.len() { return .None }
++    let ts = h.view.styles.texts[i].clone()
++    let raw = field_raw(h, n)
++    if raw.len() > MAX_FIELD { return .None }
++    let shown = field_shown(h.doc, n, ts, raw)
++    let e = x.scroll_edges()
++    let port = base.Rect { x: e.l, y: e.t, w: x.client_width(), h: std.f32.max(x.h - e.t - e.b, 0.0) }
++    let inner = base.Rect { x: port.x + x.padding.l, y: port.y + x.padding.t
++        w: std.f32.max(port.w - x.padding.l - x.padding.r, 0.0), h: std.f32.max(port.h - x.padding.t - x.padding.b, 0.0) }
++    if !area && paint.field_end(h.view.styles, h.doc, n, ts) is .Some(end) {
++        if ts.direction is .Rtl { inner.x += end.w }
++        inner.w = std.f32.max(inner.w - end.w, 0.0)
++    }
++    let wrap = paint.field_wraps(ts, ha(h.doc, n, "wrap"))
++    .Some(FieldText { box: b, ts, raw, shown, area, wrap, inner, port, scroll: base.Point { x: x.scroll_x, y: x.scroll_y } })
++}
++
++/// The byte in `to` of the letter at byte `at` of `from`, where `to` has another letter for each of `from`.
++priv fn recount(from: str, to: str, at: u64) -> u64 {
++    if from.len() == to.len() { return at }
++    let left = char_len(from[..from.floor_char_boundary(std.num.min(at, from.len()))])
++    let i: u64 = 0
++    for c in to.chars() {
++        if left == 0 { break }
++        left -= 1
++        i += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
++    }
++    i
++}
++
++priv fn FieldText.byte_of(f: FieldText, unit: u32) -> u64 { recount(f.raw, f.shown, unit_to_byte(f.raw, unit)) }
++priv fn FieldText.unit_of(f: FieldText, byte: u64) -> u32 { html_units(f.raw[..f.raw.floor_char_boundary(recount(f.shown, f.raw, byte))]) }
++
++/// The row a caret at byte `at` is in. With `above` it stands at the end of a row, not at the beginning of the next.
++priv fn row_at(rows: Vec<(u64, u64)>, at: u64, above: bool) -> u64 {
++    let k: u64 = 0
++    for i in 0..rows.len() { if rows[i].0 <= at { k = i } }
++    if above && k > 0 && rows[k].0 == at && rows[k - 1].1 == at { k - 1 } else { k }
++}
++
++priv fn at_row_end(h: Host, n: base.NodeId, unit: u32) -> bool { h.events.input.row_node == n && h.events.input.row_unit == unit }
++
++priv fn keep_goal(mut h: Host, at: Bound, x: f32) {
++    h.events.input.goal_node = at.node
++    h.events.input.goal_unit = at.at
++    h.events.input.goal_x = x
++}
++
++/// Where the caret at `unit` stands, from the corner of the border box, whether it shows there or not.
++priv fn field_caret(mut h: Host, n: base.NodeId, f: FieldText, unit: u32) -> base.Rect {
++    let at = f.byte_of(unit)
++    if !f.area {
++        let high = std.f32.min(std.f32.max(f.ts.size * 1.25, 12.0), std.f32.max(f.inner.h, 8.0))
++        let x = paint.field_x(mut h.db, f.ts, f.shown, at, f.inner.w)
++        return base.Rect { x: f.inner.x + x - f.scroll.x, y: f.inner.y + (f.inner.h - high) * 0.5, w: 0.0, h: high }
++    }
++    let rows = paint.field_rows(mut h.db, f.ts, f.shown, f.inner.w, f.wrap)
++    let k = row_at(rows, at, at_row_end(h, n, unit))
++    let end = paint.field_row_end(f.shown, rows, k)
++    let high = paint.field_row_height(mut h.db, f.ts)
++    let x = paint.field_x(mut h.db, f.ts, f.shown[rows[k].0..end], std.num.min(at, end) - rows[k].0, f.inner.w, k == 0)
++    base.Rect { x: f.inner.x + x - f.scroll.x, y: f.inner.y + k.to_f32() * high - f.scroll.y, w: 0.0, h: high }
++}
++
++/// The unit of a control's text nearest to a point of the viewport.
++priv fn field_place(mut rt: js.Runtime, n: base.NodeId, p: base.Point) -> u32 {
++    let .Some(f) = field_text(mut rt.host, n) else { return 0 }
++    let .Some(back) = turned_back(box_matrix(rt.host, f.box, layout.NONE)) else { return 0 }
++    let q = back.apply(p.x, p.y)
++    let x = q.x - f.inner.x + f.scroll.x
++    rt.host.events.input.row_node = base.NO_NODE
++    if !f.area { return f.unit_of(paint.field_byte(mut rt.host.db, f.ts, f.shown, x, f.inner.w)) }
++    let rows = paint.field_rows(mut rt.host.db, f.ts, f.shown, f.inner.w, f.wrap)
++    let y = (q.y - f.inner.y + f.scroll.y) / paint.field_row_height(mut rt.host.db, f.ts)
++    // Below the text is behind it, as before.
++    if y >= rows.len().to_f32() { return html_units(f.raw) }
++    row_place(mut rt.host, n, f, rows, std.f32.max(y, 0.0).to_u64(), x)
++}
++
++/// The unit nearest to `x` in row `k`.
++priv fn row_place(mut h: Host, n: base.NodeId, f: FieldText, rows: Vec<(u64, u64)>, k: u64, x: f32) -> u32 {
++    let end = paint.field_row_end(f.shown, rows, k)
++    let at = rows[k].0 + paint.field_byte(mut h.db, f.ts, f.shown[rows[k].0..end], x, f.inner.w, k == 0)
++    let unit = f.unit_of(at)
++    if k + 1 < rows.len() && rows[k + 1].0 == at { h.events.input.row_node = n; h.events.input.row_unit = unit }
++    unit
++}
++
++/// Where a key takes the caret of a text area from `unit`, by the rows one sees.
++priv fn row_move(mut h: Host, n: base.NodeId, key: str, unit: u32) -> Option<u32> {
++    if !(key is "ArrowUp" | "ArrowDown" | "PageUp" | "PageDown" | "Home" | "End") || !h.doc.is_element(n, base.atom.TEXTAREA) { return .None }
++    let f = field_text(mut h, n)?
++    let at = f.byte_of(unit)
++    let rows = paint.field_rows(mut h.db, f.ts, f.shown, f.inner.w, f.wrap)
++    let k = row_at(rows, at, at_row_end(h, n, unit))
++    let end = paint.field_row_end(f.shown, rows, k)
++    h.events.input.row_node = base.NO_NODE
++    if key == "Home" { return .Some(f.unit_of(rows[k].0)) }
++    if key == "End" {
++        let to = f.unit_of(end)
++        if k + 1 < rows.len() && rows[k + 1].0 == end { h.events.input.row_node = n; h.events.input.row_unit = to }
++        return .Some(to)
++    }
++    let x = if h.events.input.goal_node == n && h.events.input.goal_unit == unit { h.events.input.goal_x }
++        else { paint.field_x(mut h.db, f.ts, f.shown[rows[k].0..end], std.num.min(at, end) - rows[k].0, f.inner.w, k == 0) }
++    let step: u64 = if key is "ArrowUp" | "ArrowDown" { 1 } else { std.f32.max(f.port.h * 0.875 / paint.field_row_height(mut h.db, f.ts), 1.0).to_u64() }
++    let up = key is "ArrowUp" | "PageUp"
++    let to = if up && step > k { 0u32 } else if !up && k + step >= rows.len() { html_units(f.raw) }
++        else { row_place(mut h, n, f, rows, if up { k - step } else { k + step }, x) }
++    keep_goal(mut h, Bound { node: n, at: to }, x)
++    if key is "PageUp" | "PageDown" && scroll_container(h, n) {
++        // The text goes by as far as the caret does, which stays where it is on the screen.
++        measure_control_scroll(mut h, n)
++        let by = step.to_f32() * paint.field_row_height(mut h.db, f.ts)
++        let _ = scroll_to(mut h, .Box(n), base.Point { x: f.scroll.x, y: f.scroll.y + (if up { -by } else { by }) })
++    }
++    .Some(to)
++}
++
++/// The end of a control's selection that the keys move.
++priv fn field_focus(mut h: Host, n: base.NodeId) -> u32 {
++    let i = field_ix(mut h, n)
++    if h.html_api.data[i].direction == "backward" { h.html_api.data[i].start } else { h.html_api.data[i].end }
++}
++
++/// By how much to scroll so that `from..to` is between `lo` and `hi`.
++priv fn way_to(from: f32, to: f32, lo: f32, hi: f32) -> f32 {
++    if from < lo { from - lo } else if to > hi { std.f32.min(to - hi, from - lo) } else { 0.0 }
++}
++
++/// Scroll a field so that its caret shows. Returns the caret in the viewport.
++priv fn follow_inside(mut h: Host, n: base.NodeId) -> Option<base.Rect> {
++    let f = field_text(mut h, n)?
++    measure_control_scroll(mut h, n)
++    let unit = field_focus(mut h, n)
++    let c = field_caret(mut h, n, f, unit)
++    let to = f.scroll
++    to.x += way_to(c.x, c.x, f.inner.x, f.inner.right())
++    if f.area {
++        to.y += way_to(c.y, c.bottom(), f.port.y, f.port.bottom())
++        // With the first row comes the space above it, and with the last the space below.
++        if c.y - f.inner.y + f.scroll.y < 1.0 { to.y = 0.0 }
++        if to.y != f.scroll.y && c.bottom() + f.scroll.y - f.port.y + (f.port.bottom() - f.inner.bottom()) + 1.0 > h.view.tree.boxes[f.box].scroll_h { to.y = h.view.tree.boxes[f.box].scroll_h }
++    }
++    if scroll_container(h, n) { let _ = scroll_to(mut h, .Box(n), to) }
++    let x = h.view.tree.boxes[f.box]
++    .Some(map_bounds(box_matrix(h, f.box, layout.NONE), c.offset(f.scroll.x - x.scroll_x, f.scroll.y - x.scroll_y)))
++}
++
++/// What shows of the content of box `b` in the viewport, if it scrolls.
++priv fn scroll_port(h: Host, b: u32) -> Option<base.Rect> {
++    let x = h.view.tree.boxes[b]
++    if x.node.is_none() || !(x.pseudo is .None) || !scroll_container(h, x.node) { return .None }
++    let e = x.scroll_edges()
++    .Some(map_bounds(box_matrix(h, b, layout.NONE), base.Rect { x: e.l, y: e.t, w: x.client_width(), h: x.h - e.t - e.b }))
++}
++
++/// Scroll what is around, from box `b` outwards, just enough to show `r` of the viewport.
++priv fn show_rect(mut h: Host, b: u32, r: base.Rect) {
++    let at = b
++    let out = r
++    let fixed = false
++    while at != layout.NONE && at != 0 && at < h.view.tree.boxes.len() {
++        if scroll_port(h, at) is .Some(port) {
++            let dx = way_to(out.x, out.right(), port.x, port.right())
++            let dy = way_to(out.y, out.bottom(), port.y, port.bottom())
++            if dx != 0.0 || dy != 0.0 {
++                let was = base.Point { x: h.view.tree.boxes[at].scroll_x, y: h.view.tree.boxes[at].scroll_y }
++                let n = h.view.tree.boxes[at].node
++                let _ = scroll_to(mut h, .Box(n), base.Point { x: was.x + dx, y: was.y + dy })
++                out = out.offset(was.x - h.view.tree.boxes[at].scroll_x, was.y - h.view.tree.boxes[at].scroll_y)
++            }
++        }
++        if is_fixed(h, at) { fixed = true }
++        at = h.view.tree.boxes[at].origin
++    }
++    if !fixed {
++        let root = root_element(h.doc)
++        let size = h.view.size
++        let pad = if root.is_some() { scroll_padding(h, root, size) } else { base.Edges { t: 0.0, r: 0.0, b: 0.0, l: 0.0 } }
++        let old = h.view.scroll
++        let dx = way_to(out.x, out.right(), pad.l, size.w - pad.r)
++        let dy = way_to(out.y, out.bottom(), pad.t, size.h - pad.b)
++        if dx != 0.0 || dy != 0.0 {
++            let _ = scroll_to(mut h, .Viewport, base.Point { x: old.x + dx, y: old.y + dy })
++            out = out.offset(old.x - h.view.scroll.x, old.y - h.view.scroll.y)
++        }
++    }
++    let up = h.view.parent
++    if up == NO_SLOT { return }
++    let back = h.at
++    let owner = h.view.owner
++    h.enter(up)
++    let k = if connected(h.doc, owner) { fresh_box(mut h, owner) } else { layout.NONE }
++    if k != layout.NONE {
++        let there = target_rect(mut h, owner, .Some(out))
++        let around = h.view.tree.boxes[k].origin
++        show_rect(mut h, around, there)
++    }
++    h.enter(back)
++}
++
++/// After the keys edited `n` or moved the caret in it: bring the caret into view.
++priv fn follow_caret(mut rt: js.Runtime, n: base.NodeId) {
++    if n.is_none() || !connected(rt.host.doc, n) { return }
++    if is_field(rt.host.doc, n) {
++        let .Some(r) = follow_inside(mut rt.host, n) else { return }
++        let b = fresh_box(mut rt.host, n)
++        if b == layout.NONE { return }
++        let around = rt.host.view.tree.boxes[b].origin
++        show_rect(mut rt.host, around, r)
++        return
++    }
++    if editing_host(rt.host.doc, n).is_none() { return }
++    if rich_caret(mut rt) is .Some(c) { show_rect(mut rt.host, c.0, c.1) }
++}
++
++/// The caret of an editable element in the viewport, and the box it is in.
++priv fn rich_caret(mut rt: js.Runtime) -> Option<(u32, base.Rect)> {
++    let at = ends(rt, false)
++    if at.node.is_none() { return .None }
++    let text = rt.host.doc.at(at.node).kind is .Text
++    let up = if text { rt.host.doc.at(at.node).parent } else { at.node }
++    let k = fresh_box(mut rt.host, up)
++    if k == layout.NONE { return .None }
++    let b = if rt.host.view.tree.boxes[k].kind is .Inline { line_owner(rt.host, k) } else { k }
++    if text {
++        let all = text_rects(mut rt.host, at.node, at.at, at.at)
++        if !all.is_empty() { return .Some((b, all[0])) }
++    }
++    let style = rt.host.view.tree.boxes[k].style
++    let high = font_size_of(rt.host, style) * 1.25
++    // An empty line has no text to stand at. A break that holds it open knows where it is.
++    let kid = if text { base.NO_NODE } else { rt.host.doc.at(up).first }
++    for _ in 0..at.at { if kid.is_some() { kid = rt.host.doc.at(kid).next } }
++    if kid.is_some() && html_tag(rt.host.doc, kid) == "br" && fresh_box(mut rt.host, kid) != layout.NONE {
++        let r = bounding_rect(mut rt.host, kid)
++        if r.h > 0.0 { return .Some((b, base.Rect { x: r.x, y: r.y + (r.h - high) * 0.5, w: 0.0, h: high })) }
++    }
++    let r = bounding_rect(mut rt.host, up)
++    let edge = rt.host.view.tree.boxes[k].border
++    let pad = rt.host.view.tree.boxes[k].padding
++    let x = r.x + edge.l + pad.l
++    if style < rt.host.view.styles.pool.len() {
++        let i = rt.host.view.styles.pool[style].text
++        if i < rt.host.view.styles.texts.len() {
++            let ts = rt.host.view.styles.texts[i].clone()
++            x += paint.field_x(mut rt.host.db, ts, "", 0, std.f32.max(r.w - edge.l - edge.r - pad.l - pad.r, 0.0))
++        }
++    }
++    .Some((b, base.Rect { x, y: r.y + edge.t + pad.t, w: 0.0, h: high }))
++}
++
++/// What shows of a caret in the boxes that scroll around it, from box `b` outwards.
++priv fn caret_seen(h: Host, b: u32, r: base.Rect) -> Option<base.Rect> {
++    let at = b
++    let out = r
++    while at != layout.NONE && at != 0 && at < h.view.tree.boxes.len() {
++        if scroll_port(h, at) is .Some(port) {
++            let low = std.f32.min(out.bottom(), port.bottom())
++            out.y = std.f32.max(out.y, port.y)
++            out.h = low - out.y
++            if out.h < 2.0 || out.x < port.x - 1.0 || out.x > port.right() + 1.0 { return .None }
++        }
++        at = h.view.tree.boxes[at].origin
++    }
++    .Some(out)
++}
++
++/// A field that loses the keys shows its beginning again. A text area stays where it is.
++priv fn field_rest(mut h: Host, n: base.NodeId) {
++    if !h.cssom.scrolls.contains((h.at, n.ix)) || n.ix >= h.view.tree.of_node.len() || h.view.tree.of_node[n.ix] == layout.NONE { return }
++    if input_scrolls(h.doc, n) { let _ = scroll_to(mut h, .Box(n), base.Point { x: 0.0, y: 0.0 }) }
++}
++
++/// Which bytes of what the focused field shows are selected, for the painter.
++priv fn select_field(mut h: Host) {
++    let n = input_focused(h)
++    if n.is_none() || !is_field(h.doc, n) || n.ix >= h.view.tree.of_node.len() { return }
++    let b = h.view.tree.of_node[n.ix]
++    let ix = h.html_api.fields.get(html_key(h, n)) ?? NO_SLOT
++    if b == layout.NONE || ix >= h.html_api.data.len() { return }
++    if !h.doc.is_element(n, base.atom.TEXTAREA) && !input_scrolls(h.doc, n) {
++        if date_marked(h, n) is .Some(span) {
++            h.paint_cache.selection.insert(n.ix, (span.0.to_u32(), span.1.to_u32()))
++            chosen_styles(mut h, n)
++        }
++        return
++    }
++    let from = h.html_api.data[ix].start
++    let to = h.html_api.data[ix].end
++    if to <= from { return }
++    let style = h.view.tree.boxes[b].style
++    if style >= h.view.styles.pool.len() || h.view.styles.pool[style].text >= h.view.styles.texts.len() { return }
++    let raw = field_raw(h, n)
++    let shown = field_shown(h.doc, n, h.view.styles.texts[h.view.styles.pool[style].text], raw)
++    let a = recount(raw, shown, unit_to_byte(raw, from)).to_u32()
++    let z = recount(raw, shown, unit_to_byte(raw, to)).to_u32()
++    if z <= a { return }
++    h.paint_cache.selection.insert(n.ix, (a, z))
++    chosen_styles(mut h, n)
++}
++
++/// `::selection` styles are made only when something is selected.
++priv fn chosen_styles(mut h: Host, n: base.NodeId) {
++    let up = n
++    while up.is_some() {
++        if h.doc.at(up).kind is .Element { let _ = h.view.css.ask_pseudo(mut h.doc, mut h.view.styles, up, .Selection) }
++        up = h.doc.at(up).parent
++    }
++}
++
++/// A number as it is while it's typed: `12.` is 12 already.
++priv fn typed_number(s: str) -> str { base.own(if s.len() > 1 && s.ends_with(".") { s[..s.len() - 1] } else { s }) }
++
++/// Whether `s` could become a number by typing on.
++priv fn number_begins(s: str) -> bool {
++    let part: u32 = 0
++    let last: u32 = 0
++    for c in s.chars() {
++        let ch: u32 = 0u32 + c
++        if ch is '-' | '+' { if !(last == 0 || last is 'e' | 'E') { return false } }
++        else if ch == '.' { if part > 0 { return false }; part = 1 }
++        else if ch is 'e' | 'E' { if part > 1 || last == 0 { return false }; part = 2 }
++        else if ch < '0' || ch > '9' { return false }
++        last = ch
++    }
++    true
++}
++
++/// Put an edited text into a control. A number field keeps what was typed, a number yet or not.
++priv fn field_put(mut rt: js.Runtime, n: base.NodeId, text: str) fails { js.Throw } {
++    if rt.host.doc.is_element(n, base.atom.TEXTAREA) { HTMLTextAreaElement_set_value(mut rt, n, text); return }
++    if input_type(rt.host.doc, n) != "number" { HTMLInputElement_set_value(mut rt, n, text)?; return }
++    field_set(mut rt.host, n, base.own(text), true)
++    let i = field_ix(mut rt.host, n)
++    rt.host.html_api.data[i].user_edited = true
++    rt.host.html_api.data[i].bad_input = text != "" && !input_num(typed_number(text)).is_finite()
++}
+--- a/engine/web/find_page.blood
++++ b/engine/web/find_page.blood
+@@ -0,0 +1,335 @@
++/// Find in page: every place a text stands in what the page shows, and bringing one of them into view. It goes by
++/// the boxes, not the tree: what isn't displayed isn't found, and what a component shows is.
++namespace web
++
++/// More places than this nobody goes through.
++const MOST_FOUND: u32 = 50_000
++
++/// A line of text on its way through the search, folded: case, accents and kinds of quotes don't count.
++priv struct Folded {
++    ch: Vec<u32> = []
++    /// Of each character: the part it is from and where it begins there, and where it ends.
++    from: Vec<(u32, u32)> = []
++    to: Vec<u32> = []
++    /// The text nodes, and whether each comes after the place that was on show before.
++    parts: Vec<(u32, bool)> = []
++}
++
++/// 0 for what doesn't count at all.
++priv fn folded_char(c: u32) -> u32 {
++    if c < 0x80 { return if c >= 'A' && c <= 'Z' { c + 32 } else if c is '\n' | '\t' | '\r' { ' ' } else { c } }
++    if c >= 0x300 && c <= 0x36F || c >= 0x200B && c <= 0x200F || c >= 0x202A && c <= 0x202E || c >= 0x2060 && c <= 0x206F || c == 0xAD || c == 0xFEFF { return 0 }
++    match c {
++        0xA0 | 0x2007 | 0x202F | 0x3000 => return ' '
++        0x2018 | 0x2019 | 0x201B | 0x2BC => return '\''
++        0x201C | 0x201D | 0x201F => return '"'
++        _ => {}
++    }
++    let plain = unorm.simple_fold(c)
++    // Latin and Greek letters with accents, as their letters.
++    if !(plain < 0x250 || plain >= 0x370 && plain < 0x400 || plain >= 0x1E00 && plain < 0x2000) { return plain }
++    let one = ""
++    one.push_scalar(plain)
++    for x in unorm.nfd(one).chars() { return unorm.simple_fold(0u32 + x) }
++    plain
++}
++
++priv fn Folded.push(mut t: Folded, s: str, part: u32, mut known: Map<u32, u32>) {
++    let i: u64 = 0
++    while i < s.len() {
++        let x = std.text.decode_char(s, i)
++        let c: u32 = 0u32 + x.c
++        let f = if c < 0x80 { folded_char(c) } else if known.lookup(c) is .Some(k) { k } else {
++            let k = folded_char(c)
++            known.insert(c, k)
++            k
++        }
++        if f != 0 && !(f == ' ' && !t.ch.is_empty() && t.ch[t.ch.len() - 1] == ' ') {
++            t.ch.push(f)
++            t.from.push((part, i.to_u32()))
++            t.to.push((i + x.len).to_u32())
++        }
++        i += x.len
++    }
++}
++
++priv struct Search {
++    want: Vec<u32>
++    /// The place that was on show: the document, the text node, and where it began in what that shows.
++    was: (u32, u32, u32)
++    /// The walk has come past that place.
++    past: bool = false
++    finds: Vec<u64> = []
++    count: u32 = 0
++    /// The first place that isn't before it.
++    now: u32 = 0
++}
++
++/// Look through a line, and begin another.
++priv fn Search.line(mut s: Search, mut t: Folded, doc: u32) {
++    let n = s.want.len()
++    let i: u64 = 0
++    while t.ch.len() >= n && i <= t.ch.len() - n && s.count < MOST_FOUND {
++        let same = true
++        for k in 0..n { if t.ch[i + k] != s.want[k] { same = false; break } }
++        if !same { i += 1; continue }
++        s.count += 1
++        let k = i
++        while k < i + n {
++            let (part, from) = t.from[k]
++            while k < i + n && t.from[k].0 == part { k += 1 }
++            let node = t.parts[part].0
++            s.finds.push(doc.to_u64() << 32 | node.to_u64())
++            s.finds.push(from.to_u64() << 32 | t.to[k - 1].to_u64())
++            s.finds.push(s.count.to_u64())
++            if s.now == 0 && (t.parts[part].1 || s.was.0 == doc && s.was.1 == node && from >= s.was.2) { s.now = s.count }
++        }
++        i += n
++    }
++    t.ch.clear()
++    t.from.clear()
++    t.to.clear()
++    t.parts.clear()
++}
++
++/// Kept for screen readers in a box that shows nothing of it.
++priv fn tucked_away(h: Host, b: u32) -> bool {
++    let x: view layout.LBox = h.view.tree.boxes[b]
++    x.w <= 1.5 && x.h <= 1.5
++}
++
++/// Look through the document that is entered. `frames` gets the documents in it.
++priv fn search_document(mut h: Host, mut s: Search, mut frames: Vec<u32>, mut known: Map<u32, u32>) {
++    h.ensure_layout()
++    let doc = h.at
++    let boxes = h.view.tree.boxes.len()
++    let line = Folded {}
++    let owner = NO_BOX
++    let b: u32 = 0
++    while b != NO_BOX && b.to_u64() < boxes && s.count < MOST_FOUND {
++        let x: view layout.LBox = h.view.tree.boxes[b]
++        if x.kind is .Text {
++            let up = line_owner(h, b)
++            if up != owner { s.line(mut line, doc); owner = up }
++            let shown = x.node.is_some() && x.pseudo is .None && x.node.ix < h.view.tree.of_node.len() && h.view.tree.of_node[x.node.ix] == b && up != NO_BOX && !tucked_away(h, up)
++            if shown && x.style < h.view.styles.pool.len() && h.view.styles.texts[h.view.styles.pool[x.style].text].visibility is .Visible {
++                let here = s.was.0 == doc && s.was.1 == x.node.ix
++                line.parts.push((x.node.ix, s.past && !here))
++                if here { s.past = true }
++                let text = h.view.tree.text.to_str_range(x.text_from.to_u64(), x.text_to.to_u64()) ?? ""
++                line.push(text, (line.parts.len() - 1).to_u32(), mut known)
++            }
++        } else if !(x.kind is .Inline) {
++            s.line(mut line, doc)
++            owner = NO_BOX
++            if x.node.is_some() && h.view.frames.lookup(x.node.ix) is .Some(d) { if !tucked_away(h, b) { frames.push(d) } }
++        }
++        // The next one in the order of the page.
++        if x.first != NO_BOX { b = x.first; continue }
++        while b != NO_BOX && h.view.tree.boxes[b].next == NO_BOX { b = h.view.tree.boxes[b].parent }
++        if b != NO_BOX { b = h.view.tree.boxes[b].next }
++    }
++    s.line(mut line, doc)
++}
++
++/// The rectangle of bytes `from` to `to` of what box `b` shows, in the viewport: the part on the
++/// first of its lines.
++priv fn shown_rect(h: Host, b: u32, from: u32, to: u32) -> Option<base.Rect> {
++    let owner = line_owner(h, b)
++    if owner == NO_BOX { return .None }
++    let start = h.view.tree.boxes[b].text_from
++    let a = start + from
++    let z = start + to
++    let cursor = fragments(h, b, owner)
++    while next_fragment(mut cursor, h) is .Some(k) {
++        let f = h.view.tree.frags[k]
++        if z <= f.text_from || a >= f.text_to { continue }
++        let p = advance_to(h, f, a)
++        let q = advance_to(h, f, z)
++        return .Some(map_bounds(fragment_matrix(h, owner), base.Rect { x: f.x + std.f32.min(p, q), y: f.y, w: (q - p).abs(), h: f.h }))
++    }
++    .None
++}
++
++/// Of piece `i` of what was found. Its document is entered.
++priv fn piece_rect(h: Host, i: u64) -> Option<(u32, base.Rect)> {
++    let node = h.finds[i] & 0xFFFF_FFFF
++    if node >= h.view.tree.of_node.len() { return .None }
++    let b = h.view.tree.of_node[node]
++    if b == NO_BOX || !(h.view.tree.boxes[b].kind is .Text) { return .None }
++    let r = shown_rect(h, b, (h.finds[i + 1] >> 32).to_u32(), (h.finds[i + 1] & 0xFFFF_FFFF).to_u32()) ?? return .None
++    .Some((b, r))
++}
++
++/// The first place that isn't above what is on the screen, or else the first of all. The document is entered.
++priv fn first_in_view(h: Host) -> u32 {
++    let i: u64 = 0
++    let n = h.finds.len()
++    while i < n && (h.finds[i] >> 32).to_u32() == h.at {
++        let node = h.finds[i] & 0xFFFF_FFFF
++        let b = if node < h.view.tree.of_node.len() { h.view.tree.of_node[node] } else { NO_BOX }
++        let owner = if b == NO_BOX { NO_BOX } else { line_owner(h, b) }
++        // All that is in the same lines: one long text may hold thousands.
++        let j = i
++        while j < n && h.finds[j] == h.finds[i] { j += 3 }
++        if owner != NO_BOX && rect_of_box(h, owner).bottom() > 0.0 {
++            let lo = i / 3
++            let hi = j / 3
++            while lo < hi {
++                let mid = (lo + hi) / 2
++                let below = if piece_rect(h, mid * 3) is .Some(r) { r.1.bottom() > 0.0 } else { false }
++                if below { hi = mid } else { lo = mid + 1 }
++            }
++            if lo < j / 3 { return h.finds[lo * 3 + 2].to_u32() }
++        }
++        i = j
++    }
++    if n == 0 { 0 } else { 1 }
++}
++
++/// Look for `text` everywhere in the page and stay at the place that is on show, or go on from there. `""` takes all
++/// marks away. Returns whether that made a difference.
++pub fn Page.find_text(mut p: Page, text: str) -> bool {
++    let known: Map<u32, u32> = Map.new()
++    let want = Folded {}
++    want.push(text, 0, mut known)
++    let old = p.host.found_at()
++    let was = if old is .Some(i) { ((p.host.finds[i] >> 32).to_u32(), (p.host.finds[i] & 0xFFFF_FFFF).to_u32(), (p.host.finds[i + 1] >> 32).to_u32()) } else { (NO_SLOT, 0u32, 0u32) }
++    let s = Search { want: want.ch.clone(), was }
++    let back = p.host.at
++    if !s.want.is_empty() {
++        let docs: Vec<u32> = [p.top]
++        let i: u64 = 0
++        while i < docs.len() && docs.len() < 256 {
++            let d = docs[i]
++            i += 1
++            if d >= p.host.documents() { continue }
++            p.host.enter(d)
++            if p.host.view.gone || p.host.view.retired || !(p.host.view.phase is .Loading | .Interactive | .Complete) { continue }
++            search_document(mut p.host, mut s, mut docs, mut known)
++        }
++    }
++    p.host.enter(p.top)
++    let same = s.finds == p.host.finds
++    let before = p.host.find_now
++    if !same { p.host.finds = s.finds.clone(); p.host.find_serial += 1 }
++    p.host.find_count = s.count
++    p.host.find_now = if s.count == 0 { 0 } else if s.now != 0 { s.now } else if old.is_some() { 1 } else { first_in_view(p.host) }
++    p.host.enter(back)
++    !same || p.host.find_now != before
++}
++
++/// The first piece of the place on show.
++priv fn Host.found_at(h: Host) -> Option<u64> {
++    if h.find_now == 0 { return .None }
++    // They come in order, and no place has more pieces than it has letters.
++    let lo: u64 = 0
++    let hi = h.finds.len() / 3
++    while lo < hi {
++        let mid = (lo + hi) / 2
++        if h.finds[mid * 3 + 2] < h.find_now.to_u64() { lo = mid + 1 } else { hi = mid }
++    }
++    if lo * 3 < h.finds.len() { .Some(lo * 3) } else { .None }
++}
++
++/// On to the next place, or back to the one before. After the last comes the first.
++pub fn Page.find_step(mut p: Page, back: bool) {
++    let n = p.host.find_count
++    if n == 0 { return }
++    let now = p.host.find_now
++    p.host.find_now = if back { if now <= 1 { n } else { now - 1 } } else if now >= n { 1 } else { now + 1 }
++}
++
++/// Where a port has to go to show this stretch. What stands well inside stays; near an edge something of the page may
++/// lie over it.
++priv fn brought_in(from: f32, size: f32, port: f32, now: f32, edge: f32, middle: bool) -> f32 {
++    if from >= now + edge && from + size <= now + port - edge { return now }
++    if middle && size < port { return from + size / 2.0 - port / 2.0 }
++    if from < now + edge || size > port { from - 24.0 } else { from + size + 24.0 - port }
++}
++
++/// What has to scroll in the document that is entered, inner boxes first, and where `r` is then.
++priv fn plan_for(h: Host, b: u32, mut r: base.Rect) -> Vec<(Scroller, base.Point)> {
++    let plan: Vec<(Scroller, base.Point)> = []
++    let at = line_owner(h, b)
++    let fixed = false
++    // What sticks to an edge is seen there, and stays there however far the page goes.
++    let stuck = false
++    while at != NO_BOX && at != 0 {
++        let m = h.view.tree.boxes[at].node
++        if m.is_some() && h.view.tree.boxes[at].pseudo is .None && scroll_container(h, m) {
++            let c = rect_of_box(h, at)
++            let x: view layout.LBox = h.view.tree.boxes[at]
++            let port = base.Size { w: x.client_width(), h: x.h - x.border.t - x.border.b }
++            let now = scroll_offset(h, .Box(m))
++            let dest = within_range(h, .Box(m), base.Point {
++                x: brought_in(r.x - c.x - x.scroll_edges().l + now.x, r.w, port.w, now.x, 0.0, false)
++                y: brought_in(r.y - c.y - x.border.t + now.y, r.h, port.h, now.y, if stuck { 0.0 } else { std.f32.min(port.h * 0.1, 24.0) }, true)
++            })
++            if dest != now { plan.push((Scroller.Box(m), dest)) }
++            let matrix = box_matrix(h, at, NO_BOX)
++            let dx = now.x - dest.x
++            let dy = now.y - dest.y
++            r = r.offset(matrix.a * dx + matrix.c * dy, matrix.b * dx + matrix.d * dy)
++        }
++        if is_fixed(h, at) { fixed = true }
++        let style = h.view.tree.boxes[at].style
++        if style < h.view.styles.pool.len() && h.view.styles.pool[style].position is .Sticky { stuck = true }
++        at = h.view.tree.boxes[at].origin
++    }
++    if fixed { return plan }
++    let now = h.view.scroll
++    let port = h.view.size
++    let dest = within_range(h, .Viewport, base.Point {
++        x: brought_in(r.x + now.x, r.w, port.w, now.x, 0.0, false)
++        y: brought_in(r.y + now.y, r.h, port.h, now.y, if stuck { 0.0 } else { std.f32.min(port.h * 0.15, 90.0) }, true)
++    })
++    if dest != now { plan.push((Scroller.Viewport, dest)) }
++    r = r.offset(now.x - dest.x, now.y - dest.y)
++    plan
++}
++
++/// Bring the place on show into view, gently, in its frame and in the pages around that.
++pub fn Page.find_show(mut p: Page) {
++    let i = p.host.found_at() ?? return
++    let doc = (p.host.finds[i] >> 32).to_u32()
++    let h = p.open_heap(doc) ?? return
++    p.runtimes[h.ix].host.ensure_layout()
++    let found = piece_rect(p.runtimes[h.ix].host, i)
++    let up = p.runtimes[h.ix].host.view.parent
++    let owner = p.runtimes[h.ix].host.view.owner
++    let part = base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
++    if found is .Some(x) {
++        part = x.1
++        let plan = plan_for(p.runtimes[h.ix].host, x.0, mut part)
++        // From this moment, not from when the page last moved.
++        tick(mut p.runtimes[h.ix].host, false)
++        if !plan.is_empty() { let _ = start_scroll(mut p.runtimes[h.ix], plan, .Smooth) }
++    }
++    p.close_heap(h)
++    if found.is_none() { return }
++    for _i in 0..32 {
++        if up == NO_SLOT { break }
++        let o = p.open_heap(up) ?? break
++        if !connected(p.runtimes[o.ix].host.doc, owner) { p.close_heap(o); break }
++        let plan = scroll_plan(mut p.runtimes[o.ix].host, owner, .Some(part), .Center, .Nearest, false, true)
++        part = target_rect(mut p.runtimes[o.ix].host, owner, .Some(part))
++        if !plan.is_empty() { let _ = start_scroll(mut p.runtimes[o.ix], plan, .Smooth) }
++        up = p.runtimes[o.ix].host.view.parent
++        owner = p.runtimes[o.ix].host.view.owner
++        p.close_heap(o)
++    }
++}
++
++/// The same once more, unless it is still on its way there: a page that changes meanwhile stops a scroll short.
++pub fn Page.find_hold(mut p: Page) { if p.host.cssom.smooth.is_empty() { p.find_show() } }
++
++/// A number that is another one when a new search may find something else.
++pub fn Page.find_key(mut p: Page) -> u64 {
++    let key: u64 = 0
++    for d in p.host.living() {
++        let v: view View = p.host.peek(d)
++        key = (key ^ (p.host.peek_tree(d).version + v.solves)).wrapping_mul(0xBF58_476D_1CE4_E5B9).rotate_left(29)
++    }
++    key
++}
+--- a/engine/web/html_inputs.blood
++++ b/engine/web/html_inputs.blood
+@@ -164,7 +164,7 @@
+     }
+     if !input_default_mode(t) && rt.host.html_api.fields.get_view(html_key(rt.host, this)) is .Some(i) {
+         let f = rt.host.html_api.data[i.to_owned()]
+-        if f.dirty { return input_clean(rt.host.doc, this, t, f.value) }
++        if f.dirty { return input_clean(rt.host.doc, this, t, if t == "number" && f.user_edited { typed_number(f.value) } else { f.value.clone() }) }
+     }
+     input_clean(rt.host.doc, this, t, base.own(ha(rt.host.doc, this, "value")))
+ }
+@@ -187,6 +187,8 @@
+     h.html_api.data[i].dirty = true
+     h.html_api.data[i].user_edited = false
+     h.html_api.data[i].bad_input = false
++    h.html_api.data[i].parts = []
++    h.html_api.data[i].typed = ""
+     h.html_api.data[i].value = move v
+ }
+ 
+@@ -219,6 +221,9 @@
+     } else if rt.host.html_api.data[i].dirty {
+         let v = input_clean(rt.host.doc, this, t, old)
+         rt.host.html_api.data[i].value = move v
++        rt.host.html_api.data[i].parts = []
++        rt.host.html_api.data[i].part = 0
++        rt.host.html_api.data[i].typed = ""
+     }
+ }
+ 
+@@ -286,6 +291,7 @@
+ pub fn HTMLInputElement_set_indeterminate(mut rt: js.Runtime, this: base.NodeId, value: bool) {
+     let i = field_ix(mut rt.host, this)
+     rt.host.html_api.data[i].indeterminate = value
++    html_flag(mut rt.host.doc, this, dom.F_MIXED, value && input_type(rt.host.doc, this) == "checkbox")
+ }
+ 
+ priv fn input_files(rt: js.Runtime, n: base.NodeId) -> Handle {
+@@ -363,12 +369,13 @@
+ priv fn picker(mut rt: js.Runtime, this: base.NodeId) fails { js.Throw } {
+     if control_disabled(rt.host.doc, this) || has_html(rt.host.doc, this, "readonly") { fail html_error(mut rt, "InvalidStateError") }
+     if !take_activation(mut rt.host) { fail html_error(mut rt, "NotAllowedError") }
+-    // Only a file chooser is something we have.
++    // Only a file chooser and the menu of a select are something we have.
+     if input_type(rt.host.doc, this) == "file" && rt.host.tools.on {
+         let many = rt.host.doc.has_attr(this, base.atom.MULTIPLE)
+         let doc = rt.host.at
+         rt.host.tools.events.push(.Chooser { doc, node: this, many })
+     }
++    want_picker(mut rt.host, this)
+ }
+ pub fn HTMLInputElement_show_picker(mut rt: js.Runtime, this: base.NodeId) fails { js.Throw } { picker(mut rt, this)? }
+ pub fn HTMLSelectElement_show_picker(mut rt: js.Runtime, this: base.NodeId) fails { js.Throw } { picker(mut rt, this)? }
+@@ -386,6 +393,7 @@
+             if h.html_api.data[old].indeterminate {
+                 let i = field_ix(mut h, b)
+                 h.html_api.data[i].indeterminate = true
++                html_flag(mut h.doc, b, dom.F_MIXED, h.doc.at(a).flags & dom.F_MIXED != 0)
+             }
+             if h.html_api.data[old].dirty {
+                 let v = h.html_api.data[old].value.clone()
+--- a/engine/web/html_selection.blood
++++ b/engine/web/html_selection.blood
+@@ -29,6 +29,7 @@
+     // repeats the current range; only the event depends on a visible change.
+     rt.host.html_api.data[i].selection_moves += 1
+     if changed {
++        if input_focused(rt.host) == n { rt.host.doc.note_state(n) }
+         let target = node_target(rt.host.doc, n)
+         let _ = fire_event(mut rt, target, "select", true, false, false)
+     }
+--- a/engine/web/html_state.blood
++++ b/engine/web/html_state.blood
+@@ -14,6 +14,8 @@
+     /// been used up.
+     pub activated: u64 = 0
+     pub ever_active: bool = false
++    /// When that was last, and it isn't used up.
++    pub acted: u64 = 0
+     pub popovers: Vec<PopEntry> = []
+     /// Fullscreen, by doc_screen.blood.
+     pub screen: ScreenState = ScreenState {}
+@@ -67,6 +69,13 @@
+     /// Advances when any selection operation changes this field, so a mouse
+     /// press can leave a focus handler's deliberate range alone.
+     pub selection_moves: u64 = 0
++    /// What is typed of a date or a colour and isn't in the value yet: date_edit.blood. The numbers of the
++    /// parts in the order they are shown, one more than they are, 0 for an empty one. None at all: they are
++    /// those of the value. The half of the day is 0 or 1.
++    pub parts: Vec<u32> = []
++    /// The part that has the keys, and what was typed into it since. For a colour, what was typed.
++    pub part: u32 = 0
++    pub typed: str = ""
+ }
+ 
+ priv fn html_key(h: Host, n: base.NodeId) -> u64 { (h.at.to_u64() << 32) | n.ix.to_u64() }
+--- a/engine/web/input_controls.blood
++++ b/engine/web/input_controls.blood
+@@ -79,6 +79,8 @@
+ /// Default action of an uncancelled navigation key in a single select.
+ /// Move by option identity, not value (several options may share one).
+ priv fn select_key(mut rt: js.Runtime, node: base.NodeId, k: KeyStroke) {
++    if is_list(rt.host.doc, node) { list_key(mut rt, node, k); return }
++    if picker_key(mut rt, node, k) { return }
+     if k.alt || k.ctrl || k.meta || k.shift || has_html(rt.host.doc,node,"multiple") || control_disabled(rt.host.doc,node) { return }
+     let forward = match k.key {
+         "ArrowDown" | "ArrowRight" | "Home" => true
+--- a/engine/web/input_focus.blood
++++ b/engine/web/input_focus.blood
+@@ -28,6 +28,7 @@
+ }
+ 
+ priv fn input_commit(mut rt: js.Runtime, n: base.NodeId) {
++    date_done(mut rt, n)
+     if n.is_some() && rt.host.events.input.edited == n {
+         rt.host.events.input.edited = base.NO_NODE
+         let r = node_target(rt.host.doc, n)
+@@ -52,6 +53,7 @@
+         let _ = rt.host.html_api.focused.remove(at)
+         html_flag(mut rt.host.doc, old, dom.F_FOCUS | dom.F_NO_RING, false)
+         input_commit(mut rt, old)
++        field_rest(mut rt.host, old)
+         // A frame's element only stands for what had the focus inside.
+         if !rt.host.view.frames.contains(old.ix) {
+             focus_event(mut rt, old, "blur", false, n)
+@@ -141,7 +143,7 @@
+ 
+ priv fn focus_mouse(mut rt: js.Runtime, n: base.NodeId) -> bool {
+     let at = n
+-    while at.is_some() && !can_focus(rt.host.doc, at) { at = rt.host.doc.at(at).parent }
++    while at.is_some() && !can_focus(rt.host.doc, at) { at = shown_parent(rt.host, at) }
+     // Clicking an editable link places the caret in the editing host.
+     if at.is_some() && rt.host.doc.is_element(at, base.atom.A) {
+         let host = editing_host(rt.host.doc, at)
+--- a/engine/web/input_keyboard.blood
++++ b/engine/web/input_keyboard.blood
+@@ -227,7 +227,8 @@
+         input_focus(mut rt, n)
+         if input_focused(rt.host) == n {
+             scroll_into_view(mut rt.host, n, .Nearest, .Nearest, false)
+-            if html_tag(rt.host.doc, n) == "input" && text_control(rt.host.doc, n) { edit_set(mut rt.host, n, 0, html_units(edit_value(rt, n))) }
++            date_enter(mut rt.host, n, reverse)
++            if input_scrolls(rt.host.doc, n) { edit_set(mut rt.host, n, 0, html_units(edit_value(rt, n))) }
+         }
+         return
+     }
+@@ -241,7 +242,7 @@
+ }
+ 
+ priv fn key_default(mut rt: js.Runtime, n: base.NodeId, k: KeyStroke) {
+-    if k.key == "Tab" && !k.ctrl && !k.alt && !k.meta { let from = input_focused(rt.host); input_tab(mut rt, from, k.shift); return }
++    if k.key == "Tab" && !k.ctrl && !k.alt && !k.meta { let from = input_focused(rt.host); if !date_tab(mut rt, from, k.shift) { input_tab(mut rt, from, k.shift) }; return }
+     if edit_shortcut(mut rt, n, k) { return }
+     if k.key == "Escape" {
+         if drop_drag(mut rt) { return }
+@@ -316,6 +317,7 @@
+ /// Everything in the control or editable element that has the keys, else in the page.
+ priv fn select_all(mut rt: js.Runtime, n: base.NodeId) {
+     if is_field(rt.host.doc, n) { edit_set(mut rt.host, n, 0, html_units(edit_value(rt, n))); return }
++    if is_list(rt.host.doc, n) { list_all(mut rt, n); return }
+     let top = editing_host(rt.host.doc, n)
+     if top.is_none() { top = rt.host.doc.find(rt.host.doc.root, base.atom.BODY) }
+     if top.is_none() { return }
+@@ -325,7 +327,7 @@
+ 
+ priv fn rich_key(mut rt: js.Runtime, n: base.NodeId, k: KeyStroke) {
+     let top = editing_host(rt.host.doc, n)
+-    if rich_move(mut rt, top, k) { return }
++    if rich_move(mut rt, top, k) { follow_caret(mut rt, n); return }
+     let kind = edit_kind(k, true)
+     if kind == "" { return }
+     let data: Option<str> = if kind == "insertText" { .Some(k.key.clone()) } else { .None }
+@@ -334,9 +336,11 @@
+     let _ = edit_apply(mut rt, n, kind, data)
+ }
+ 
+-/// Arrow keys on controls that aren't text: another option, another radio button, a step of a range.
++/// Keys on controls that aren't text: another option, another radio button, a step of a range, a part of a date.
+ priv fn control_key(mut rt: js.Runtime, n: base.NodeId, typ: str, k: KeyStroke) {
+     if k.ctrl || k.alt || k.meta || control_disabled(rt.host.doc, n) { return }
++    if temporal(typ) { date_key(mut rt, n, typ, k); return }
++    if typ == "color" { color_key(mut rt, n, k); return }
+     let on = k.key is "ArrowDown" | "ArrowRight"
+     let back = k.key is "ArrowUp" | "ArrowLeft"
+     if html_tag(rt.host.doc, n) == "select" {
+@@ -363,6 +367,7 @@
+             return
+         }
+     } else if typ == "range" && (on || back) { step_input(mut rt, n, k.key is "ArrowUp" | "ArrowRight") }
++    else if typ == "range" { slide_far(mut rt, n, k.key) }
+ }
+ 
+ priv fn step_input(mut rt: js.Runtime, n: base.NodeId, up: bool) {
+@@ -375,7 +380,7 @@
+ 
+ priv fn edit_value(rt: js.Runtime, n: base.NodeId) -> str {
+     if rt.host.doc.is_element(n, base.atom.TEXTAREA) { return HTMLTextAreaElement_value(rt, n) }
+-    if rt.host.doc.is_element(n, base.atom.INPUT) { return HTMLInputElement_value(rt, n) }
++    if rt.host.doc.is_element(n, base.atom.INPUT) { return if input_type(rt.host.doc, n) == "number" { field_raw(rt.host, n) } else { HTMLInputElement_value(rt, n) } }
+     rt.host.doc.text_content(n)
+ }
+ 
+@@ -412,10 +417,14 @@
+     let anchor = if back { end } else { start }
+     let focus = caret_index(rt.host.doc, c, Bound { node: n, at: if back { start } else { end } })
+     let word = k.ctrl || k.alt
++    let by_row = if word { Option<u32>.None } else { row_move(mut rt.host, n, k.key, if back { start } else { end }) }
++    if by_row is .Some(next) { edit_set(mut rt.host, n, if k.shift { anchor } else { next }, next); follow_caret(mut rt, n); return }
++    rt.host.events.input.row_node = base.NO_NODE
+     if caret_move(mut rt.host, c, focus, k.key, word) is .Some(to) {
+         let next = caret_place(c, to).at
+         if !k.shift && !word && start != end && k.key is "ArrowLeft" | "ArrowRight" { next = if k.key == "ArrowRight" { end } else { start } }
+         edit_set(mut rt.host, n, if k.shift { anchor } else { next }, next)
++        follow_caret(mut rt, n)
+         return
+     }
+     if rt.host.doc.has_attr(n, base.atom.READONLY) { return }
+@@ -459,6 +468,7 @@
+             if lines[i] != "" && (rich_edit(mut rt, top, kind, lines[i]) catch { js.Throw { .. } => false }) { let _ = edit_notify(mut rt, n, kind, .Some(lines[i].clone()), false) }
+         }
+         remember(mut rt, top, kind, move before)
++        follow_caret(mut rt, n)
+         return true
+     }
+     let shown: Option<str> = if !field && kind is "insertFromPaste" | "insertHTML" { .None } else { data.clone() }
+@@ -466,13 +476,21 @@
+     if !done { return false }
+     remember(mut rt, top, kind, move before)
+     let _ = edit_notify(mut rt, n, if kind == "insertHTML" { "" } else { kind }, shown, false)
++    follow_caret(mut rt, n)
+     true
+ }
+ 
+ priv fn field_edit(mut rt: js.Runtime, n: base.NodeId, kind: str, mut data: Option<str>) -> bool {
+     if has_html(rt.host.doc, n, "readonly") || has_html(rt.host.doc, n, "disabled") { return false }
+     let tag = base.own(html_tag(rt.host.doc, n))
+-    if tag == "input" && !(input_type(rt.host.doc, n) is "text" | "search" | "tel" | "password" | "url" | "email" | "number") { return false }
++    let typ = if tag == "input" { input_type(rt.host.doc, n) } else { "" }
++    if temporal(typ) || typ == "color" {
++        if kind != "insertText" { return pick_text(mut rt, n, data ?? "") }
++        // Typed: each letter goes where a key would take it, and the page is told as with a key.
++        for c in (data ?? "").chars() { control_key(mut rt, n, typ, KeyStroke { key: "", code: "", vk: 0, character: 0u32 + c, shift: false, ctrl: false, alt: false, meta: false }) }
++        return false
++    }
++    if tag == "input" && !input_scrolls(rt.host.doc, n) { return false }
+     let i = field_ix(mut rt.host, n)
+     let current = edit_value(rt, n)
+     let text = rt.str(current)
+@@ -489,6 +507,14 @@
+     let insert = if kind is "insertLineBreak" | "insertParagraph" { "\n" } else { data.clone() ?? "" }
+     // One line stays one: line breaks in what is pasted become spaces.
+     if tag == "input" { if insert == "\n" { return false }; insert = insert.replace("\r\n", " ").replace("\n", " ") }
++    if typ == "number" && insert != "" {
++        // Of a pasted `$1,234.50` the number counts, and nothing else can be typed.
++        let kept = ""
++        for c in insert.chars() { if (c >= '0' && c <= '9') || c is '+' | '-' | '.' | 'e' | 'E' { kept.push_scalar(0u32 + c) } }
++        if kept == "" { return false }
++        insert = kept
++        data = .Some(insert.clone())
++    }
+     let added = html_units(insert)
+     let max = web.bind.integer(ha(rt.host.doc, n, "maxlength")) ?? -1
+     if added > 0 && max >= 0 && !(tag == "input" && input_type(rt.host.doc, n) == "number") {
+@@ -510,13 +536,12 @@
+     next.push(rt.to_utf8(r))
+     // The same text over itself is an edit all the same: the caret goes behind it.
+     if next == current && added == 0 { return false }
+-    if tag == "textarea" { HTMLTextAreaElement_set_value(mut rt, n, next) }
+-    else { HTMLInputElement_set_value(mut rt, n, next) catch { js.Throw { .. } => return false } }
++    if typ == "number" && added > 0 && number_begins(current) && !number_begins(next) { return false }
++    field_put(mut rt, n, next) catch { js.Throw { .. } => return false }
+     let caret = std.num.min(a.to_u64() + added.to_u64(), html_units(edit_value(rt, n)).to_u64()).to_u32()
+     edit_set(mut rt.host, n, caret, caret)
+     rt.host.events.input.edited = n
+     rt.host.html_api.data[i].user_edited = true
+-    rt.host.html_api.data[i].bad_input = tag == "input" && input_type(rt.host.doc, n) == "number" && next != "" && !input_num(next).is_finite()
+     true
+ }
+ 
+--- a/engine/web/input_mouse.blood
++++ b/engine/web/input_mouse.blood
+@@ -63,12 +63,12 @@
+     dispatch_event(mut rt, target, h, true)
+ }
+ 
+-priv fn input_ancestors(d: dom.Document, from: base.NodeId) -> Vec<base.NodeId> {
++priv fn input_ancestors(h: Host, from: base.NodeId) -> Vec<base.NodeId> {
+     let list: Vec<base.NodeId> = []
+     let n = from
+-    while n.is_some() && d.at(n).kind is .Element {
++    while n.is_some() && h.doc.at(n).kind is .Element {
+         list.push(n)
+-        n = d.at(n).parent
++        n = shown_parent(h, n)
+     }
+     list
+ }
+@@ -89,8 +89,8 @@
+     rt.host.events.input.step = if rt.host.events.input.moved { base.Point { x: pt.x - before.x, y: pt.y - before.y } } else { was }
+     rt.host.events.input.moved = true
+     if previous != n {
+-        let leave = input_ancestors(rt.host.doc, previous)
+-        let enter = input_ancestors(rt.host.doc, n)
++        let leave = input_ancestors(rt.host, previous)
++        let enter = input_ancestors(rt.host, n)
+         while !leave.is_empty() && !enter.is_empty() && leave[leave.len()-1] == enter[enter.len()-1] {
+             let _ = try leave.pop()
+             let _ = try enter.pop()
+@@ -120,11 +120,25 @@
+     n.is_some() && html_tag(d, n) is "button" | "input" | "select" | "textarea" && control_disabled(d, n)
+ }
+ 
++/// `:active` is for `n` with all it is in, and for nothing else. A button's label often is an element of its own.
++priv fn act_on(mut h: Host, n: base.NodeId) {
++    for was in std.mem.take(mut h.events.input.acting) { html_flag(mut h.doc, was, dom.F_ACTIVE, false) }
++    let list = input_ancestors(h, n)
++    for i in 0..list.len() {
++        if html_tag(h.doc, list[i]) != "label" { continue }
++        let control = HTMLLabelElement_control(h.doc, list[i])
++        if control.is_some() { list.push(control) }
++        break
++    }
++    for item in list { if !click_disabled(h.doc, item) { html_flag(mut h.doc, item, dom.F_ACTIVE, true) } }
++    h.events.input.acting = move list
++}
++
+ priv fn input_down(mut rt: js.Runtime, node: base.NodeId, count: i32) -> (bool, bool, bool) {
+     rt.host.events.input.pointer_focus = true
+     rt.host.events.input.down = true
+     let disabled = click_disabled(rt.host.doc, node)
+-    if !disabled { html_flag(mut rt.host.doc, node, dom.F_ACTIVE, true) }
++    act_on(mut rt.host, if disabled { base.NO_NODE } else { node })
+     let compat = mouse_notify(mut rt, node, "pointerdown", 0, base.NO_NODE)
+     let enabled = !disabled && !click_disabled(rt.host.doc, node)
+     let go = enabled && compat && mouse_notify(mut rt, node, "mousedown", count, base.NO_NODE)
+@@ -138,7 +152,7 @@
+         let unchanged = if is_field(rt.host.doc, node) { rt.host.html_api.data[field].selection_moves == selection } else { !editor_selection }
+         if unchanged && rt.host.events.input.button == 0 {
+             let r = node_target(rt.host.doc, node)
+-            if !(html_tag(rt.host.doc, node) is "button" | "select" | "img" | "video" | "canvas" | "iframe") && !is_slider(rt.host.doc, node) && !fire_event(mut rt, r, "selectstart", true, true, false) {
++            if !(html_tag(rt.host.doc, node) is "button" | "select" | "option" | "optgroup" | "img" | "video" | "canvas" | "iframe") && !is_slider(rt.host.doc, node) && !fire_event(mut rt, r, "selectstart", true, true, false) {
+                 allow_selection = false
+             } else if input_focused(rt.host) == node { mouse_caret(mut rt, node, count) }
+         }
+@@ -152,9 +166,9 @@
+     (compat, allow_selection, preserve_selection)
+ }
+ 
+-priv fn input_up(mut rt: js.Runtime, pressed: base.NodeId, node: base.NodeId, count: i32, compat: bool) {
++priv fn input_up(mut rt: js.Runtime, node: base.NodeId, count: i32, compat: bool) {
+     rt.host.events.input.down = false
+-    if pressed.is_some() { html_flag(mut rt.host.doc, pressed, dom.F_ACTIVE, false) }
++    act_on(mut rt.host, base.NO_NODE)
+     let cap = rt.host.events.input.captured
+     let n = if cap.is_some() { cap } else { node }
+     let _ = mouse_notify(mut rt, n, "pointerup", 0, base.NO_NODE)
+@@ -174,6 +188,8 @@
+     rt.host.events.input.pop_light_down = if node.is_some() { pop_light_target(rt, node) } else { base.NO_NODE }
+     let (compat, go, preserve) = input_down(mut rt, node, count)
+     let slid = false
++    let mods = rt.host.events.input.mods
++    if go { let _ = list_press(mut rt, node, mods & 1 != 0, mods & 10 != 0) }
+     if go && !preserve && node.is_some() {
+         let word = count == 2 && is_field(rt.host.doc, node) && !is_slider(rt.host.doc, node)
+         if word || ElementContentEditable_is_content_editable(rt.host.doc, node) {
+@@ -187,7 +203,8 @@
+     rt.host.events.input.pop_light_primary = false
+     rt.host.events.input.pop_light_down = base.NO_NODE
+     pop_light_dismiss(mut rt, down, node)
+-    input_up(mut rt, node, node, count, compat)
++    input_up(mut rt, node, count, compat)
++    list_release(mut rt)
+     if light && connected(rt.host.doc, node) && rt.host.doc.at(node).flags & dom.F_MODAL != 0 {
+         dialog_light_dismiss(mut rt, node)
+     }
+@@ -234,7 +251,7 @@
+         let _ = mouse_notify(mut rt, dest, if accepted { "drop" } else { "dragleave" }, 0, base.NO_NODE)
+         let _ = mouse_notify(mut rt, n, "dragend", 0, base.NO_NODE)
+     }
+-    input_up(mut rt, n, dest, 1, compat)
++    input_up(mut rt, dest, 1, compat)
+ }
+ 
+ priv fn input_wheel(mut rt: js.Runtime, n: base.NodeId, pt: base.Point, delta: base.Point) -> bool {
+@@ -249,20 +266,50 @@
+ /// Scroll the nearest thing around `n` that can move by `delta`, the viewport last. False when nothing does.
+ priv fn wheel_scroll(mut h: Host, n: base.NodeId, delta: base.Point) -> bool {
+     h.ensure_layout()
++    if h.cssom.roll_kept {
++        // At its end the thing stands still, and what is around it doesn't take over in the middle of a roll.
++        if h.cssom.roll_doc != h.at { return false }
++        let box = h.cssom.roll_box
++        if box.is_none() { let _ = wheel_page(mut h, delta); return true }
++        if connected(h.doc, box) && scrolls(h, box) { let _ = wheel_box(mut h, box, delta); return true }
++        h.cssom.roll_kept = false
++    }
++    // What takes the roll is found by the way it goes for the most part: fingers never move quite straight.
++    let way = if delta.x.abs() > delta.y.abs() { base.Point { x: delta.x, y: 0.0 } } else { base.Point { x: 0.0, y: delta.y } }
+     let at = n
+     while at.is_some() {
+-        if scrolls(h, at) {
+-            let b = h.view.tree.of_node[at.ix]
+-            let style = h.view.tree.boxes[b].style
+-            let s: view css.ComputedStyle = h.view.styles.pool[style]
+-            let old = scroll_offset(h, .Box(at))
+-            let x = if s.overflow_x is .Auto | .Scroll { old.x + delta.x } else { old.x }
+-            let y = if s.overflow_y is .Auto | .Scroll { old.y + delta.y } else { old.y }
+-            let end = snapped_end(mut h, .Box(at), base.Point { x, y }, true)
+-            if scroll_to(mut h, .Box(at), end) { return true }
++        if scrolls(h, at) && wheel_box(mut h, at, way) {
++            h.cssom.roll_doc = h.at
++            h.cssom.roll_box = at
++            return true
+         }
+-        at = h.doc.at(at).parent
++        at = shown_parent(h, at)
+     }
++    if !wheel_page(mut h, way) { return false }
++    h.cssom.roll_doc = h.at
++    h.cssom.roll_box = base.NO_NODE
++    true
++}
++priv fn wheel_box(mut h: Host, at: base.NodeId, delta: base.Point) -> bool {
++    let list = is_list(h.doc, at)
++    if list || h.doc.is_element(at, base.atom.TEXTAREA) { measure_control_scroll(mut h, at) }
++    let b = h.view.tree.of_node[at.ix]
++    let style = h.view.tree.boxes[b].style
++    let s: view css.ComputedStyle = h.view.styles.pool[style]
++    let old = scroll_offset(h, .Box(at))
++    let x = if s.overflow_x is .Auto | .Scroll { old.x + delta.x } else { old.x }
++    let y = if list || s.overflow_y is .Auto | .Scroll { old.y + delta.y } else { old.y }
++    let end = snapped_end(mut h, .Box(at), base.Point { x, y }, true)
++    scroll_to(mut h, .Box(at), end)
++}
++priv fn wheel_page(mut h: Host, delta: base.Point) -> bool {
++    let (across, down) = viewport_yields(h)
++    let pos = h.view.scroll
++    scroll_to(mut h, .Viewport, base.Point { x: if across { pos.x + delta.x } else { pos.x }, y: if down { pos.y + delta.y } else { pos.y } })
++}
++
++/// Whether a person can scroll the viewport across, and down.
++priv fn viewport_yields(h: Host) -> (bool, bool) {
+     // The viewport takes both overflow axes from one source. Borrow body
+     // only when the root has visible overflow on both axes; otherwise the
+     // root's computed pair (including visible normalized beside clip/hidden)
+@@ -276,10 +323,7 @@
+     let take_body = rx is .Visible && ry is .Visible && body_style != css.NO_STYLE
+     let ox = if take_body { h.view.styles.pool[body_style].overflow_x } else { rx }
+     let oy = if take_body { h.view.styles.pool[body_style].overflow_y } else { ry }
+-    let pos = h.view.scroll
+-    let x = if ox is .Hidden | .Clip { pos.x } else { pos.x + delta.x }
+-    let y = if oy is .Hidden | .Clip { pos.y } else { pos.y + delta.y }
+-    scroll_to(mut h, .Viewport, base.Point { x, y })
++    (!(ox is .Hidden | .Clip), !(oy is .Hidden | .Clip))
+ }
+ 
+ /// A wheel turn over a frame that had no more to scroll: the pages around it go on.
+@@ -291,7 +335,8 @@
+         let owner = p.host.view.owner
+         if up == NO_SLOT { break }
+         p.host.enter(up)
+-        if !connected(p.host.doc, owner) || wheel_scroll(mut p.host, owner, base.Point { x: dx, y: dy }) { break }
++        if !connected(p.host.doc, owner) { break }
++        if wheel_scroll(mut p.host, owner, base.Point { x: dx, y: dy }) { p.wake(up); break }
+     }
+     p.host.enter(back)
+ }
+--- a/engine/web/input_page.blood
++++ b/engine/web/input_page.blood
+@@ -6,6 +6,15 @@
+ 
+ priv struct InputState {
+     leap: Leap = .None
++    /// A caret that stands at the end of a row where the text goes on without a space, not before the next row.
++    row_node: base.NodeId = base.NO_NODE
++    row_unit: u32 = 0
++    /// Where Up or Down last took the caret, and how far along the rows they are to go.
++    goal_node: base.NodeId = base.NO_NODE
++    goal_unit: u32 = 0
++    goal_x: f32 = 0.0
++    /// How far from the middle of a slider's thumb it is held.
++    grip: f32 = 0.0
+     /// Formatting elements the last deletion emptied, the innermost first.
+     styles: Vec<base.NodeId> = []
+     /// The keys held down, by `code`, and how the pointer got where it is.
+@@ -18,6 +27,14 @@
+     /// While mouse events stand for a tap: the pointer's id, and whether the page asked for no mouse events.
+     finger: i32 = 0
+     finger_only: bool = false
++    /// The list box that a press chooses in, and what was chosen there before. Where the last choice in a list began and
++    /// went, whether it chose or let go, and what else was to stay chosen: select_list.blood.
++    list: base.NodeId = base.NO_NODE
++    list_before: Vec<base.NodeId> = []
++    list_from: base.NodeId = base.NO_NODE
++    list_to: base.NodeId = base.NO_NODE
++    list_on: bool = true
++    list_kept: Vec<base.NodeId> = []
+     /// An element whose corner is being dragged.
+     sizing: Option<Sizing> = .None
+     pen: Option<PenState> = .None
+@@ -32,13 +49,19 @@
+     /// Set by `user_input.blood`: the button of this step, those held, the modifier keys, and what the
+     /// press hit.
+     button: i16 = 0
++    /// The clicks of the last press, its own included. A client need not say it again when the button comes up.
++    count: i32 = 0
+     mask: u16 = 0
+     mods: u32 = 0
+     pressed: base.NodeId = base.NO_NODE
++    /// What looks pressed: that, what it is in, and the control of a label.
++    acting: Vec<base.NodeId> = []
+     /// The topmost modal whose backdrop received this primary pointerdown.
+     backdrop_press: base.NodeId = base.NO_NODE
+     pop_light_down: base.NodeId = base.NO_NODE
+     pop_light_primary: bool = false
++    /// The page has a menu of its own for the last press of the right button.
++    own_menu: bool = false
+     compat: bool = false
+     /// A press may become a drag: where it was, what would be dragged, and the drag's state.
+     from: base.Point = base.Point { x: 0.0, y: 0.0 }
+--- a/engine/web/input_resize.blood
++++ b/engine/web/input_resize.blood
+@@ -41,5 +41,5 @@
+     let dx = if s.left { s.from.x - p.x } else { p.x - s.from.x }
+     if s.across { let _ = decls.set("width", "${std.f32.max(0.0, s.w + dx)}px", false) }
+     if s.down { let _ = decls.set("height", "${std.f32.max(0.0, s.h + p.y - s.from.y)}px", false) }
+-    hook_change_attribute(mut rt, s.node, base.atom.STYLE, .Some(decls.serialize()))
++    style_by_hand(mut rt, s.node, decls.serialize())
+ }
+--- a/engine/web/input_scroll.blood
++++ b/engine/web/input_scroll.blood
+@@ -1,61 +1,37 @@
+ namespace web
+ 
+ priv fn input_scrolls(d: dom.Document, node: base.NodeId) -> bool {
+-    d.is_element(node, base.atom.INPUT) && input_type(d, node) is "text" | "search" | "password" | "tel" | "url" | "email"
++    d.is_element(node, base.atom.INPUT) && input_type(d, node) is "text" | "search" | "password" | "tel" | "url" | "email" | "number"
+ }
+ 
+ /// A replaced control has no inline text fragments. Shape the current (possibly
+-/// dirty) value with its computed font for both scrolling and caret hit tests.
+-priv fn input_line(mut h: Host, n: base.NodeId, x: Option<f32>) -> u32 {
+-    if n.ix >= h.view.tree.of_node.len() || !input_scrolls(h.doc, n) { return 0 }
++/// dirty) text with its computed font to know how far it scrolls.
++priv fn input_line(mut h: Host, n: base.NodeId) {
++    if n.ix >= h.view.tree.of_node.len() || !input_scrolls(h.doc, n) { return }
+     let b = h.view.tree.of_node[n.ix]
+-    if b >= h.view.tree.boxes.len() { return 0 }
++    if b >= h.view.tree.boxes.len() { return }
+     let style = h.view.tree.boxes[b].style
+-    if style >= h.view.styles.pool.len() { return 0 }
++    if style >= h.view.styles.pool.len() { return }
+     let text = h.view.styles.pool[style].text
+-    if text >= h.view.styles.texts.len() { return 0 }
+-    let st: view css.TextStyle = h.view.styles.texts[text]
+-    let query = fonts.Query { families: st.families.clone(), weight: st.weight, slant: st.slant, stretch: st.stretch }
+-    let opts = fonts.ShapeOptions { size: st.size, letter_spacing: st.letter_spacing, word_spacing: st.word_spacing }
+-    let face = h.db.select(query, 32)
+-    let ix = h.html_api.fields.get(html_key(h, n)) ?? NO_SLOT
+-    let value: view str = if ix < h.html_api.data.len() && h.html_api.data[ix].dirty { h.html_api.data[ix].value } else { ha(h.doc, n, "value") }
+-    // Never allocate a glyph array proportional to an unbounded page value.
+-    let width: f32 = 0.0
+-    let start: u64 = 0
+-    let end = std.num.min(value.len(), 1048576)
+-    while start < end {
+-        let stop = value.floor_char_boundary(std.num.min(start + 4096, value.len()))
+-        let run = h.db.shape(value[start..stop], face, opts)
+-        if x is .Some(pos) && width + run.width >= pos {
+-            for g in run.glyphs {
+-                if width + g.advance * 0.5 > pos {
+-                    let k = value.floor_char_boundary(std.num.min(stop, start + g.cluster.to_u64()))
+-                    return html_units(value[..k])
+-                }
+-                width += g.advance
+-            }
+-            return html_units(value[..stop])
+-        }
+-        width += run.width
+-        start = stop
+-    }
++    if text >= h.view.styles.texts.len() { return }
++    let ts = h.view.styles.texts[text].clone()
++    let shown = field_shown(h.doc, n, ts, field_raw(h, n))
++    // Never shape an unbounded page value.
++    let width = paint.field_width(mut h.db, ts, shown[..shown.floor_char_boundary(std.num.min(shown.len(), 1048576))])
+     let padding = h.view.tree.boxes[b].padding
+-    h.view.tree.boxes[b].scroll_w = std.f32.max(h.view.tree.boxes[b].w - h.view.tree.boxes[b].border.l - h.view.tree.boxes[b].border.r,
+-        width + padding.l + padding.r)
+-    if x.is_some() { html_units(value) } else { 0 }
++    if paint.field_end(h.view.styles, h.doc, n, ts) is .Some(end) { width += end.w }
++    width += paint.field_dent(ts, h.view.tree.boxes[b].client_width() - padding.l - padding.r)
++    h.view.tree.boxes[b].scroll_w = std.f32.max(h.view.tree.boxes[b].client_width(), width + padding.l + padding.r)
++    // What begins at the right goes on to the left.
++    h.view.tree.boxes[b].scroll_back = if ts.direction is .Rtl { 1 } else { 0 }
+ }
+ 
+ priv fn mouse_caret(mut rt: js.Runtime, node: base.NodeId, detail: i32) {
+     if !input_scrolls(rt.host.doc, node) || input_focused(rt.host) != node { return }
+-    let b = fresh_box(mut rt.host, node)
+-    if b == layout.NONE { return }
+-    let r = bounding_rect(mut rt.host, node)
+-    let bx: view layout.LBox = rt.host.view.tree.boxes[b]
+-    let x = rt.host.events.input.point.x - r.x - bx.padding.l - bx.border.l + bx.scroll_x
+-    let pos = input_line(mut rt.host, node, .Some(x))
++    let point = rt.host.events.input.point
++    let pos = field_place(mut rt, node, point)
+     if detail <= 1 { edit_set(mut rt.host, node, pos, pos); return }
+-    let value = HTMLInputElement_value(rt, node)
++    let value = edit_value(rt, node)
+     let left = unit_to_byte(value, pos)
+     let right = left
+     if detail > 2 { edit_set(mut rt.host, node, 0, html_units(value)); return }
+@@ -67,8 +43,9 @@
+ /// The layout box of a replaced control has no child lines. Use the same
+ /// text and wrapping as the editor when reading or restoring its scroll range.
+ priv fn measure_control_scroll(mut h: Host, n: base.NodeId) {
++    if is_list(h.doc, n) { measure_list(mut h, n); return }
+     if !h.doc.is_element(n, base.atom.TEXTAREA) {
+-        let _ = input_line(mut h, n, .None)
++        input_line(mut h, n)
+         return
+     }
+     if n.ix >= h.view.tree.of_node.len() { return }
+@@ -99,8 +76,8 @@
+     let label: view str = if value.is_empty() { placeholder } else { value }
+     // A placeholder is ordinary text, with no caret after its last newline.
+     let len = if value.is_empty() && label.ends_with("\n") { label.len() - 1 } else { label.len() }
+-    let wrap = lower(ha(h.doc, n, "wrap")) != "off"
++    let wrap = paint.field_wraps(ts, ha(h.doc, n, "wrap"))
+     // Bound the text shaped for one read, as for a single-line input.
+     let end = label.floor_char_boundary(std.num.min(len, 1048576))
+-    paint.editor_size(mut h.db, ts, label[..end], width, wrap)
++    paint.editor_size(mut h.db, ts, layout.label_case(ts, label[..end]), width, wrap)
+ }
+--- a/engine/web/part_hit.blood
++++ b/engine/web/part_hit.blood
+@@ -0,0 +1,48 @@
++/// The parts of controls under the pointer: the thumb of a slider can take it where the slider itself lets it through,
++/// and parts can have cursors of their own. Added by lood.
++namespace web
++
++/// The text style of a part, `NO_STYLE` where the page says nothing about it.
++priv fn part_text(h: Host, n: base.NodeId, p: css.Pseudo) -> u32 {
++    let ix = h.view.styles.pseudos.lookup((n.ix, p)) ?? css.NO_STYLE
++    if ix < h.view.styles.pool.len() { h.view.styles.pool[ix].text } else { css.NO_STYLE }
++}
++
++/// Whether only the thumb of slider `b` takes the pointer: two such sliders on one another make one with two thumbs.
++priv fn only_thumb(h: Host, b: u32) -> bool {
++    let s = box_style(h, b)
++    if !(h.view.tree.boxes[b].kind is .Replaced) || s >= h.view.styles.pool.len() || h.view.styles.texts[h.view.styles.pool[s].text].pointer_events { return false }
++    if slider_parts(h, b).is_none() { return false }
++    let t = part_text(h, h.view.tree.boxes[b].node, .SliderThumb)
++    t < h.view.styles.texts.len() && h.view.styles.texts[t].pointer_events
++}
++
++/// Whether a point, from the corner of box `b`, is on the thumb of that slider.
++priv fn on_thumb(h: Host, b: u32, x: f32, y: f32) -> bool {
++    let .Some(parts) = slider_parts(h, b) else { return false }
++    parts.1.contains(x, y) && (!clips(h, b) || in_clip(h, b, x, y))
++}
++
++/// The cursor of the part of `n` at a point of the viewport, "" where there is none with a style.
++pub fn part_cursor(mut h: Host, n: base.NodeId, p: base.Point) -> str {
++    if n.is_none() || !h.doc.is_element(n, base.atom.INPUT) { return "" }
++    let file = input_type(h.doc, n) == "file"
++    if !file && !is_slider(h.doc, n) { return "" }
++    let b = fresh_box(mut h, n)
++    if b == layout.NONE { return "" }
++    let .Some(back) = turned_back(box_matrix(h, b, layout.NONE)) else { return "" }
++    let q = back.apply(p.x, p.y)
++    let t = css.NO_STYLE
++    if file {
++        let x = h.view.tree.boxes[b]
++        let s = box_style(h, b)
++        if s >= h.view.styles.pool.len() { return "" }
++        let own = h.view.styles.texts[h.view.styles.pool[s].text].clone()
++        let f = layout.file_button(h.view.styles, mut h.db, n, own, has_html(h.doc, n, "multiple"))
++        let at = base.Point { x: q.x - x.border.l - x.padding.l - f.margin.l, y: q.y - x.border.t - x.padding.t - f.margin.t }
++        if at.x >= 0.0 && at.y >= 0.0 && at.x < f.w && at.y < f.h { t = part_text(h, n, .FileSelectorButton) }
++    } else if slider_parts(h, b) is .Some(parts) {
++        if parts.1.contains(q.x, q.y) { t = part_text(h, n, .SliderThumb) } else if parts.0.contains(q.x, q.y) { t = part_text(h, n, .SliderTrack) }
++    }
++    if t < h.view.styles.texts.len() { h.view.styles.texts[t].cursor.clone() } else { "" }
++}
+--- a/engine/web/select_list.blood
++++ b/engine/web/select_list.blood
+@@ -0,0 +1,248 @@
++/// A `<select>` that shows its options in the page: where they are, and what the mouse and the keys choose there, as in
++/// Chrome. Added by lood.
++namespace web
++
++priv fn is_list(d: dom.Document, n: base.NodeId) -> bool {
++    n.is_some() && d.is_element(n, base.atom.SELECT) && (has_html(d, n, "multiple") || (web.bind.integer(ha(d, n, "size")) ?? 0) > 1)
++}
++
++/// The list that `n` is, or is an option or a group of.
++priv fn list_of(d: dom.Document, n: base.NodeId) -> base.NodeId {
++    if n.is_none() || !(html_tag(d, n) is "select" | "option" | "optgroup") { return base.NO_NODE }
++    let at = n
++    while at.is_some() && html_tag(d, at) != "select" { at = d.at(at).parent }
++    if is_list(d, at) { at } else { base.NO_NODE }
++}
++
++// -- Where the rows are --
++/// The height of a row, 0 while there is no box.
++priv fn list_row(mut h: Host, list: base.NodeId) -> f32 {
++    let b = css_box(h, list)
++    if b >= h.view.tree.boxes.len() { return 0.0 }
++    let style = h.view.tree.boxes[b].style
++    if style >= h.view.styles.pool.len() { return 0.0 }
++    let text = h.view.styles.pool[style].text
++    if text >= h.view.styles.texts.len() { return 0.0 }
++    let ts = h.view.styles.texts[text].clone()
++    paint.list_row_height(mut h.db, ts)
++}
++
++/// How far the rows go, for scrolling: they have no boxes.
++priv fn measure_list(mut h: Host, list: base.NodeId) {
++    let each = list_row(mut h, list)
++    if each == 0.0 { return }
++    let b = css_box(h, list)
++    let x = h.view.tree.boxes[b]
++    let port = x.h - x.border.t - x.border.b
++    let whole = each * paint.list_rows(h.doc, h.view.styles, list).len().to_f32() + x.padding.t + x.padding.b
++    // Rounding is nothing to scroll.
++    h.view.tree.boxes[b].scroll_h = if whole < port + 1.0 { port } else { whole }
++}
++
++/// The number of the row at a point of the viewport, which may be beyond the first or the last. With `inside` only where
++/// rows show.
++priv fn list_row_at(mut h: Host, list: base.NodeId, at: base.Point, inside: bool) -> Option<i64> {
++    let each = list_row(mut h, list)
++    if each <= 0.0 { return .None }
++    let b = css_box(h, list)
++    let m = box_matrix(h, b, layout.NONE)
++    let det = m.a * m.d - m.b * m.c
++    if det == 0.0 || !det.is_finite() { return .None }
++    let dx = at.x - m.e
++    let dy = at.y - m.f
++    let lx = (m.d * dx - m.c * dy) / det
++    let ly = (m.a * dy - m.b * dx) / det
++    let x: view layout.LBox = h.view.tree.boxes[b]
++    if inside && (lx < x.border.l + x.padding.l || lx >= x.w - x.border.r - x.padding.r || ly < x.border.t || ly >= x.h - x.border.b) { return .None }
++    let row = (ly - x.border.t - x.padding.t + x.scroll_y) / each
++    if !row.is_finite() { return .None }
++    .Some(std.num.clamp(row.floor(), -1.0, 1.0e9).to_i64())
++}
++
++/// The row of `n` at a point of the viewport. `n` itself beside the rows, and when it's no list or can't be used.
++priv fn list_hit(mut h: Host, n: base.NodeId, x: f32, y: f32) -> base.NodeId {
++    if !is_list(h.doc, n) || control_disabled(h.doc, n) { return n }
++    let .Some(i) = list_row_at(mut h, n, base.Point { x, y }, true) else { return n }
++    if i < 0 { return n }
++    paint.list_rows(h.doc, h.view.styles, n).get(i.to_u64()) ?? n
++}
++
++/// Scroll the list just enough to show `o`.
++priv fn list_show(mut h: Host, list: base.NodeId, o: base.NodeId) {
++    h.ensure_layout()
++    let rows = paint.list_rows(h.doc, h.view.styles, list)
++    let i = rows.find_index({ r => r == o }) ?? return
++    let each = list_row(mut h, list)
++    if each == 0.0 { return }
++    measure_list(mut h, list)
++    let x = h.view.tree.boxes[css_box(h, list)]
++    let port = x.h - x.border.t - x.border.b - x.padding.t - x.padding.b
++    let now = scroll_offset(h, .Box(list))
++    let top = each * i.to_f32()
++    let to = now.y + way_to(top, top + each, now.y, now.y + port)
++    if (to - now.y).abs() >= 0.5 { let _ = scroll_to(mut h, .Box(list), base.Point { x: now.x, y: to }) }
++}
++
++// -- What is chosen --
++priv fn in_list(d: dom.Document, list: base.NodeId, o: base.NodeId) -> bool {
++    o.is_some() && o.ix.to_u64() < d.nodes.len() && connected(d, o) && option_select(d, o) == list
++}
++
++/// Choose from where the last choice began to where it goes now, or let go of that. Everything else is as it was kept.
++priv fn list_apply(mut h: Host, list: base.NodeId) {
++    let items = select_items(h.doc, list)
++    let a = h.events.input.list_from
++    let b = h.events.input.list_to
++    let from = items.find_index({ o => o == a }) ?? return
++    let to = items.find_index({ o => o == b }) ?? return
++    let on = h.events.input.list_on
++    let kept = h.events.input.list_kept.clone()
++    let k: u64 = 0
++    for i in 0..items.len() {
++        let o = items[i]
++        // Both are in document order.
++        let was = k < kept.len() && kept[k] == o
++        if was { k += 1 }
++        if option_disabled(h.doc, o) || row_hidden(h, o) { continue }
++        let yes = if i >= std.num.min(from, to) && i <= std.num.max(from, to) { on } else { was }
++        if option_marked(h.doc, o) != yes { option_mark(mut h.doc, o, yes) }
++    }
++    sync_choice(mut h.doc, list, false)
++}
++
++/// Choose option `o`: alone, with all between it and where the last choice began (`extend`), or besides what is chosen
++/// (`add`), which lets go of it when it was.
++priv fn list_take(mut h: Host, list: base.NodeId, o: base.NodeId, extend: bool, add: bool) {
++    let before = selected_items(h.doc, list)
++    if !has_html(h.doc, list, "multiple") {
++        h.events.input.list_from = o
++        h.events.input.list_to = o
++        select_only(mut h.doc, list, o)
++    } else {
++        let from = o
++        if extend { from = h.events.input.list_from; if !in_list(h.doc, list, from) { from = before.get(0) ?? o } }
++        h.events.input.list_from = from
++        h.events.input.list_to = o
++        h.events.input.list_on = extend || !add || !before.contains(o)
++        h.events.input.list_kept = if add && !extend { before } else { [] }
++        list_apply(mut h, list)
++    }
++    list_show(mut h, list, o)
++}
++
++/// The left button went down on `n`. True when that is in a list, whatever came of it.
++priv fn list_press(mut rt: js.Runtime, n: base.NodeId, extend: bool, add: bool) -> bool {
++    rt.host.events.input.list = base.NO_NODE
++    let list = list_of(rt.host.doc, n)
++    if list.is_none() { return false }
++    rt.host.events.input.press = .None
++    rt.host.events.input.grabbed = base.NO_NODE
++    if html_tag(rt.host.doc, n) != "option" || !in_list(rt.host.doc, list, n) || control_disabled(rt.host.doc, list) || option_disabled(rt.host.doc, n) { return true }
++    rt.host.events.input.list = list
++    rt.host.events.input.list_before = selected_items(rt.host.doc, list)
++    list_take(mut rt.host, list, n, extend, add)
++    true
++}
++
++/// The pointer moves with the button held: the choice goes on to where it is, and the list scrolls when that is outside.
++priv fn list_drag(mut rt: js.Runtime, at: base.Point) {
++    let list = rt.host.events.input.list
++    rt.host.ensure_layout()
++    if !connected(rt.host.doc, list) || !is_list(rt.host.doc, list) { rt.host.events.input.list = base.NO_NODE; return }
++    let rows = paint.list_rows(rt.host.doc, rt.host.view.styles, list)
++    let i = list_row_at(mut rt.host, list, at, false) ?? return
++    if rows.is_empty() { return }
++    // By one row at a time.
++    let each = list_row(mut rt.host, list)
++    let x = rt.host.view.tree.boxes[css_box(rt.host, list)]
++    let first = (x.scroll_y / each).floor().to_i64() - 1
++    let last = ((x.scroll_y + x.h - x.border.t - x.border.b - x.padding.t - x.padding.b) / each).ceil().to_i64()
++    i = std.num.clamp(std.num.clamp(i, first, std.num.max(first, last)), 0, rows.len().to_i64() - 1)
++    let o = rows[i.to_u64()]
++    if html_tag(rt.host.doc, o) == "option" && o != rt.host.events.input.list_to {
++        if has_html(rt.host.doc, list, "multiple") {
++            rt.host.events.input.list_to = o
++            list_apply(mut rt.host, list)
++        } else if !option_disabled(rt.host.doc, o) { list_take(mut rt.host, list, o, false, false) }
++    }
++    list_show(mut rt.host, list, o)
++}
++
++/// The button came up: the page hears what has become of the choice.
++priv fn list_release(mut rt: js.Runtime) {
++    let list = rt.host.events.input.list
++    if list.is_none() { return }
++    rt.host.events.input.list = base.NO_NODE
++    let before = std.mem.take(mut rt.host.events.input.list_before)
++    if connected(rt.host.doc, list) && selected_items(rt.host.doc, list) != before { input_changed(mut rt, list) }
++}
++
++/// The options that can be chosen, in order.
++priv fn list_open(h: Host, list: base.NodeId) -> Vec<base.NodeId> {
++    let out: Vec<base.NodeId> = []
++    for o in select_items(h.doc, list) { if !option_disabled(h.doc, o) && !row_hidden(h, o) { out.push(o) } }
++    out
++}
++
++/// The option nearly as many rows on as show at once, or back, of those that can be chosen.
++priv fn list_page(mut h: Host, list: base.NodeId, open: Vec<base.NodeId>, from: u64, back: bool) -> u64 {
++    let each = list_row(mut h, list)
++    let rows = paint.list_rows(h.doc, h.view.styles, list)
++    let at = rows.find_index({ r => r == open[from] }) ?? return from
++    if each == 0.0 { return from }
++    let step = std.f32.max(h.view.tree.boxes[css_box(h, list)].h / each - 1.0, 1.0).to_u64()
++    let k = if back { at.saturating_sub(step) } else { std.num.min(at + step, rows.len() - 1) }
++    // Groups and options that are switched off are rows as well.
++    while k != at {
++        let r = rows[k]
++        if open.find_index({ o => o == r }) is .Some(i) { return i }
++        k = if back { k + 1 } else { k - 1 }
++    }
++    from
++}
++
++/// A key that the page left to the list.
++priv fn list_key(mut rt: js.Runtime, list: base.NodeId, k: KeyStroke) {
++    if k.alt || k.ctrl || k.meta || control_disabled(rt.host.doc, list) { return }
++    rt.host.ensure_layout()
++    let open = list_open(rt.host, list)
++    if open.is_empty() { return }
++    let before = selected_items(rt.host.doc, list)
++    let back = k.key is "ArrowUp" | "PageUp"
++    // It goes on from where the last choice went, unless that is chosen no more.
++    let at = rt.host.events.input.list_to
++    if !before.contains(at) && !before.is_empty() { at = before[if back { 0 } else { before.len() - 1 }] }
++    let from = open.find_index({ o => o == at })
++    let most = open.len() - 1
++    let typed = false
++    let to = match k.key {
++        "ArrowDown" => if from is .Some(i) { std.num.min(i + 1, most) } else { 0u64 }
++        "ArrowUp" => if from is .Some(i) { i.saturating_sub(1) } else { most }
++        "PageDown" | "PageUp" => list_page(mut rt.host, list, open, from ?? if back { most } else { 0 }, back)
++        "Home" => 0u64
++        "End" => most
++        _ => {
++            if k.character < ' ' { return }
++            typed = true
++            let found = typed_option(mut rt, list, k)
++            open.find_index({ o => o == found }) ?? return
++        }
++    }
++    list_take(mut rt.host, list, open[to], k.shift && !typed, false)
++    if selected_items(rt.host.doc, list) != before { input_changed(mut rt, list) }
++}
++
++/// Ctrl and A in a list for several options.
++priv fn list_all(mut rt: js.Runtime, list: base.NodeId) {
++    if !has_html(rt.host.doc, list, "multiple") || control_disabled(rt.host.doc, list) { return }
++    rt.host.ensure_style()
++    let open = list_open(rt.host, list)
++    if open.is_empty() { return }
++    let before = selected_items(rt.host.doc, list)
++    rt.host.events.input.list_from = open[0]
++    rt.host.events.input.list_to = open[open.len() - 1]
++    rt.host.events.input.list_on = true
++    rt.host.events.input.list_kept = []
++    list_apply(mut rt.host, list)
++    if selected_items(rt.host.doc, list) != before { input_changed(mut rt, list) }
++}
+--- a/engine/web/select_picker.blood
++++ b/engine/web/select_picker.blood
+@@ -0,0 +1,116 @@
++/// The menu of a `<select>`, which the window shows: what is in it, and what becomes of a choice. Added by lood.
++namespace web
++
++pub enum PickerKind { Option, Disabled, Group, Rule }
++
++/// One line of the menu.
++pub struct PickerRow {
++    pub kind: PickerKind
++    pub label: str = ""
++    pub node: base.NodeId = base.NO_NODE
++}
++
++priv const TYPING_NS: u64 = 1_000_000_000
++
++/// Whether `n` is a select that opens a menu now. One for several options, or of several lines, shows them in the page.
++priv fn drops_down(d: dom.Document, n: base.NodeId) -> bool {
++    n.is_some() && html_tag(d, n) == "select" && !has_html(d, n, "multiple") &&
++        (web.bind.integer(ha(d, n, "size")) ?? 0) <= 1 && !control_disabled(d, n)
++}
++
++/// Whether the menu of `n` can stay, whatever became of the document since it was opened.
++pub fn Host.picker_stays(h: Host, n: base.NodeId) -> bool {
++    n.is_some() && n.ix.to_u64() < h.doc.nodes.len() && connected(h.doc, n) && drops_down(h.doc, n)
++}
++
++priv fn want_picker(mut h: Host, n: base.NodeId) {
++    if !h.tools.desk || !drops_down(h.doc, n) { return }
++    h.tools.picker = n
++    h.tools.picker_doc = h.at
++    h.tools.typed = ""
++}
++
++priv fn shown_option(h: Host, n: base.NodeId) -> bool {
++    if has_html(h.doc, n, "hidden") { return false }
++    let slot = h.view.styles.of_node.get(n.ix.to_u64()) ?? css.NO_STYLE
++    slot >= h.view.styles.pool.len() || !(h.view.styles.pool[slot].display is .None)
++}
++
++/// The lines of the menu of `owner`, at most `most`, and the option that is chosen.
++pub fn Host.picker_rows(mut h: Host, owner: base.NodeId, most: u64) -> (Vec<PickerRow>, base.NodeId) {
++    h.ensure_style()
++    let rows: Vec<PickerRow> = []
++    let grouped = false
++    let n = h.doc.at(owner).first
++    while n.is_some() && rows.len() < most {
++        if !(h.doc.at(n).kind is .Element) || !shown_option(h, n) { n = h.doc.next_skipping(n, owner); continue }
++        match html_tag(h.doc, n) {
++            "option" => {
++                let inside = in_optgroup(h.doc, owner, n)
++                // What comes after a group must not look as if it were in it.
++                if grouped && !inside { rows.push(PickerRow { kind: .Rule }) }
++                grouped = inside
++                rows.push(PickerRow { kind: if option_disabled(h.doc, n) { .Disabled } else { .Option }, label: HTMLOptionElement_label(h.doc, n), node: n })
++            }
++            "optgroup" => if !in_optgroup(h.doc, owner, n) {
++                rows.push(PickerRow { kind: .Group, label: base.own(ha(h.doc, n, "label")) })
++                n = h.doc.next_in(n, owner)
++                continue
++            }
++            "hr" => { rows.push(PickerRow { kind: .Rule }); grouped = false }
++            "select" | "datalist" | "selectedcontent" => {}
++            _ => { n = h.doc.next_in(n, owner); continue }
++        }
++        n = h.doc.next_skipping(n, owner)
++    }
++    let chosen = selected_items(h.doc, owner)
++    (rows, if chosen.is_empty() { base.NO_NODE } else { chosen[0] })
++}
++
++/// Someone chose `option` from the menu of `owner`. False when nothing came of it.
++pub fn user_choose(mut rt: js.Runtime, owner: base.NodeId, option: base.NodeId) -> bool {
++    activate(mut rt.host)
++    if !rt.host.picker_stays(owner) || option.ix.to_u64() >= rt.host.doc.nodes.len() { return false }
++    if option_select(rt.host.doc, option) != owner || option_disabled(rt.host.doc, option) { return false }
++    if selected_items(rt.host.doc, owner).contains(option) { return false }
++    select_only(mut rt.host.doc, owner, option)
++    input_changed(mut rt, owner)
++    true
++}
++
++/// Keys that open the menu, and letters that choose without it. False for all others.
++priv fn picker_key(mut rt: js.Runtime, n: base.NodeId, k: KeyStroke) -> bool {
++    if k.ctrl || k.meta || !rt.host.tools.desk || !drops_down(rt.host.doc, n) { return false }
++    let typing = rt.host.tools.typed != "" && now().saturating_sub(rt.host.tools.typed_at) < TYPING_NS
++    if k.key is "F4" | "Enter" || k.key == " " && !typing || k.alt && k.key is "ArrowDown" | "ArrowUp" {
++        want_picker(mut rt.host, n)
++        return true
++    }
++    if k.alt || k.character < ' ' { return false }
++    let o = typed_option(mut rt, n, k)
++    if o.is_some() { let _ = user_choose(mut rt, n, o) }
++    true
++}
++
++/// The option that begins with the letters typed so far, this one included.
++priv fn typed_option(mut rt: js.Runtime, n: base.NodeId, k: KeyStroke) -> base.NodeId {
++    let before = if now().saturating_sub(rt.host.tools.typed_at) < TYPING_NS { rt.host.tools.typed.clone() } else { "" }
++    let first = unorm.lower(k.key)
++    let text = "$before$first"
++    rt.host.tools.typed = text.clone()
++    rt.host.tools.typed_at = now()
++    // The same letter again goes on to the next that begins with it.
++    let same = text.replace(first, "") == ""
++    let want = if same { first } else { text }
++    let items = select_items(rt.host.doc, n)
++    if items.is_empty() { return base.NO_NODE }
++    rt.host.ensure_style()
++    let from = std.num.max(HTMLSelectElement_selected_index(rt.host.doc, n), 0).to_u64()
++    for i in 0..items.len() {
++        let o = items[(from + i + if same { 1 } else { 0 }) % items.len()]
++        if option_disabled(rt.host.doc, o) || !shown_option(rt.host, o) { continue }
++        if !unorm.lower(HTMLOptionElement_label(rt.host.doc, o).trim()).starts_with(want) { continue }
++        return o
++    }
++    base.NO_NODE
++}
+--- a/engine/web/svg_events.blood
++++ b/engine/web/svg_events.blood
+@@ -1,5 +1,6 @@
+-/// Declared SVG animations don't move anything here, but a page hears when they begin, repeat and end. Times are
+-/// those of the nearest `<svg>` around the animation, whose clock a script can stop and set.
++/// When declared SVG animations begin, repeat and end, for the page to hear. What they show is up to the painter
++/// (paint/smil.blood), which gets the clocks from here. Times are those of the nearest `<svg>` around the animation,
++/// whose clock a script can stop and set.
+ namespace web
+ 
+ /// Where an animation is. Times in seconds; without a next interval `begin` is infinite.
+@@ -45,10 +46,38 @@
+ priv fn timing_attribute(mut h: Host, n: base.NodeId, name: base.Atom) {
+     if !h.o.scripts || !h.view.scripts.loaded || !is_timed(h.doc, n) { return }
+     if h.doc.atoms.text(name) is "begin" | "dur" | "end" | "repeatCount" | "repeatDur" | "restart" { retime(mut h, n, false) }
++    if h.doc.atoms.text(name) == "onrepeat" { heed_repeats(mut h) }
++}
++
++/// The time of each drawing with such animations, before the page is painted.
++priv fn show_clocks(mut h: Host) {
++    if !h.view.scripts.loaded || h.view.scripts.timing.is_empty() { return }
++    let time = svg_now(h)
++    let done: Set<u32> = Set.new()
++    for ix in h.view.scripts.timing.keys() {
++        if ix >= h.doc.nodes.len() { continue }
++        let svg = drawing_of(h.doc, base.NodeId { ix })
++        if svg.is_none() || done.contains(svg.ix) { continue }
++        done.insert(svg.ix)
++        let c = svg_clock(h, svg)
++        h.paint_cache.reels.set_hand(h.at, svg.ix, (svg_seconds(c, time) * 1.0e6).to_u64(), c.paused || !c.started)
++    }
++}
++
++/// The outermost `<svg>` around `n`, which is painted as one. Those inside keep its time.
++priv fn drawing_of(d: dom.Document, n: base.NodeId) -> base.NodeId {
++    let out = base.NO_NODE
++    let at = d.at(n).parent
++    while at.is_some() && d.at(at).kind is .Element && d.at(at).ns is .Svg && d.atoms.text(d.at(at).name) != "foreignObject" {
++        if d.at(at).name == base.atom.SVG { out = at }
++        at = d.at(at).parent
++    }
++    out
+ }
+ 
+ /// The clock of `svg` was stopped, started or set.
+ priv fn clock_changed(mut h: Host, svg: base.NodeId, set: bool) {
++    h.paint_cache.reels.wake(h.at, svg.ix)
+     for ix in h.view.scripts.timing.keys() {
+         let n = base.NodeId { ix }
+         if ix >= h.doc.nodes.len() || timed_viewport(h.doc, n) != svg { continue }
+@@ -98,13 +127,32 @@
+ priv fn plan_timed(mut h: Host, ix: u32, svg: base.NodeId, t: Timing) {
+     h.cancel_callback(.Timed, ix)
+     let clock = svg_clock(h, svg)
+-    let due = if t.on { std.num.min(t.end, next_turn(h.doc, base.NodeId { ix }, t)) } else { t.begin }
++    let due = if !t.on { t.begin } else if repeats_heard(h, base.NodeId { ix }) { std.num.min(t.end, next_turn(h.doc, base.NodeId { ix }, t)) } else { t.end }
+     let now = svg_seconds(clock, svg_now(h))
+     if due.is_infinite() || clock.paused && due > now + TIMED_SLACK { return }
+     let wait = std.num.clamp(due - now, 0.0, 2_000_000.0)
+     h.schedule(.Timed, ix, std.f64.ceil(wait * 1000.0).to_u32(), false)
+ }
+ 
++/// Without anyone who listens, repeats mustn't wake the page.
++priv fn repeats_heard(h: Host, n: base.NodeId) -> bool { h.events.hears("repeatEvent") || h.events.hears("repeat") || has_html(h.doc, n, "onrepeat") }
++
++/// Someone listens for repeats now: only for those to come.
++priv fn heed_repeats(mut h: Host) {
++    for ix in h.view.scripts.timing.keys() {
++        let t = h.view.scripts.timing.lookup(ix) ?? continue
++        let n = base.NodeId { ix }
++        if !t.on || ix >= h.doc.nodes.len() { continue }
++        let svg = timed_viewport(h.doc, n)
++        let turn = positive(ha(h.doc, n, "dur")) ?? continue
++        if svg.is_none() { continue }
++        let past = std.f64.floor((svg_seconds(svg_clock(h, svg), svg_now(h)) - t.begin) / turn)
++        t.turn = std.num.max(t.turn, std.num.clamp(past, 0.0, 4.0e9).to_u32() + 1)
++        h.view.scripts.timing.insert(ix, t)
++        plan_timed(mut h, ix, svg, t)
++    }
++}
++
+ priv fn next_turn(d: dom.Document, n: base.NodeId, t: Timing) -> f64 {
+     if t.turn == 0 { return std.f64.INFINITY }
+     let at = t.begin + (positive(ha(d, n, "dur")) ?? std.f64.INFINITY) * t.turn.to_f64()
+@@ -127,7 +175,7 @@
+             // one may be installed by onbegin or while a negative-start interval is active.
+             t.turn = 1
+         }
+-    } else if next_turn(rt.host.doc, n, t) <= now {
++    } else if repeats_heard(rt.host, n) && next_turn(rt.host.doc, n, t) <= now {
+         // One overdue boundary per task preserves event order (all repeats before end).
+         name = "repeatEvent"
+         t.turn += 1
+--- a/engine/web/user_input.blood
++++ b/engine/web/user_input.blood
+@@ -131,17 +131,19 @@
+         }
+         return
+     }
++    if rt.host.events.input.list.is_some() && p.buttons & 1 != 0 { list_drag(mut rt, p.at); return }
+     if rt.host.events.input.press is .Some(span) && p.buttons & 1 != 0 { drag_select(mut rt, span, p.at) }
+ }
+ 
+ /// What a press on `n` would drag.
+-priv fn draggable(d: dom.Document, n: base.NodeId) -> base.NodeId {
++priv fn draggable(h: Host, n: base.NodeId) -> base.NodeId {
++    let d: view dom.Document = h.doc
+     let at = n
+     while at.is_some() && d.at(at).kind is .Element {
+         let set = lower(ha(d, at, "draggable"))
+         if set == "true" { return at }
+         if set != "false" && (html_tag(d, at) == "img" || (html_tag(d, at) == "a" && d.has_attr(at, base.atom.HREF))) { return at }
+-        at = d.at(at).parent
++        at = shown_parent(h, at)
+     }
+     base.NO_NODE
+ }
+@@ -254,8 +256,10 @@
+ pub fn user_down(mut rt: js.Runtime, n: base.NodeId, p: Pointer) {
+     if p.pen.is_some() && !rt.host.events.input.dragging { hold(mut rt, p); pointer_target(mut rt, n, p.at, false) } else { user_move(mut rt, n, p) }
+     activate(mut rt.host)
++    rt.host.events.input.count = p.count
+     rt.host.events.input.pressed = n
+     rt.host.events.input.backdrop_press = base.NO_NODE
++    rt.host.events.input.own_menu = false
+     rt.host.events.input.pop_light_primary = p.button == 0 && n.is_some()
+     rt.host.events.input.pop_light_down = if rt.host.events.input.pop_light_primary { pop_light_target(rt, n) } else { base.NO_NODE }
+     if n.is_none() { return }
+@@ -269,10 +273,11 @@
+         }
+     }
+     rt.host.events.input.from = p.at
+-    rt.host.events.input.grabbed = if p.button == 0 { draggable(rt.host.doc, n) } else { base.NO_NODE }
++    rt.host.events.input.grabbed = if p.button == 0 { draggable(rt.host, n) } else { base.NO_NODE }
+     let (compat, go_on, preserve_selection) = input_down(mut rt, n, p.count)
+     rt.host.events.input.compat = compat
+     focus_window(mut rt)
++    if p.button == 0 && go_on && list_press(mut rt, n, p.shift, p.ctrl || p.meta) { return }
+     if p.button == 0 && go_on {
+         rt.host.events.input.sizing = resize_corner(mut rt.host, n, p.at)
+         if rt.host.events.input.sizing.is_some() { rt.host.events.input.grabbed = base.NO_NODE } else if preserve_selection && is_field(rt.host.doc, n) {
+@@ -290,8 +295,9 @@
+                 rt.host.events.input.press = .Some((range.start, range.end))
+             } else { rt.host.events.input.press = .None }
+         } else { press_select(mut rt, n, p) }
++        want_picker(mut rt.host, n)
+     }
+-    if p.button == 2 { let _ = mouse_notify(mut rt, n, "contextmenu", 0, base.NO_NODE) }
++    if p.button == 2 { let free = mouse_notify(mut rt, n, "contextmenu", 0, base.NO_NODE); rt.host.events.input.own_menu = !free }
+ }
+ 
+ /// Cancel the press without synthesizing a mouseup, click or drop.
+@@ -309,9 +315,10 @@
+     rt.host.events.input.pressed = base.NO_NODE
+     rt.host.events.input.backdrop_press = base.NO_NODE
+     rt.host.events.input.captured = base.NO_NODE
+-    if from.is_some() { html_flag(mut rt.host.doc, from, dom.F_ACTIVE, false) }
++    act_on(mut rt.host, base.NO_NODE)
+     if !drop_drag(mut rt) { rt.host.events.input.grabbed = base.NO_NODE }
+     if cap.is_some() { let _ = mouse_notify(mut rt, cap, "lostpointercapture", 0, base.NO_NODE) }
++    list_release(mut rt)
+ }
+ 
+ pub fn user_up(mut rt: js.Runtime, n: base.NodeId, p: Pointer) {
+@@ -328,18 +335,20 @@
+     rt.host.events.input.backdrop_press = base.NO_NODE
+     rt.host.events.input.sizing = .None
+     if n.is_none() && from.is_none() { return }
++    let count = if from.is_some() { rt.host.events.input.count } else { p.count }
+     let compat = rt.host.events.input.compat
+     if rt.host.events.input.dragging {
+         end_drag(mut rt, n, true)
+         rt.host.events.input.down = false
+-        html_flag(mut rt.host.doc, from, dom.F_ACTIVE, false)
++        act_on(mut rt.host, base.NO_NODE)
+         return
+     }
+     rt.host.events.input.grabbed = base.NO_NODE
+     let slid = if rt.host.events.input.press is .Some(x) { x.0.node } else { base.NO_NODE }
+     rt.host.events.input.press = .None
+     if light_primary && p.button == 0 { pop_light_dismiss(mut rt, light_down, n) }
+-    input_up(mut rt, from, n, p.count, compat)
++    input_up(mut rt, n, count, compat)
++    list_release(mut rt)
+     // Only a matching down/up on the same top modal's backdrop is a light
+     // dismiss request. Pointer capture, drags, and inside clicks do not match.
+     if p.button == 0 && n == backdrop && backdrop.is_some() && connected(rt.host.doc, backdrop) && rt.host.doc.at(backdrop).flags & dom.F_MODAL != 0 {
+@@ -351,22 +360,22 @@
+     if slid.is_some() && connected(rt.host.doc, slid) && is_slider(rt.host.doc, slid) { input_commit(mut rt, slid) }
+     // A click goes to what contains both ends of it.
+     let on = from
+-    while on.is_some() && !(n.is_some() && rt.host.doc.is_inclusive_ancestor(on, n)) { on = rt.host.doc.at(on).parent }
++    while on.is_some() && !shown_inside(rt.host, n, on) { on = shown_parent(rt.host, on) }
+     if on.is_none() || !connected(rt.host.doc, on) || !(rt.host.doc.at(on).kind is .Element) { return }
+     let off = on
+     while off.is_some() {
+         if click_disabled(rt.host.doc, off) { return }
+-        off = rt.host.doc.at(off).parent
++        off = shown_parent(rt.host, off)
+     }
+     if p.button != 0 {
+-        let go = mouse_notify(mut rt, on, "auxclick", p.count, base.NO_NODE)
++        let go = mouse_notify(mut rt, on, "auxclick", count, base.NO_NODE)
+         if go && p.button == 1 && connected(rt.host.doc, on) { middle_click(mut rt, on) }
+         return
+     }
+     let layers = rt.host.doc.top_layer.len()
+     if !connected(rt.host.doc, on) { return }
+-    let _ = mouse_notify(mut rt, on, "click", p.count, base.NO_NODE)
+-    if p.count > 0 && p.count % 2 == 0 && connected(rt.host.doc, on) { let _ = mouse_notify(mut rt, on, "dblclick", 2, base.NO_NODE) }
++    let _ = mouse_notify(mut rt, on, "click", count, base.NO_NODE)
++    if count > 0 && count % 2 == 0 && connected(rt.host.doc, on) { let _ = mouse_notify(mut rt, on, "dblclick", 2, base.NO_NODE) }
+     // A click can hide its own target or put a backdrop over it.
+     focus_fixup(mut rt)
+     if layers != rt.host.doc.top_layer.len() {
+@@ -506,6 +515,7 @@
+     dialog_gesture(mut h)
+     h.html_api.activated = now()
+     h.html_api.ever_active = true
++    h.html_api.acted = h.html_api.activated
+ }
+ pub fn Page.user_gesture(mut p: Page) { activate(mut p.host) }
+ priv fn user_active(h: Host) -> bool { h.html_api.activated != 0 && now() - h.html_api.activated < 5_000_000_000 }
+@@ -560,11 +570,8 @@
+         let form = std.mem.take(mut p.host.html_api.navigation)
+         if form is .Some(r) { return .Some(r.clone()) }
+     }
+-    let back = p.host.at
+-    p.host.enter(doc)
+-    let ix = p.host.view.scripts.realm
+-    let from = p.host.doc.url.clone()
+-    p.host.enter(back)
++    let ix = frame_view(p.host, doc).scripts.realm
++    let from = frame_tree(p.host, doc).url.clone()
+     if ix == NO_SLOT || ix >= p.runtimes.len_linear() { return .None }
+     let nav = std.mem.replace(mut p.runtimes[ix].host.events.navigation, .None)
+     let .Some(pair) = nav else { return .None }
+--- a/engine/web/wheel_ahead.blood
++++ b/engine/web/wheel_ahead.blood
+@@ -0,0 +1,83 @@
++/// For whoever scrolls the picture of a page that is too busy to do it itself: may he? Added by lood.
++namespace web
++
++/// What listens in document `doc`. Between tasks its own heap has that.
++priv fn listeners(p: Page, doc: u32) -> Option<view Events> {
++    let ix = frame_view(p.host, doc).scripts.realm
++    if ix == NO_SLOT || ix >= p.runtimes.len_linear() { return .None }
++    .Some(p.runtimes[ix].host.events)
++}
++
++/// Whether anything ever listened for the wheel. Quick; now and then it says so of a page where nothing did.
++pub fn Page.hears_wheel(p: Page) -> bool {
++    let .Some(e) = listeners(p, p.host.at) else { return false }
++    e.heard & (name_bit("wheel") | name_bit("mousewheel")) != 0
++}
++
++/// What has a listener that may keep the wheel from scrolling, in document `doc`.
++priv fn wheel_askers(p: Page, doc: u32) -> Vec<Ref> {
++    let out: Vec<Ref> = []
++    let .Some(e) = listeners(p, doc) else { return out }
++    if e.heard & (name_bit("wheel") | name_bit("mousewheel")) == 0 { return out }
++    for key in e.index.keys_view() {
++        let list = e.index.lookup(key) ?? continue
++        if e.lists[list].any({ x => x.name is "wheel" | "mousewheel" && !x.removed && !x.passive }) { out.push(Ref { cls: (key >> 32).to_u16(), ix: key.to_u32() }) }
++    }
++    out
++}
++
++/// Where on the page a turn of the wheel does something else than move the page up and down, or where a script may have
++/// a say in it. None: anywhere.
++pub fn Page.wheel_takers(p: Page) -> Option<Vec<base.Rect>> {
++    let h: view Host = p.host
++    let tree: view layout.Tree = h.view.tree
++    if tree.boxes.is_empty() || tree.boxes[0].scroll_back & 2 != 0 || !viewport_yields(h).1 { return .None }
++    let askers: Set<u32> = Set.new()
++    for r in wheel_askers(p, h.at) {
++        let n = r.as_node()
++        if r == WINDOW || n == h.doc.root || n.is_some() && (h.doc.at(n).parent == h.doc.root || h.doc.is_element(n, base.atom.BODY)) { return .None }
++        if n.is_some() { let _ = askers.insert(n.ix) }
++    }
++    let out: Vec<base.Rect> = []
++    for b in 1..tree.boxes.len().to_u32() {
++        let x: view layout.LBox = tree.boxes[b]
++        // What the root and the body say about it goes for the window.
++        if turns(h.view, h.doc, b) && !(x.node.is_some() && viewport_takes(h, x.node)) || !askers.is_empty() && in_any_of(h.doc, x.node, askers) { out.push(tree.page_rect(b)) }
++    }
++    for n in h.view.frames.keys_view() {
++        if n >= tree.of_node.len() || tree.of_node[n] == layout.NONE { continue }
++        let b = tree.of_node[n]
++        // Through one that can't be hit the wheel goes to what is below.
++        if !hit_visible(h, b) { continue }
++        if frame_turns(p, h.view.frames.lookup(n) ?? continue, 0) { out.push(tree.page_rect(b)) }
++    }
++    .Some(out)
++}
++
++/// Whether box `b` has something to scroll up or down.
++priv fn turns(v: View, d: dom.Document, b: u32) -> bool {
++    let x: view layout.LBox = v.tree.boxes[b]
++    if x.kind is .Text | .Inline || x.style >= v.styles.pool.len() || !(v.styles.pool[x.style].overflow_y is .Auto | .Scroll) { return false }
++    x.scroll_h > x.h - x.border.t - x.border.b + 0.5 || x.node.is_some() && d.is_element(x.node, base.atom.TEXTAREA)
++}
++
++/// Whether the wheel may do anything in document `doc` of a frame. If not, the page around it gets it.
++priv fn frame_turns(p: Page, doc: u32, depth: u32) -> bool {
++    if doc >= p.host.documents() || depth > 8 || !wheel_askers(p, doc).is_empty() { return true }
++    let v: view View = frame_view(p.host, doc)
++    if v.tree.page.h > v.size.h + 0.5 { return true }
++    for b in 1..v.tree.boxes.len().to_u32() { if turns(v, frame_tree(p.host, doc), b) { return true } }
++    for n in v.frames.keys_view() { if frame_turns(p, v.frames.lookup(n) ?? continue, depth + 1) { return true } }
++    false
++}
++
++/// Is `n` one of these, or in one of them?
++priv fn in_any_of(d: dom.Document, n: base.NodeId, these: Set<u32>) -> bool {
++    let at = n
++    while at.is_some() {
++        if these.contains(at.ix) { return true }
++        let up = d.at(at).parent
++        at = if up.is_some() { up } else { shadow_host(d, at) }
++    }
++    false
++}

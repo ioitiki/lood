@@ -1,0 +1,334 @@
+/// What each message does.
+namespace lood
+
+priv const TOAST_MS: i64 = 1500
+const HINT_NS: u64 = 420_000_000
+/// The pointer between two rows: how long the preview waits for it, and how long the next one comes without a wait.
+priv const STAY_NS: u64 = 80_000_000
+priv const PASS_NS: u64 = 250_000_000
+
+/// Where the page with the keyboard sits in the tree, for focus.
+fn St.page_key(s: St) -> ui.Id { ui.key("root").child("area").child(s.half(s.on_beside)).child("page") }
+fn field_key() -> ui.Id { ui.key("root").child("bar").child("place").child("sheet").child("line").child("omni") }
+
+fn St.say(mut s: St, text: str, mut cmds: ui.Cmds<Msg>) {
+    s.toast = text.clone()
+    s.toast_was = text.clone()
+    s.toast_n += 1
+    // Longer ones take longer to read.
+    cmds.after(std.time.millis(TOAST_MS + 40 * text.len().to_i64()), .ToastOver { n: s.toast_n })
+}
+
+fn to_page(s: St, mut cmds: ui.Cmds<Msg>) {
+    let .Some(i) = s.focused_ix() else { return }
+    if s.bar.open { return }
+    let a: view Ask = s.tabs[i].ask
+    cmds.focus(if a.open && a.kind == "prompt" { ask_field_key(s) } else { s.page_key() })
+}
+
+priv fn to_space(mut s: St, at: u64) {
+    if at >= s.spaces.len() || at == s.space { return }
+    s.space = at
+    s.on_beside = false
+    s.drag = .None
+    s.resizing = false
+    let id = s.spaces[at].at
+    if id != 0 { s.wake(id) }
+    let b = s.spaces[at].beside
+    if b != 0 { s.wake(b) }
+}
+
+fn update(mut s: St, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    act(mut s, move msg, mut cmds)
+    s.follow()
+}
+
+priv fn act(mut s: St, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    let small = msg is .Nothing | .Tick | .Roll { .. } | .Hint { .. } | .Page { .. } | .Peek { .. } | .Choice { .. } | .AskEdit { .. } | .AskKey { .. } | .AskStep { .. } | .AskFocus { .. }
+        | .NameFocus | .NameEdit { .. } | .FindOpen | .FindShut | .FindEdit { .. } | .FindStep { .. } | .FindFocus { .. }
+    if !small { s.changed = true }
+    // Whatever else is done, the menu of a field isn't what it's about.
+    if !small && !(msg is .ToastOver { .. } | .Win { .. }) { s.shut_choice() }
+    if !small && !(msg is .ToastOver { .. } | .Win { .. } | .NameDone { .. }) || msg is .FindOpen | .FindFocus { .. } { s.keep_name() }
+    if !small && !(msg is .ToastOver { .. } | .Win { .. }) { s.soon = .None }
+    match move msg {
+        .Nothing => {}
+        .Tick => {
+            if s.refocus { s.refocus = false; to_page(s, mut cmds) }
+            if s.word != "" { let text = std.mem.replace(mut s.word, ""); s.say(text, mut cmds) }
+        }
+        .Win { info } => {
+            if info.w != s.win.w || info.h != s.win.h || !info.focused { s.shut_choice() }
+            if info.w != s.win.w || info.h != s.win.h { s.said.open = false }
+            s.win = info
+        }
+        .Side => {
+            s.side_on = !s.side_on
+            s.docks = s.side_on && s.peek
+            s.dock_at = s.now
+            s.peek = false
+            // Whatever is being dragged there goes with it, and nothing says so.
+            s.drag = .None
+            s.resizing = false
+            to_page(s, mut cmds)
+        }
+        .Peek { on } => if s.peek != on && s.drag is .None && s.menu is .None && s.naming is .None { s.peek = on }
+        .SideDrag { ev } => {
+            if ev.kind is .Start { s.side_from = s.side_w }
+            s.side_w = std.f32.clamp(std.f32.round(s.side_from + ev.dx), SIDE_MIN, SIDE_MAX)
+            s.resizing = !(ev.kind is .End | .Cancel)
+            if !s.resizing { to_page(s, mut cmds) }
+        }
+        .ShareDrag { ev } => {
+            let k = s.space
+            if ev.kind is .Start { s.share_from = s.spaces[k].share }
+            let w = s.area().w
+            s.spaces[k].share = std.f32.clamp(s.share_from + ev.dx / w, 0.2, 0.8)
+            s.resizing = !(ev.kind is .End | .Cancel)
+            if !s.resizing { to_page(s, mut cmds) }
+        }
+        .Theme => {
+            s.dark = !s.dark
+            for i in 0..s.tabs.len() { if s.tabs[i].live { s.tell(s.tabs[i].id, Cmd { op: "dark", on: s.dark }) } }
+            to_page(s, mut cmds)
+        }
+        .Pick { id } => { s.menu = .None; s.show(id); to_page(s, mut cmds) }
+        .PickAt { n } => {
+            let v = s.walk()
+            if v.is_empty() { return }
+            // Ctrl+9 is the last, as everywhere.
+            let i = if n >= 9 { v.len() - 1 } else { n - 1 }
+            if i < v.len() { s.show(v[i]); to_page(s, mut cmds) }
+        }
+        .Step { by } => {
+            let v = s.walk()
+            if v.is_empty() { return }
+            // From the start page the first step leads to the first tab, or back to the last.
+            let at = v.find_index({ x => x == s.focused() }) ?? (if by > 0 { v.len() - 1 } else { 0 })
+            let n = v.len().to_i64()
+            s.show(v[((at.to_i64() + by + n) % n).to_u64()])
+            to_page(s, mut cmds)
+        }
+        .Close { id } => { s.menu = .None; s.leave(id); to_page(s, mut cmds) }
+        .CloseThis => { let id = s.focused(); if id != 0 { s.leave(id); to_page(s, mut cmds) } }
+        .Reopen => {
+            match try s.closed.pop() { .Ok(url) => { s.open_url(url, false); to_page(s, mut cmds) }, .Err(_) => {} }
+        }
+        .Pin { id } => {
+            s.menu = .None
+            s.drag = .None
+            // Newly pinned goes last among the pins, newly loosened first among the rest.
+            if s.find(id) is .Some(i) { s.place(id, !s.tabs[i].pinned, if s.tabs[i].pinned { 0 } else { s.pin_ids(s.tabs[i].space).len() }) }
+            to_page(s, mut cmds)
+        }
+        .PinThis => { let id = s.focused(); if id != 0 { cmds.send(.Pin { id }) } }
+        .CopyUrl => if s.focused_ix() is .Some(i) { cmds.send(.CopyText { text: s.tabs[i].url.clone(), said: "Address copied" }) }
+        .Hint { id, y } => {
+            // The next preview comes at once while one is up, or was a moment ago; the first takes a moment's rest.
+            let up = s.hint_due() && s.has_look(s.hint)
+            if up { s.hint_stays = s.now + STAY_NS; s.hint_next = s.now + PASS_NS }
+            else { s.hint_at = if id != 0 && s.now < s.hint_next { s.now - HINT_NS } else { s.now } }
+            s.hint = id
+            if id != 0 { s.hint_y = y; s.look() }
+        }
+        .Twin { id } => {
+            s.menu = .None
+            if s.find(id) is .Some(i) { let url = s.tabs[i].url.clone(); s.open_url(url, false) }
+            to_page(s, mut cmds)
+        }
+        .TabDrag { id, ev } => tab_drag(mut s, id, ev, mut cmds)
+        .Roll { dy, how } => s.roll(if how == .Wheel { dy * NOTCH } else { dy }, how)
+        .Split { id } => { s.menu = .None; split(mut s, id); to_page(s, mut cmds) }
+        .Unsplit => { s.menu = .None; s.spaces[s.space].beside = 0; s.on_beside = false; s.resizing = false; to_page(s, mut cmds) }
+        .ToSpace { at } => { to_space(mut s, at); to_page(s, mut cmds) }
+        .StepSpace { by } => {
+            let n = s.spaces.len().to_i64()
+            to_space(mut s, ((s.space.to_i64() + by + n) % n).to_u64())
+            to_page(s, mut cmds)
+        }
+        .GoHome { id } => {
+            s.menu = .None
+            if s.find(id) is .Some(i) {
+                let url = s.tabs[i].home.clone()
+                if s.tabs[i].live { s.tell(id, Cmd { op: "go", url }) } else {
+                    if host_of(url) != host_of(s.tabs[i].url) { s.leave_site(i) }
+                    s.tabs[i].named = url.clone()
+                    s.tabs[i].url = url
+                    s.tabs[i].title = s.tabs[i].home_name.clone()
+                }
+                s.show(id)
+            }
+            to_page(s, mut cmds)
+        }
+        .NewSpace => new_space(mut s, mut cmds)
+        .SpaceMenu { x, y, id } => s.menu = .Some(Menu { x, y, tab: 0, space: id })
+        .NameSpace { id } => { s.menu = .None; name_space(mut s, id, mut cmds) }
+        .NameFocus => if s.naming is .Some(n) && s.space_ix(n.space) is .Some(k) { cmds.focus(name_key(s.side_on && !s.docks, s.spaces[k].key())) }
+        .NameEdit { change } => if s.naming is .Some(n) {
+            let field = n.field.clone()
+            let _ = field.apply_change(change)
+            s.naming = .Some(Naming { space: n.space, field })
+        }
+        .NameDone { keep } => { if keep { s.keep_name() } else { s.naming = .None }; to_page(s, mut cmds) }
+        .HueSpace { id, hue } => if s.space_ix(id) is .Some(k) { s.spaces[k].hue = hue }
+        .DropSpace { id } => { s.menu = .None; drop_space(mut s, id, mut cmds); to_page(s, mut cmds) }
+        .Back => { s.menu = .None; let id = s.focused(); if id != 0 { s.tell(id, Cmd { op: "back" }) }; to_page(s, mut cmds) }
+        .Forward => { s.menu = .None; let id = s.focused(); if id != 0 { s.tell(id, Cmd { op: "forward" }) }; to_page(s, mut cmds) }
+        .Retry { id } => {
+            if s.find(id) is .Some(i) {
+                s.on_beside = s.spaces[s.space].beside == id
+                if s.tabs[i].live { s.tell(id, Cmd { op: "reload" }) } else { s.wake(id) }
+                to_page(s, mut cmds)
+            }
+        }
+        .Reload => {
+            s.menu = .None
+            if s.focused_ix() is .Some(i) {
+                let t = s.tabs[i]
+                let id = t.id
+                if !t.live { s.wake(id) }
+                // While an answer is awaited the page only has the last document to load again.
+                else if t.loading || t.img.is_none() { let url = t.url.clone(); s.tell(id, Cmd { op: "go", url }) }
+                else { s.tell(id, Cmd { op: "reload" }) }
+            }
+            to_page(s, mut cmds)
+        }
+        .Stop => {
+            if s.focused_ix() is .Some(i) && s.tabs[i].live { let id = s.tabs[i].id; s.tell(id, Cmd { op: "stop" }) }
+            to_page(s, mut cmds)
+        }
+        .Zoom { by } => {
+            if s.focused_ix() is .Some(i) {
+                let z = if by == 0.0 { 1.0 } else { std.f32.clamp(std.f32.round(s.tabs[i].zoom * 10.0 + by) / 10.0, 0.3, 3.0) }
+                s.tabs[i].zoom = z
+                s.tabs[i].said_at = 0
+                // The field it points at is somewhere else now.
+                s.said.open = false
+                let pct = std.f32.round(z * 100.0).to_u64()
+                s.say("$pct%", mut cmds)
+            }
+        }
+        .Dial { url } => { s.open_url(url, false); to_page(s, mut cmds) }
+        .BarOpen { edit } => bar_open(mut s, edit, mut cmds)
+        .BarShut => { s.bar.open = false; s.menu = .None; to_page(s, mut cmds) }
+        .BarEdit { change } => {
+            let _ = s.bar.field.apply_change(change)
+            s.bar.hits = bar_hits(s)
+            s.bar.pick = 0
+        }
+        .BarStep { by } => {
+            let n = s.bar.hits.len().to_i64()
+            if n > 0 { s.bar.pick = ((s.bar.pick.to_i64() + by + n) % n).to_u64() }
+        }
+        .BarPick { at } => { s.bar.pick = at; bar_go(mut s, mut cmds) }
+        .BarGo => bar_go(mut s, mut cmds)
+        .BarFocus => if s.bar.open { cmds.focus(field_key()) }
+        .Menu { x, y, tab } => s.menu = .Some(Menu { x, y, tab })
+        .MenuShut => { s.menu = .None; to_page(s, mut cmds) }
+        .Clip { id, how } => { s.menu = .None; s.clip_page(id, how); to_page(s, mut cmds) }
+        .FindOpen => find_open(mut s, mut cmds)
+        .FindShut => { if s.focused_ix() is .Some(i) { s.find_shut(i) }; to_page(s, mut cmds) }
+        .FindEdit { id, change } => find_edit(mut s, id, change)
+        .FindStep { by } => find_step(mut s, by, mut cmds)
+        .FindFocus { id } => { s.on_beside = s.spaces[s.space].beside == id; cmds.focus(find_field_key(s)) }
+        .OpenLink { url } => { s.menu = .None; s.open_url(url, false); to_page(s, mut cmds) }
+        .CopyText { text, said } => {
+            s.menu = .None
+            to_page(s, mut cmds)
+            if text == "" { return }
+            s.clip = .Some(text)
+            s.say(said, mut cmds)
+        }
+        .ToastOver { n } => if n == s.toast_n { s.toast = "" }
+        .Page { id, ev } => page_input(mut s, id, ev)
+        .Choice { ev } => choice_input(mut s, ev)
+        .Answer { id, how } => { s.answer(id, how); to_page(s, mut cmds) }
+        .AskKey { id, yes } => { s.ask_key(id, yes); to_page(s, mut cmds) }
+        .AskStep { id, by } => s.ask_step(id, by)
+        .AskEdit { id, change } => if s.find(id) is .Some(i) { let _ = s.tabs[i].ask.field.apply_change(change) }
+        .AskFocus { id } => {
+            s.on_beside = s.spaces[s.space].beside == id
+            to_page(s, mut cmds)
+        }
+    }
+}
+
+fn St.hint_due(s: St) -> bool { s.hint != 0 && s.now >= s.hint_at + HINT_NS }
+
+fn St.has_thumb(s: St, id: u64) -> bool { match s.find(id) { .Some(i) => !s.tabs[i].thumb.is_none() && s.tabs[i].thumb_w > 0.0, .None => false } }
+
+/// Whether a tab gets a preview. The one on show needs none.
+fn St.has_look(s: St, id: u64) -> bool { id != s.spaces[s.space].at && s.has_thumb(id) }
+
+/// The preview that is due takes the place of the last one.
+fn St.look(mut s: St) {
+    if s.hint_due() && s.hint != s.hint_was && s.has_look(s.hint) { s.hint_before = s.hint_was; s.hint_was = s.hint }
+}
+
+/// Put `id` beside the tab on show, or end the split when it already is.
+priv fn split(mut s: St, id: u64) {
+    let k = s.space
+    let at = s.spaces[k].at
+    if s.spaces[k].beside != 0 && (id == 0 || id == s.spaces[k].beside) {
+        s.spaces[k].beside = 0
+        s.on_beside = false
+        s.resizing = false
+        return
+    }
+    if at == 0 { return }
+    let other = id
+    if other == 0 || other == at {
+        // The nearest tab that isn't the one on show.
+        let v = s.walk()
+        other = 0
+        let i = v.find_index({ x => x == at }) ?? 0
+        if i + 1 < v.len() { other = v[i + 1] } else if i > 0 { other = v[i - 1] }
+    }
+    if other == 0 || other == at { return }
+    s.spaces[k].beside = other
+    s.spaces[k].share = 0.5
+    s.on_beside = true
+    s.wake(other)
+}
+
+const ROW_H: f32 = 36.0
+const ROW_GAP: f32 = 2.0
+/// How far right of the sidebar a tab has to be pulled to land beside the page.
+const PULL: f32 = 56.0
+/// And how far right of it the pointer is before one that looks in goes.
+const SIDE_RIM: f32 = 24.0
+
+priv fn tab_drag(mut s: St, id: u64, ev: ui.DragEvent, mut cmds: ui.Cmds<Msg>) {
+    match ev.kind {
+        .Start => {
+            // It slides out, and nothing would say when the hand lets go.
+            if !s.side_on && !s.peek { return }
+            s.menu = .None
+            s.hint = 0
+            s.drag = .Some(Drag { id, x: ev.x, y: ev.y, grab: ev.ratio_y(), across: ev.ratio_x(), moved: false })
+        }
+        .Move => {
+            let .Some(d) = s.drag else { return }
+            let moved = d.moved || ev.dx.abs() + ev.dy.abs() > 5.0
+            let now = Drag { x: ev.x, y: ev.y, moved, ..d }
+            s.drag = .Some(now)
+            if !moved { return }
+            if s.find(id) is .Some(i) { s.tabs[i].hand = .Some(now) }
+            if ev.x < s.side_w + PULL { s.carry(now) }
+        }
+        .End => {
+            let held = s.drag
+            s.drag = .None
+            // Until now it had to stay in, wherever the pointer went.
+            if ev.x > s.side_w + SIDE_RIM { s.peek = false }
+            if held is .Some(d) && d.moved {
+                if s.lands(id, ev.x) {
+                    split(mut s, id)
+                    if s.find(id) is .Some(i) { s.tabs[i].hand = .Some(Drag { landed: true, ..d }) }
+                }
+            } else { s.show(id) }
+            to_page(s, mut cmds)
+        }
+        .Cancel => s.drag = .None
+    }
+}

@@ -1,0 +1,92 @@
+/// Small sheets with words from a page: why a form can't be sent, and what a thing is called.
+namespace lood
+
+/// What a form that isn't filled in as it should be has to say, beside the field that is wrong. `field`: in points, from
+/// the page's corner. `at`: since when.
+pub struct Said { open: bool = false, tab: u64 = 0, text: str = "", field: ui.Rect = ui.Rect.new(0.0, 0.0, 0.0, 0.0), at: u64 = 0 }
+
+const SAY_NS: u64 = 6_000_000_000
+/// How long the pointer has to rest.
+const TIP_NS: u64 = 550_000_000
+
+fn hear_said(mut s: St, i: u64, n: Note) {
+    let t = s.tabs[i]
+    let sane = n.x.abs() < 1e6 && n.y.abs() < 1e6 && n.w >= 0.0 && n.w < 1e6 && n.h >= 0.0 && n.h < 1e6
+    if n.text == "" || !sane || !s.on_show(t.id) || t.ask.open { return }
+    s.said = Said { open: true, tab: t.id, text: cut(n.text, MOST_TITLE), field: ui.Rect.new(n.x * t.zoom, n.y * t.zoom, n.w * t.zoom, n.h * t.zoom), at: s.now }
+}
+
+/// Whoever goes on in the page has read it.
+fn St.hush(mut s: St, id: u64) { if s.said.tab == id { s.said.open = false } }
+
+fn St.said_due(mut s: St) -> bool {
+    if !s.said.open || s.now < s.said.at + SAY_NS { return false }
+    s.said.open = false
+    true
+}
+
+fn St.take_tip(mut s: St, text: str) {
+    if text == s.tip { return }
+    if text != "" { s.tip_was = text.clone(); s.tip_at = s.now }
+    s.tip = text.clone()
+}
+
+fn St.tip_up(s: St) -> bool {
+    s.tip != "" && !s.said.open && s.now >= s.tip_at + TIP_NS && s.on_show(s.over) && s.held == 0 && s.menu is .None && !s.bar.open && !s.choice.open && s.drag is .None
+}
+
+/// How wide and how high `text` is when no line is wider than `most`.
+priv fn words_size(mut v: ui.View<Msg>, text: str, face: ui.Font, high: f32, most: f32) -> ui.Size {
+    let (w, lines) = (0.0f32, 0.0f32)
+    for l in text.split("\n") {
+        let one = v.measure_text(l, face) * 1.03 + 1.0
+        w = std.f32.max(w, one)
+        lines += std.f32.ceil(std.f32.max(one / most, 0.5))
+    }
+    ui.Size { w: std.f32.ceil(std.f32.min(w, most)), h: std.f32.min(lines, 6.0) * high }
+}
+
+fn say_over(s: St, mut v: ui.View<Msg>, pal: Pal, x: f32) {
+    let q = s.said
+    let k = v.spring("said", if q.open { 100.0 } else { 0.0 }, POP) / 100.0
+    if q.text == "" || !q.open && k < 0.01 { return }
+    let face = font(13.5, FACE_MED)
+    let z = words_size(mut v, q.text, face, 19.0, 280.0)
+    let (w, h) = (z.w + 52.0, z.h + 22.0)
+    let home = s.card(q.tab)
+    let (fx, fy) = (home.x + q.field.x + x - s.area().x, home.y + q.field.y)
+    let up = fy + q.field.h + 9.0 + h > s.win.h - PAD - 6.0
+    let top = (if up { fy - h - 9.0 } else { fy + q.field.h + 9.0 }) + (if up { 6.0 } else { -6.0 }) * (1.0 - k)
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("said", ui.Box { h: .Fill, style: over, pad: ui.Insets { left: within(fx, w, s.win.w), top: within(top, h, s.win.h), right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.decorative()
+        let st = v.style(ui.Style {
+            overlay: true, blocks_input: false, radius: 12.0, bg: .Some(pal.sheet), border_w: 1.0, border: .Some(pal.sheet_line), pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 0.0 }
+            shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: mix(0.20, 0.50, pal.dark)
+            scale: mix(0.94, 1.0, k), anchor_x: ui.clamp01(22.0 / w), anchor_y: if up { 1.0 } else { 0.0 }, opacity: ui.clamp01(k), group_opacity: true
+        })
+        v.row("sheet", ui.Box { w: fixed(w), h: fixed(h), align: .Center, gap: 9.0, style: st }) { mut v =>
+            icon(mut v, "i", .Warn, 16.0, pal.accent, 1.4)
+            v.text_box("t", q.text, fixed(z.w + 1.0), .Hug, v.style(ui.Style { font: face, color: .Some(pal.ink) }))
+        }
+    }
+}
+
+/// What the thing under the pointer is called.
+fn tip_over(s: St, mut v: ui.View<Msg>, pal: Pal) {
+    let k = ui.clamp01(v.spring("tip", if s.tip_up() { 100.0 } else { 0.0 }, QUICK) / 100.0)
+    if k < 0.01 || s.tip_was == "" { return }
+    let face = font(12.0, FACE)
+    let z = words_size(mut v, s.tip_was, face, 17.0, 320.0)
+    let (w, h) = (z.w + 23.0, z.h + 12.0)
+    let up = s.tip_y + 20.0 + h > s.win.h - PAD
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("tip", ui.Box { h: .Fill, style: over, pad: ui.Insets { left: within(s.tip_x + 4.0, w, s.win.w), top: within(if up { s.tip_y - h - 8.0 } else { s.tip_y + 20.0 }, h, s.win.h), right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.decorative()
+        let st = v.style(ui.Style {
+            overlay: true, blocks_input: false, radius: 9.0, bg: .Some(pal.sheet), border_w: 1.0, border: .Some(pal.sheet_line), pad: ui.Insets { left: 11.0, top: 0.0, right: 11.0, bottom: 0.0 }
+            shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.26, opacity: k
+        })
+        v.row("pill", ui.Box { w: fixed(w), h: fixed(h), align: .Center, style: st }) { mut v => v.text_box("t", s.tip_was, fixed(z.w + 1.0), .Hug, v.style(ui.Style { font: face, color: .Some(pal.soft) })) }
+    }
+}

@@ -1,0 +1,174 @@
+/// The command bar: one field that takes an address, a search, an open tab or a command.
+namespace lood
+
+priv const MOST: u64 = 7
+
+fn bar_open(mut s: St, edit: bool, mut cmds: ui.Cmds<Msg>) {
+    let here = s.focused_ix()
+    let url = match here { .Some(i) => if edit { cut(s.tabs[i].url, MOST_URL) } else { "" }, .None => "" }
+    s.bar.edit = match here { .Some(i) => if edit { s.tabs[i].id } else { 0 }, .None => 0 }
+    s.bar.field = ui.TextField {}
+    s.bar.field.set(url)
+    s.bar.field.select_all()
+    s.bar.open = true
+    s.bar.pick = 0
+    s.bar.hits = bar_hits(s)
+    s.menu = .None
+    cmds.focus(field_key())
+}
+
+/// `example.com/a` and `localhost:3000` are addresses; `how tall is a giraffe` is not.
+fn as_url(text: str) -> Option<str> {
+    let t = text.trim()
+    if t == "" { return .None }
+    for p in ["http://", "https://", "about:", "data:", "file:"] { if t.starts_with(p) { return .Some(t) } }
+    if t.contains(" ") { return .None }
+    let host = host_of("x://$t")
+    let name = match try host.find(":") { .Ok(at) => host[..at].clone(), .Err(_) => host.clone() }
+    if name == "localhost" || name == "127.0.0.1" { return .Some("http://$t") }
+    let .Some(dot) = last_dot(name) else { return .None }
+    // Something on both sides of the last dot, and letters or digits after it.
+    if dot == 0 || dot + 1 >= name.len() { return .None }
+    let tail: view str = name[dot + 1..]
+    for i in 0..tail.len() {
+        let c = tail.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') { return .None }
+    }
+    if tail.len() < 2 && !(tail.byte(0) >= '0' && tail.byte(0) <= '9') { return .None }
+    .Some("https://$t")
+}
+
+priv fn last_dot(s: str) -> Option<u64> { match try s.rfind(".") { .Ok(at) => .Some(at), .Err(_) => .None } }
+
+fn search_url(query: str) -> str {
+    let u = "https://duckduckgo.com/html/?q="
+    std.url.encode_form(mut u, query.trim())
+    u
+}
+
+priv struct ActWord { act: Act, words: str }
+
+priv const ACTS: [(Act, str); 9] = [
+    (.Split, "Split view"), (.Theme, "Switch between light and dark"), (.Space, "New space")
+    (.CopyUrl, "Copy page address"), (.Pin, "Pin or unpin this tab"), (.Reload, "Reload page")
+    (.CloseTab, "Close tab"), (.Reopen, "Reopen closed tab"), (.Sidebar, "Show or hide the sidebar")
+]
+
+fn act_words(a: Act) -> str {
+    for x in ACTS { if x.0 == a { return x.1.clone() } }
+    ""
+}
+
+/// Every word of `need` is somewhere in `hay`.
+priv fn matches(hay: str, need: Vec<str>) -> bool {
+    let low = std.text.ascii_lower_str(hay)
+    for w in need { if !low.contains(w) { return false } }
+    true
+}
+
+/// Where the bar's upper edge is, and how many lines have room below it.
+fn St.bar_top(s: St) -> f32 { std.f32.max(s.win.h * 0.17, 24.0) }
+fn St.bar_most(s: St) -> u64 {
+    let room = std.f32.max((s.win.h - s.bar_top() - BAR_H - 11.0 - PAD) / HIT_H, 1.0).to_u64()
+    std.num.min<u64>(room, MOST)
+}
+
+/// What to offer for what is typed: the plain reading first, so that Enter does what was meant.
+fn bar_hits(s: St) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    let text = s.bar.field.value.trim()
+    let words = std.text.ascii_lower_str(text).split_whitespace()
+    let edit = s.bar.edit != 0
+    // Of an address without end the field has the beginning, and going there again is still going to all of it.
+    let whole = match s.find(s.bar.edit) { .Some(i) => s.tabs[i].url.clone(), .None => "" }
+    let fresh = text == "" || edit && cut(whole, MOST_URL).trim() == text
+    let lead = if fresh || edit { 0u64 } else { led_to(s, text) }
+    let most = s.bar_most()
+    if lead != 0 { hits.push(.Open { id: lead }) }
+    // An address left as it was goes there again.
+    if edit && fresh && text != "" { hits.push(.Go { url: whole }) }
+    if !fresh {
+        match as_url(text) {
+            .Some(url) => { hits.push(.Go { url }); hits.push(.Ask { query: text.clone() }) }
+            .None => hits.push(.Ask { query: text.clone() })
+        }
+    }
+    let here = s.focused()
+    for t in s.tabs {
+        if hits.len() + 1 >= most { break }
+        if t.id == here || t.id == lead { continue }
+        if fresh || matches("${t.title} ${cut(t.url, MOST_URL)}", words) { hits.push(.Open { id: t.id }) }
+    }
+    if !fresh {
+        for i in 0..s.visits.len() {
+            if hits.len() >= most { break }
+            let v = s.visits[s.visits.len() - 1 - i]
+            if matches("${v.title} ${v.url}", words) && !open_already(s, v.url) { hits.push(.Past { url: v.url.clone(), title: v.title.clone() }) }
+        }
+    }
+    for x in ACTS {
+        if hits.len() >= most { break }
+        if fresh || words.len() > 0 && words[0].len() > 1 && matches(x.1, words) { hits.push(.Act { act: x.0 }) }
+    }
+    hits
+}
+
+/// The tab whose name or host starts with exactly what was typed. It goes first: "mdn" means the MDN
+/// tab, while "mdn grid" is a search.
+priv fn led_to(s: St, text: str) -> u64 {
+    let start = std.text.ascii_lower_str(text)
+    if start.len() < 2 { return 0 }
+    let here = s.focused()
+    for t in s.tabs {
+        if t.id == here { continue }
+        if std.text.ascii_lower_str(t.name()).starts_with(start) || host_of(t.url).starts_with(start) { return t.id }
+    }
+    0
+}
+
+priv fn open_already(s: St, url: str) -> bool {
+    for t in s.tabs { if t.url == url { return true } }
+    false
+}
+
+fn bar_go(mut s: St, mut cmds: ui.Cmds<Msg>) {
+    let edit = s.bar.edit
+    let hits = std.mem.replace(mut s.bar.hits, [])
+    let pick = s.bar.pick
+    s.bar.open = false
+    if pick >= hits.len() { return }
+    match hits[pick] {
+        .Go { url } | .Past { url, .. } => bar_visit(mut s, url, edit)
+        .Ask { query } => bar_visit(mut s, search_url(query), edit)
+        .Open { id } => s.show(id)
+        .Act { act } => {
+            cmds.send(match act {
+                .Split => Msg.Split { id: 0 }
+                .Theme => Msg.Theme
+                .Space => Msg.NewSpace
+                .CopyUrl => Msg.CopyUrl
+                .Pin => Msg.PinThis
+                .Reload => Msg.Reload
+                .CloseTab => Msg.CloseThis
+                .Reopen => Msg.Reopen
+                .Sidebar => Msg.Side
+            })
+        }
+    }
+    s.bar.hits = hits
+    to_page(s, mut cmds)
+}
+
+/// `edit` is the tab the address is for, however the window has changed since; 0 for a new one.
+priv fn bar_visit(mut s: St, url: str, edit: u64) {
+    let .Some(i) = s.find(edit) else { s.open_url(url, false); return }
+    let id = edit
+    if host_of(url) != host_of(s.tabs[i].url) { s.tabs[i].title = ""; s.leave_site(i) }
+    if s.toast == UNSAVED { s.toast = "" }
+    s.tabs[i].url = url.clone()
+    if s.tabs[i].live {
+        s.find_shut(i)
+        s.tabs[i].loading = true
+        s.tell(id, Cmd { op: "go", url: url.clone() })
+    } else { s.wake(id) }
+}

@@ -1,0 +1,152 @@
+/// Find in page: a small field over the page's card. It belongs to its tab. The page marks what it finds, goes from one
+/// place to the next and says how many there are.
+namespace lood
+
+pub struct Find {
+    open: bool = false
+    field: ui.TextField = ui.TextField {}
+    /// What the page said last: the number of the match on show, and of how many.
+    at: u64 = 0
+    of: u64 = 0
+    /// It has said so for a text that isn't empty.
+    known: bool = false
+}
+
+fn find_field_key(s: St) -> ui.Id { s.page_key().child("find").child("sheet").child("field") }
+
+/// Open it, or go back to it with what is in it selected.
+fn find_open(mut s: St, mut cmds: ui.Cmds<Msg>) {
+    let .Some(i) = s.focused_ix() else { return }
+    if !s.tabs[i].live || s.tabs[i].error != "" || s.tabs[i].ask.open { return }
+    s.bar.open = false
+    s.menu = .None
+    s.tabs[i].find.field.select_all()
+    if !s.tabs[i].find.open {
+        s.tabs[i].find.open = true
+        s.find_say(i, false)
+    }
+    cmds.focus(find_field_key(s))
+}
+
+fn St.find_shut(mut s: St, i: u64) {
+    if !s.tabs[i].find.open { return }
+    s.tabs[i].find.open = false
+    s.tell(s.tabs[i].id, Cmd { op: "find" })
+}
+
+/// The same text again goes on to the next match, or with `back` to the one before.
+priv fn St.find_say(mut s: St, i: u64, back: bool) {
+    let text = s.tabs[i].find.field.value.clone()
+    if text == "" { s.tabs[i].find.known = false }
+    s.tell(s.tabs[i].id, Cmd { op: "find", text, on: back })
+}
+
+fn find_edit(mut s: St, id: u64, change: ui.FieldChange) {
+    let .Some(i) = s.find(id) else { return }
+    let was = s.tabs[i].find.field.value.clone()
+    let _ = s.tabs[i].find.field.apply_change(change)
+    if s.tabs[i].find.open && s.tabs[i].find.field.value != was { s.find_say(i, false) }
+}
+
+fn find_step(mut s: St, by: i64, mut cmds: ui.Cmds<Msg>) {
+    let .Some(i) = s.focused_ix() else { return }
+    if !s.tabs[i].find.open || s.tabs[i].find.field.value == "" { find_open(mut s, mut cmds); return }
+    s.find_say(i, by < 0)
+    cmds.focus(find_field_key(s))
+}
+
+fn hear_found(mut s: St, i: u64, n: Note) {
+    if !s.tabs[i].find.open { return }
+    s.tabs[i].find.known = s.tabs[i].find.field.value != ""
+    s.tabs[i].find.of = n.seq.to_u64()
+    s.tabs[i].find.at = std.num.min<u64>(std.num.max<i32>(n.at, 0).to_u64(), n.seq.to_u64())
+}
+
+/// `3 of 17`.
+fn Find.words(f: Find) -> str {
+    if !f.known { return "" }
+    if f.of == 0 { "No matches" } else { "${f.at} of ${f.of}" }
+}
+
+priv const FIND_W: f32 = 348.0
+priv const FIND_H: f32 = 44.0
+
+/// What it takes to leave the field some room: for the count, for the arrows as well, and for the glass.
+priv const WITH_COUNT: f32 = 300.0
+priv const WITH_ARROWS: f32 = 224.0
+priv const WITH_GLASS: f32 = 160.0
+
+/// `at`: the tab in this half of the page's place. The last card fades when that has none.
+fn find_over(s: St, mut v: ui.View<Msg>, pal: Pal, at: Option<u64>, w: f32, was: Find) {
+    let id = match at { .Some(i) => if s.tabs[i].find.open { s.tabs[i].id } else { 0 }, .None => 0 }
+    let open = id != 0
+    let k = v.spring("finds", if open { 100.0 } else { 0.0 }, POP) / 100.0
+    if !open && (k < 0.01 || was.field.value == "") { return }
+    let f = if open { s.tabs[at ?? 0].find } else { was }
+    let wide = std.f32.max(std.f32.min(FIND_W, w - 26.0), 80.0)
+    let over = s.over
+    // Never quite nothing: a field that can't be seen at all is refused the keyboard.
+    let a = std.f32.max(ui.clamp01(k), 0.02)
+    v.col("find", ui.Box { align: .End, pad: ui.Insets { left: 12.0, top: std.f32.max(12.0 - 8.0 * (1.0 - k), 0.0), right: 14.0, bottom: 0.0 } }) { mut v =>
+        if !open { v.decorative() }
+        let st = v.style(ui.Style {
+            // A page that fades is drawn above the rest, and would cover it.
+            overlay: !open, blocks_input: false
+            radius: 13.0, bg: .Some(pal.sheet), border_w: 1.0, border: .Some(pal.sheet_line), pad: ui.Insets { left: 14.0, top: 0.0, right: 7.0, bottom: 0.0 }
+            shadow_blur: 34.0, shadow_dy: 12.0, shadow_alpha: mix(0.20, 0.50, pal.dark)
+            scale: mix(0.92, 1.0, k), anchor_x: 1.0, anchor_y: 0.0, opacity: a, group_opacity: true
+        })
+        v.row("sheet", ui.Box { w: fixed(wide), h: fixed(FIND_H), align: .Center, gap: 2.0, style: st }) { mut v =>
+            if wide >= WITH_GLASS {
+                icon(mut v, "i", .Search, 15.0, pal.accent, 1.5)
+                v.spacer("a", fixed(7.0), .Fill)
+            }
+            let clear = ui.Color.clear()
+            let face = v.style(ui.Style {
+                bg: .Some(clear), hover_bg: .Some(clear), pressed_bg: .Some(clear)
+                pad: ui.Insets.zero(), color: .Some(if f.field.value == "" { pal.faint } else { pal.ink }), font: font(14.0, FACE), caret_ink: .Some(pal.accent)
+            })
+            v.text_field("field", "Find in page", f.field, ui.FieldSpec { h: fixed(FIND_H), style: face }, { move c => Msg.FindEdit { id, change: move c } })
+            v.on_key(.Enter, ui.Mods {}, .FindStep { by: 1 })
+            v.on_key(.Enter, ui.Mods { shift: true }, .FindStep { by: -1 })
+            v.on_key(.Escape, ui.Mods {}, .FindShut)
+            let said = f.words()
+            if said != "" && wide >= WITH_COUNT {
+                v.spacer("b", fixed(6.0), .Fill)
+                word(mut v, "n", said, 12.0, FACE_MED, pal.soft)
+                v.spacer("c", fixed(6.0), .Fill)
+            }
+            let rule = v.style(ui.Style { bg: .Some(pal.sheet_line) })
+            v.rect("rule", ui.Box { w: fixed(1.0), h: fixed(18.0), style: rule })
+            v.spacer("d", fixed(3.0), .Fill)
+            let ink = if f.known && f.of > 0 { pal.soft } else { pal.faint.with_alpha(0.5) }
+            if wide >= WITH_ARROWS {
+                find_tool(mut v, "up", "Previous match", .Up, pal, ink, .FindStep { by: -1 })
+                find_tool(mut v, "down", "Next match", .Down, pal, ink, .FindStep { by: 1 })
+            }
+            find_tool(mut v, "x", "Close", .Close, pal, pal.soft, .FindShut)
+        }
+        // The page under it hears nothing of the pointer here, only that it left.
+        if open { v.on_input({ move e => match e.kind {
+            .Key { .. } | .Text { .. } | .Composing { .. } | .Wheel { .. } | .Up { .. } | .Cancel => .Pass
+            .Down { .. } => .Send(Msg.FindFocus { id })
+            .Move => if over == id { .Send(Msg.Page { id, ev: ui.InputEvent { kind: .Leave, ..e } }) } else { .Take }
+            _ => .Take
+        } }) }
+    }
+}
+
+/// As `tool`, on a sheet.
+priv fn find_tool(mut v: ui.View<Msg>, key: str, name: str, ico: Ico, pal: Pal, ink: ui.Color, move msg: Msg) {
+    v.stack(key, ui.Box { w: fixed(28.0), h: fixed(28.0) }) { mut v =>
+        let st = v.style(ui.Style {
+            font: font(0.0, 0), radius: 8.0, pad: ui.Insets.zero()
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(ask_ghost(pal, 0.10)), pressed_bg: .Some(ask_ghost(pal, 0.18))
+        })
+        v.button_box("hit", name, .Fill, .Fill, st, move msg)
+        v.row("face", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            icon(mut v, "i", ico, 16.0, ink)
+        }
+    }
+}

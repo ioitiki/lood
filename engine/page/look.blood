@@ -1,0 +1,296 @@
+/// What the window shows around the page: its address, title, colours, icon, the cursor and the caret.
+namespace page
+
+/// The words of an attribute, in lower case.
+fn words(s: str) -> Vec<str> { web.lower(s).split(" ") }
+
+/// The element children of `<head>`, wherever the parser put them.
+fn head_nodes(d: dom.Document, name: base.Atom) -> Vec<base.NodeId> {
+    let out: Vec<base.NodeId> = []
+    let head = d.find(d.root, base.atom.HEAD)
+    if head.is_none() { return out }
+    let n = d.next_in(head, head)
+    while n.is_some() && out.len() < 256 {
+        if d.is_element(n, name) { out.push(n) }
+        n = d.next_in(n, head)
+    }
+    out
+}
+
+fn attr(d: dom.Document, n: base.NodeId, name: str) -> str { web.attribute(d, n, name) }
+
+fn rgb(c: base.Color) -> u32 { (c.r.to_u32() << 16) | (c.g.to_u32() << 8) | c.b.to_u32() }
+
+/// `<meta name=theme-color>`, the one meant for the colour scheme we have.
+fn theme_color(p: web.Page) -> Option<u32> {
+    let found: Option<u32> = .None
+    for n in head_nodes(p.host.doc, base.atom.META) {
+        if !std.text.eq_ignore_ascii_case(attr(p.host.doc, n, "name"), "theme-color") { continue }
+        let media = web.lower(attr(p.host.doc, n, "media"))
+        if media.contains("dark") && !p.host.o.dark || media.contains("light") && p.host.o.dark { continue }
+        let .Some(c) = web.color_of(attr(p.host.doc, n, "content")) else { continue }
+        if c.a < 128 { continue }
+        found = .Some(rgb(c))
+        // The first that fits counts.
+        break
+    }
+    found
+}
+
+/// The page's own background: the root element's, or `<body>`'s when that has none.
+fn background(p: web.Page) -> u32 {
+    let root = web.root_element(p.host.doc)
+    if root.is_none() { return 0xFFFFFF }
+    let body = p.host.doc.find(root, base.atom.BODY)
+    for n in [root, body] {
+        if n.is_none() { continue }
+        let s = css.style_id(p.host.view.styles, n, .None)
+        if s == css.NO_STYLE || s.to_u64() >= p.host.view.styles.pool.len() { continue }
+        let c = p.host.view.styles.pool[s].background
+        if c.a > 127 { return rgb(c) }
+    }
+    0xFFFFFF
+}
+
+/// The colour most of the top edge of a picture has, when most of it has one.
+fn edge_color(m: raster.Bitmap) -> Option<u32> {
+    if m.w < 16 || m.h < 4 { return .None }
+    let seen: Vec<(u32, u32)> = []
+    let count: u32 = 96
+    let row = 2u64 * m.w.to_u64() * 4
+    for i in 0u32..count {
+        let x = (i.to_u64() * 2 + 1) * m.w.to_u64() / (count.to_u64() * 2)
+        let at = row + x * 4
+        let c = (m.px[at].to_u32() << 16) | (m.px[at + 1].to_u32() << 8) | m.px[at + 2].to_u32()
+        match seen.find_index({ s => near(s.0, c) }) {
+            .Some(k) => seen[k].1 += 1
+            .None => seen.push((c, 1))
+        }
+    }
+    let best: (u32, u32) = (0, 0)
+    for s in seen { if s.1 > best.1 { best = s } }
+    if best.1 * 100 >= count * 60 { .Some(best.0) } else { .None }
+}
+
+fn near(a: u32, b: u32) -> bool {
+    let far = false
+    for shift in [0u32, 8, 16] {
+        let x = (a >> shift) & 255
+        let y = (b >> shift) & 255
+        if (if x > y { x - y } else { y - x }) > 6 { far = true }
+    }
+    !far
+}
+
+/// How far loading has got. There is no telling, so: the share of what was asked for that has come.
+fn progress(t: Tab, p: web.Page) -> f32 {
+    if t.nav.is_some() { return 0.08 }
+    if p.host.view.scripts.loaded || t.halted { return 1.0 }
+    let share = if t.asked == 0 { 0.0f32 } else { t.answered.to_f32() / t.asked.to_f32() }
+    let base: f32 = if p.host.view.scripts.dom_ready { 0.45 } else { 0.25 }
+    std.f32.min(base + (0.95 - base) * share, 0.95)
+}
+
+/// The longest address the window is told, which is the longest that Chromium goes to, and the longest title.
+const MOST_ADDRESS: u64 = 2_097_152
+const MOST_TITLE: u64 = 1024
+
+/// An address as the window is told it. A page can give itself one of any length, in what comes after the path.
+fn address(url: str) -> str {
+    if url.len() <= MOST_ADDRESS { return base.own(url) }
+    clipped(url[..std.num.min(url.find("?") ?? url.len(), url.find("#") ?? url.len())], MOST_ADDRESS)
+}
+
+/// Tell the window how things stand, if that is news.
+fn tell_state(mut t: Tab, mut p: web.Page, fd: std.os.Fd) needs { std.os.Libc } {
+    let begun = std.perf.now_ns()
+    if t.look_due <= begun { t.look_due = std.u64.MAX }
+    // Started without an address: there is nothing to tell until the window sends one.
+    if t.loader == "" && t.nav.is_none() && t.error == "" {
+        // It did, and that was stopped, or came to nothing.
+        if t.told.loading { t.told.loading = false; t.told.progress = 1.0; send_note(fd, t.told) }
+        return
+    }
+    p.host.enter(p.top)
+    let phase = p.host.view.phase
+    let version = p.host.doc.version
+    let loading = t.nav.is_some() || (!t.halted && phase is .Requested | .Loading | .Interactive) || (phase is .Complete && !p.host.view.scripts.loaded && !t.halted)
+    if version != t.look_version {
+        // Looking at a big document costs something, and while it loads it changes all the time.
+        let now = std.perf.now_ns()
+        // What is told once it is there has to be right: the title may still be that of the page before.
+        if now >= t.look_after || t.told.loading && !loading {
+            t.look_version = version
+            t.title = clipped(p.title(), MOST_TITLE)
+            t.theme = theme_color(p)
+            t.look_after = now + 60_000_000
+            t.look_due = std.u64.MAX
+        } else { t.look_due = t.look_after }
+    }
+    let n = Note { op: "state", url: address(p.host.doc.url), title: t.title.clone() }
+    n.loading = loading
+    if broken(p) && t.error == "" && t.nav.is_none() {
+        t.failed = p.host.doc.url.clone()
+        t.error = match p.host.view.error {
+            .Some(e) => match e.kind {
+                .Net(k) => reason(k, e.message, t.failed)
+                .Unsupported => "lood can't show this kind of file yet."
+                _ => "This page can't be shown."
+            }
+            .None => "This page can't be shown."
+        }
+    }
+    if t.nav is .Some(nav) { if nav.typed || n.url.starts_with("about:") { n.url = address(nav.req.url) } }
+    if t.error != "" { n.error = t.error.clone(); n.url = address(t.failed); n.title = ""; n.loading = t.nav.is_some() }
+    n.can_back = way(t, p, true).is_some()
+    n.can_forward = way(t, p, false).is_some()
+    n.secure = n.url.starts_with("https://") && n.error == ""
+    n.progress = if n.loading { std.f32.max(progress(t, p), if t.told.loading && t.told.url == n.url { t.told.progress } else { 0.0 }) } else { 1.0 }
+    if phase is .Interactive | .Complete { t.bg = background(p) }
+    n.bg = t.bg
+    n.tint = t.theme ?? t.edge ?? n.bg
+    // Progress alone isn't worth a message each time.
+    if n.loading && t.told.loading && (n.progress - t.told.progress).abs() < 0.02 { n.progress = t.told.progress }
+    if n == t.told { return }
+    // A page can change these as often as it likes. The longer they are the less often the window hears of it, the last
+    // of it always. What the window has just asked for it hears at once.
+    if t.told.op != "" && begun < t.tell_after { t.look_due = std.num.min(t.look_due, t.tell_after); return }
+    t.tell_after = begun + 4_000_000 + (n.url.len() + n.title.len()) * 2_000
+    t.told = n.clone()
+    send_note(fd, n)
+}
+
+/// The cursor and the link under the pointer.
+fn tell_hover(mut t: Tab, mut p: web.Page, fd: std.os.Fd) needs { std.os.Libc } {
+    let n = Note { op: "hover", cursor: "default" }
+    if t.inside && t.under.doc < p.host.documents() {
+        p.host.enter(t.under.doc)
+        if !p.host.view.retired && !p.host.view.gone && t.under.node.ix < p.host.doc.nodes.len() {
+            p.host.ensure_style()
+            let at = t.under.node
+            let part = if p.point_in(t.under.doc, t.pointer) is .Some(q) { web.part_cursor(mut p.host, at, q) } else { "" }
+            let text = if part != "" { part } else { css.computed_text(p.host.view.styles, at, .None, "cursor") }
+            // `url(...) x y, pointer`: the last one is always a keyword.
+            let from = if text.contains(",") { (std.text.rfind(text, ",") ?? 0) + 1 } else { 0 }
+            let name = base.own(text[from..].trim())
+            n.cursor = match name {
+                "pointer" => "pointer"
+                "text" | "vertical-text" => "text"
+                "auto" => if over_text(mut p, at, t.pointer) { "text" } else { "default" }
+                _ => "default"
+            }
+            let named = at
+            while named.is_some() && !(p.host.doc.at(named).kind is .Element && p.host.doc.has_attr(named, base.atom.TITLE)) { named = web.shown_parent(p.host, named) }
+            if named.is_some() { n.text = clipped(std.text.trim_view(p.host.doc.attr(named, base.atom.TITLE) ?? ""), 1000) }
+            while at.is_some() && !((p.host.doc.is_element(at, base.atom.A) || p.host.doc.is_element(at, base.atom.AREA)) && p.host.doc.has_attr(at, base.atom.HREF)) {
+                at = web.shown_parent(p.host, at)
+            }
+            if at.is_some() { n.url = clipped(p.host.resolve(p.host.doc.attr(at, base.atom.HREF) ?? "") ?? "", 8192) }
+        }
+        p.host.enter(p.top)
+    }
+    if n == t.told_hover { return }
+    t.told_hover = n.clone()
+    send_note(fd, n)
+}
+
+/// The first `most` bytes, or a few less so as not to cut a letter in two.
+fn clipped(s: str, most: u64) -> str {
+    if s.len() <= most { base.own(s) } else { base.own(s[..std.text.floor_char_boundary(s, most)]) }
+}
+
+/// The colour of the text cursor in `n`.
+fn caret_color(p: web.Page, n: base.NodeId) -> u32 {
+    let own = web.color_of(css.computed_text(p.host.view.styles, n, .None, "caret-color"))
+    rgb(own ?? web.color_of(css.computed_text(p.host.view.styles, n, .None, "color")) ?? base.BLACK)
+}
+
+/// `cursor: auto` is a text cursor over text that can be selected, and that is what `n` directly holds.
+fn over_text(mut p: web.Page, n: base.NodeId, _at: base.Point) -> bool {
+    if n.is_none() { return false }
+    if p.host.doc.at(n).kind is .Text { return true }
+    if p.host.doc.at(n).kind is .Element {
+        if css.computed_text(p.host.view.styles, n, .None, "user-select") == "none" { return false }
+        let c = p.host.doc.at(n).first
+        while c.is_some() {
+            if p.host.doc.at(c).kind is .Text && !p.host.doc.at(c).text.trim().is_empty() { return true }
+            c = p.host.doc.at(c).next
+        }
+    }
+    false
+}
+
+/// From the viewport of a document to the page's, through the frames around it.
+fn doc_matrix(mut p: web.Page, doc: u32) -> base.Affine {
+    let m = base.IDENTITY
+    let d = doc
+    for _i in 0..32 {
+        if d == p.top { break }
+        p.host.enter(d)
+        let up = p.host.view.parent
+        let owner = p.host.view.owner
+        if up == web.NO_SLOT { break }
+        p.host.enter(up)
+        if web.frame_matrix(mut p.host, owner) is .Some(f) { m = f.mul(m) }
+        d = up
+    }
+    p.host.enter(p.top)
+    m
+}
+
+/// Where the text cursor is, for the window to draw it.
+fn tell_caret(mut t: Tab, mut p: web.Page, fd: std.os.Fd) needs { std.os.Libc } {
+    let n = Note { op: "caret" }
+    let doc = key_doc(mut p)
+    p.host.enter(doc)
+    let at = p.host.focus()
+    let some = at.is_some()
+    p.host.enter(p.top)
+    if some && t.error == "" {
+        let box: Option<base.Rect> = .None
+        if p.open_heap(doc) is .Some(h) {
+            box = web.user_caret(mut p.runtimes[h.ix])
+            p.close_heap(h)
+        }
+        if box is .Some(r) {
+            let m = doc_matrix(mut p, doc)
+            let a = m.apply(r.x, r.y)
+            let b = m.apply(r.x, r.y + r.h)
+            let size = p.host.view.size
+            if a.x >= 0.0 && a.x <= size.w && b.y > 0.0 && a.y < size.h {
+                p.host.enter(doc)
+                n = Note { op: "caret", on: true, x: a.x, y: a.y, h: b.y - a.y, tint: caret_color(p, at) }
+            }
+        }
+        p.host.enter(p.top)
+    }
+    if n == t.told_caret { return }
+    t.told_caret = n.clone()
+    send_note(fd, n)
+}
+
+/// Whether the page's focus takes text, and whether there is something to copy or cut. `seq`: of a press that the window
+/// waits for with its menu.
+fn tell_edit(mut t: Tab, mut p: web.Page, fd: std.os.Fd, seq: u32) needs { std.os.Libc } {
+    let n = Note { op: "edit" }
+    if t.error == "" {
+        if p.open_heap(key_doc(mut p)) is .Some(h) {
+            let (on, at) = web.edit_state(mut p.runtimes[h.ix])
+            n.on = on
+            n.at = at
+            p.close_heap(h)
+        }
+        p.host.enter(p.top)
+    }
+    if seq == 0 && n == t.told_edit { return }
+    t.told_edit = n.clone()
+    n.seq = seq
+    if seq != 0 && t.error == "" && t.pressed.doc < p.host.documents() {
+        if p.open_heap(t.pressed.doc) is .Some(h) {
+            if web.has_own_menu(p.runtimes[h.ix].host) { n.kind = "own" }
+            p.close_heap(h)
+        }
+        p.host.enter(p.top)
+    }
+    send_note(fd, n)
+}

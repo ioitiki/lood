@@ -1,0 +1,604 @@
+/// Getting from one document to the next. The engine is connected to a controller, us, so it only says
+/// where the page wants to go. The old page stays, and stays alive, until the answer's head is here.
+namespace page
+
+/// A navigation whose answer hasn't come.
+pub struct Nav {
+    raw: u64
+    req: net.Request
+    hops: u32 = 0
+    start_ns: u64
+    /// Asked for by the window, so its address shows before the page does.
+    typed: bool = false
+    how: web.Arrival = .Auto
+    /// With `.Traverse`: the place in the history it is for.
+    step: u64 = 0
+}
+
+const MAX_HOPS: u32 = 20
+
+fn same_but_fragment(a: str, b: str) -> bool {
+    if !b.contains("#") { return false }
+    a[..a.find("#") ?? a.len()] == b[..b.find("#") ?? b.len()]
+}
+
+/// An address of the kind a page can be at.
+fn openable(url: str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://") || url.starts_with("about:") || url.starts_with("file://") ||
+        url.starts_with("data:") || url.starts_with("blob:")
+}
+
+/// The window asks for an address.
+fn go(mut t: Tab, mut p: web.Page, url: str) {
+    // The window shows the new address already. Whatever comes of it, tell it how things are.
+    let loading = t.told.loading || t.first
+    t.told = Note {}
+    p.host.enter(p.top)
+    if loading && loads_already(t, p, url) { reload(mut t, mut p); return }
+    if !openable(url) {
+        drop_nav(mut t, mut p)
+        t.fail(url, "lood can't open addresses of this kind.")
+        t.lost = .None
+        return
+    }
+    let here = p.host.doc.url.clone()
+    if t.error == "" && t.nav.is_none() && here != url && same_but_fragment(here, url) {
+        // A person does this, and not the page: the way back leads to where they were.
+        p.host.html_api.acted = std.perf.now_ns()
+        if to_fragment(mut p, url) { return }
+    }
+    p.host.view.arrival = if here == url { .Reload } else { .Auto }
+    start(mut t, mut p, net.Request { url: base.own(url), dest: .Document, mode: .Navigate, stream: true }, true)
+}
+
+/// While a page loads the window sends its address to load it again. For what is on its way, or for the answer to a form,
+/// that isn't the same as going there.
+fn loads_already(t: Tab, p: web.Page, url: str) -> bool {
+    if t.nav is .Some(n) { return n.typed && n.req.url == url }
+    let w = p.host.window_of(p.top)
+    t.error == "" && p.host.doc.url == url && p.host.form_at(w, p.host.history_at(w)) != 0
+}
+
+/// A place in the page that is already open.
+fn to_fragment(mut p: web.Page, url: str) -> bool {
+    let h = p.open_heap(p.top) ?? return false
+    let location = web.Window_location(mut p.runtimes[h.ix])
+    let handle = web.Handle { ix: web.unwrap(p.runtimes[h.ix], location).ix }
+    let _ = try web.Location_assign(mut p.runtimes[h.ix], handle, url)
+    p.close_heap(h)
+    true
+}
+
+fn reload(mut t: Tab, mut p: web.Page) {
+    p.host.enter(p.top)
+    // While the window shows the address of a page that isn't here, and after a failure, it means another try at that.
+    if t.nav is .Some(n) { if n.typed || t.loader == "" { let nav = n.clone(); again(mut t, mut p, nav); return } }
+    if t.error != "" || t.loader == "" {
+        if t.lost is .Some(n) { let nav = n.clone(); again(mut t, mut p, nav); return }
+        if t.failed != "" && t.failed != p.host.doc.url { let url = t.failed.clone(); go(mut t, mut p, url); return }
+        if t.loader == "" { return }
+    }
+    let w = p.host.window_of(p.top)
+    let id = p.host.form_at(w, p.host.history_at(w))
+    let form = t.forms.lookup(id)
+    if id != 0 && !may_resend(mut t, form.is_some()) { return }
+    let req = form ?? net.Request { url: p.host.doc.url.clone(), dest: .Document, mode: .Navigate, stream: true, referrer: p.host.view.referrer.clone(), cache: .NoCache }
+    p.host.view.arrival = .Reload
+    start(mut t, mut p, move req, true)
+}
+
+/// Another try at a navigation that came to nothing.
+fn again(mut t: Tab, mut p: web.Page, n: Nav) {
+    if n.req.method != "GET" && n.raw != 0 && !may_resend(mut t, true) { return }
+    p.host.enter(p.top)
+    p.host.view.arrival = n.how
+    if n.how is .Traverse { p.host.bind_step(p.host.window_of(p.top), n.step) }
+    start(mut t, mut p, n.req.clone(), true)
+}
+
+/// Sending a form a second time may buy something twice. Whoever asks for it again soon after means it.
+fn may_resend(mut t: Tab, kept: bool) -> bool {
+    let now = std.perf.now_ns()
+    if now < t.again_until { t.again_until = 0; return true }
+    t.again_until = now + STAY_NS
+    t.stays = true
+    t.why = if kept { "This page is the answer to a form. Reload again to send the form once more." } else { "This page is the answer to a form, which isn't kept any more. Reload again to open its address without it." }
+    t.told = Note {}
+    false
+}
+
+fn stop(mut t: Tab, mut p: web.Page) {
+    // With no page to stay at, this is what reload is for.
+    if t.loader == "" && t.nav is .Some(n) {
+        t.lost = .Some(n.clone())
+        t.told = Note { op: "state", url: n.req.url.clone(), loading: true, bg: t.bg, tint: t.bg }
+    }
+    drop_nav(mut t, mut p)
+    p.host.enter(p.top)
+    p.host.view.arrival = .Auto
+    if p.host.view.scripts.loaded { return }
+    if p.open_heap(p.top) is .Some(h) {
+        web.Window_stop(mut p.runtimes[h.ix])
+        p.close_heap(h)
+    }
+    t.halted = true
+}
+
+/// The page is here, but its answer broke off, or was nothing that can be shown.
+fn broken(p: web.Page) -> bool { p.host.view.phase is .Failed && !p.host.view.stopped }
+
+/// The place that a step back or forward leads to. It counts from where the last one is still going, or failed.
+fn way(t: Tab, p: web.Page, back: bool) -> Option<u64> {
+    if t.loader == "" { return .None }
+    let w = p.host.window_of(p.top)
+    let at = p.host.history_at(w)
+    let from = at
+    if t.nav is .Some(n) { if n.how is .Traverse { from = n.step } }
+    else if t.error != "" {
+        if t.lost is .Some(n) && n.how is .Traverse { from = n.step }
+        // A page that never came isn't in the history: back from it is where we are.
+        else if back && !broken(p) { return .Some(at) }
+    }
+    p.host.step_from(w, from, back)
+}
+
+/// One step through the history.
+fn travel(mut t: Tab, mut p: web.Page, back: bool) {
+    p.host.enter(p.top)
+    let .Some(to) = way(t, p, back) else { return }
+    let w = p.host.window_of(p.top)
+    drop_nav(mut t, mut p)
+    p.host.view.arrival = .Auto
+    t.told = Note {}
+    if to != p.host.history_at(w) && p.travel_to(w, to) {
+        if p.take_refresh(p.top) is .Some(r) { step_to(mut t, mut p, r.1, true) }
+        return
+    }
+    // Here already, or it was within the document.
+    t.error = ""
+    t.failed = ""
+    t.lost = .None
+}
+
+/// To the place in the history that the window's page is bound for. The answer to a form isn't asked for again as if
+/// it were a page like others: that would be another one.
+fn step_to(mut t: Tab, mut p: web.Page, url: str, typed: bool) {
+    p.host.enter(p.top)
+    let req = net.Request { url: base.own(url), dest: .Document, mode: .Navigate, stream: true }
+    let w = p.host.window_of(p.top)
+    let to = p.host.bound_for(w) ?? p.host.history_at(w)
+    let saved = p.host.cached_loader()
+    let form = p.host.form_at(w, to)
+    if form != 0 && (saved.is_empty() || !p.can_restore(saved)) {
+        drop_nav(mut t, mut p)
+        p.host.view.arrival = .Auto
+        let known = t.forms.lookup(form)
+        let why = if known.is_some() { "This page is the answer to a form. Reload to send the form again." } else { "This page was the answer to a form, which isn't kept any more. Reload to open its address without it." }
+        t.nav_failed(Nav { raw: 0, req: known ?? move req, start_ns: std.perf.now_ns(), typed: true, how: .Traverse, step: to }, why)
+        return
+    }
+    start(mut t, mut p, move req, typed)
+}
+
+const STAY_NS: u64 = 10_000_000_000
+
+/// Set out for another document in the top window. How it arrives is in `view.arrival`.
+fn start(mut t: Tab, mut p: web.Page, move req: net.Request, typed: bool) {
+    p.host.enter(p.top)
+    let how = p.host.view.arrival
+    p.host.view.arrival = .Auto
+    // The blank page a tab begins with is no place in the history.
+    if how is .Auto && t.loader == "" { how = .Replace }
+    // What a form brings is another page, even under the same address.
+    if how is .Auto && req.method != "GET" { how = .Push }
+    let w = p.host.window_of(p.top)
+    let step = if how is .Traverse { p.host.bound_for(w) ?? p.host.history_at(w) } else { 0 }
+    drop_nav(mut t, mut p)
+    // A page someone has done something in may ask to be kept: it has something that isn't saved. That holds
+    // once. Whoever sets out again soon after means it.
+    let touched = p.host.html_api.activated != 0
+    let now = std.perf.now_ns()
+    if !p.may_leave(p.top) && touched && now >= t.stay_until {
+        t.stay_until = now + STAY_NS
+        t.stays = true
+        t.why = ""
+        p.host.enter(p.top)
+        t.told = Note {}
+        return
+    }
+    t.stay_until = 0
+    p.host.enter(p.top)
+    t.error = ""
+    t.failed = ""
+    t.lost = .None
+    t.halted = false
+    t.begun = std.perf.now_ns()
+    if how is .Traverse {
+        let saved = p.host.cached_loader()
+        if !saved.is_empty() && p.can_restore(saved) {
+            replace(mut t, mut p, req.url, saved, how)
+            p.transition("pageshow", true)
+            t.fresh = true
+            return
+        }
+    }
+    if req.url.starts_with("about:") {
+        let url = req.url.clone()
+        let fresh = t.next_loader()
+        replace(mut t, mut p, url, fresh, how)
+        let _ = p.host.set_content("", url)
+        t.fresh = true
+        return
+    }
+    req.dest = .Document
+    req.mode = .Navigate
+    req.stream = true
+    req.redirect = .Manual
+    // An icon that comes now would come under the new address. Should this page stay, it is asked for again.
+    t.icon_req = 0
+    t.icon_body = std.bytes.Bytes.new()
+    t.icon_url = ""
+    t.icon_due = true
+    p.host.io.tap.bodies = false
+    let start_ns = std.perf.now_ns()
+    let id = p.host.start_control_navigation(req.clone())
+    t.nav = .Some(Nav { raw: id.raw, req: move req, start_ns, typed, how, step })
+}
+
+fn drop_request(mut p: web.Page, raw: u64) {
+    let id = net.ReqId { raw }
+    p.host.cancel_control_navigation(raw)
+    let _ = p.host.io.withhold(id)
+    p.host.io.drop_response(id)
+    p.host.io.send(.Cancel(id))
+}
+
+fn drop_nav(mut t: Tab, mut p: web.Page) {
+    if t.nav is .Some(n) { let raw = n.raw; drop_request(mut p, raw) }
+    t.nav = .None
+}
+
+/// The page's documents go, and `url` is next. The page that goes is kept for a way back when it can be.
+fn replace(mut t: Tab, mut p: web.Page, url: str, loader: str, how: web.Arrival) {
+    p.host.enter(p.top)
+    // The page may stay for a way back, and has to know that nothing rolls any more. What comes isn't what was rolled.
+    if t.roll_ends != std.u64.MAX { t.roll_ends = std.u64.MAX; p.end_rolls(); p.host.enter(p.top) }
+    t.roll_until = 0
+    t.pull_due = std.u64.MAX
+    p.host.view.arrival = how
+    let back = how is .Traverse && loader == p.host.cached_loader() && loader != ""
+    let spare = !(how is .Reload | .Replace) && t.parkable && p.can_park()
+    if spare { p.transition("pagehide", true) } else { p.depart() }
+    p.host.enter(p.top)
+    p.host.view.arrival = how
+    let keep = spare && p.can_park()
+    let old = t.loader.clone()
+    let restored = false
+    if back { restored = p.restore_history(old, keep) }
+    let parked = keep && (restored || !back && p.park_history(old, url))
+    if !restored && !parked { p.fresh_document(url) }
+    p.top = p.host.at
+    t.parkable = restored
+    t.loader = base.own(loader)
+    t.frames = Map.new()
+    // A `<meta>` refresh waits with the page it is in, and what it still had to wait is left.
+    let now = std.perf.now_ns()
+    let wishes: Map<u32, (u64, str)> = Map.new()
+    if restored { t.parked.for_each { d, w => wishes.insert(d, (w.0.saturating_add(now - t.parked_at), w.1.clone())) } }
+    if parked { t.parked = t.wishes.clone(); t.parked_at = now } else if restored { t.parked = Map.new() }
+    t.wishes = move wishes
+    t.asked = 0
+    t.answered = 0
+    t.icon_due = true
+    t.icon_url = ""
+    t.icon_req = 0
+    t.committed = std.perf.now_ns()
+    t.halted = false
+    // It may have been a wait for a page that never came.
+    t.error = ""
+    t.failed = ""
+    t.lost = .None
+    t.again_until = 0
+    t.part = t.committed + PART + 1_000_000
+    t.look_version = 0
+    t.first = true
+    t.kept = .None
+    t.holding = false
+    t.still = 0
+    t.glide = 0.0
+    // The pointer is over something else now.
+    t.over = p.top
+    t.rehover = std.perf.now_ns() + 80_000_000
+}
+
+fn is_redirect(code: u16) -> bool { code is 301 | 302 | 303 | 307 | 308 }
+
+fn is_attachment(head: net.Head) -> bool {
+    let field = web.header(head, "content-disposition")
+    if std.text.eq_ignore_ascii_case(field[..field.find(";") ?? field.len()].trim(), "attachment") { return true }
+    let mime = web.essence(web.header(head, "content-type"))
+    mime != "" && web.shape_of(mime).is_none()
+}
+
+/// The same body and restrictions for the next hop of a redirect, as far as it may have them.
+fn carry(mut next: net.Request, old: net.Request, status: u16) {
+    next.cache = old.cache
+    next.chain.secure_context = old.chain.secure_context
+    next.chain.form_submission = old.chain.form_submission
+    next.chain.dropped_body = old.chain.dropped_body
+    if status == 303 && old.method != "HEAD" || ((status == 301 || status == 302) && old.method == "POST") {
+        next.chain.dropped_body = next.chain.dropped_body || old.method != "GET"
+        return
+    }
+    next.method = old.method.clone()
+    next.body = old.body.clone()
+    next.blob_upload = old.blob_upload
+    next.disk_parts = old.disk_parts.clone()
+    for h in old.headers {
+        if std.text.eq_ignore_ascii_case(h.name, "content-type") || std.text.eq_ignore_ascii_case(h.name, "content-encoding") {
+            next.headers.push(h.clone())
+        }
+    }
+}
+
+/// The answer to the navigation: show it, follow it, or stay.
+fn arrived(mut t: Tab, mut p: web.Page, head: net.Head) {
+    let .Some(nav) = t.nav.clone() else { return }
+    let place = web.header(head, "location")
+    if is_redirect(head.status) && place != "" {
+        p.host.io.send(.Cancel(net.ReqId { raw: nav.raw }))
+        let .Ok(u) = (try std.url.resolve(nav.req.url, place)) else { t.nav_failed(nav, "This page sent us to an address that makes no sense."); return }
+        if nav.hops >= MAX_HOPS { t.nav_failed(nav, "This page keeps sending us in circles."); return }
+        if !(u.scheme is "http" | "https") || !u.userinfo.is_empty() { t.nav_failed(nav, "This page sent us to an address that isn't safe to open."); return }
+        let to = u.text.clone()
+        if nav.req.url.contains("#") && !to.contains("#") { to.push(nav.req.url[nav.req.url.find("#") ?? 0..]) }
+        let req = net.Request { url: move to, dest: .Document, mode: .Navigate, stream: true, referrer: nav.req.referrer.clone(), redirect: .Manual }
+        carry(mut req, nav.req, head.status)
+        let id = p.host.start_control_navigation(req.clone())
+        t.nav = .Some(Nav { raw: id.raw, req: move req, hops: nav.hops + 1, start_ns: nav.start_ns, typed: nav.typed, how: nav.how, step: nav.step })
+        return
+    }
+    if head.status == 204 || head.status == 205 {
+        p.host.io.send(.Cancel(net.ReqId { raw: nav.raw }))
+        t.nav = .None
+        if t.loader == "" { t.lost = .Some(nav.clone()) }
+        p.host.enter(p.top)
+        p.host.view.arrival = .Auto
+        return
+    }
+    if is_attachment(head) {
+        drop_request(mut p, nav.raw)
+        p.host.enter(p.top)
+        p.host.view.arrival = .Auto
+        t.nav_failed(nav, "This is a file to download, and lood can't save files yet.")
+        return
+    }
+    t.nav = .None
+    // Events of this answer that wait in the backlog must survive the change of documents.
+    let backlog = std.mem.take(mut p.host.backlog)
+    let loader = t.next_loader()
+    let w = p.host.window_of(p.top)
+    if nav.how is .Traverse { p.host.bind_step(w, nav.step) }
+    let alone = !nav.typed && !p.host.in_use(w)
+    if alone && nav.how is .Auto | .Push { p.host.pass_by(w) }
+    replace(mut t, mut p, nav.req.url, loader, nav.how)
+    keep_form(mut t, mut p, nav.req, alone)
+    t.parkable = head.status == 200
+    t.begun = nav.start_ns
+    p.host.view.phase = .Requested
+    p.host.view.referrer = nav.req.referrer.clone()
+    p.host.doc.url = nav.req.url.clone()
+    p.host.commit_control_navigation(nav.raw)
+    p.host.timing_control_navigation(nav.raw, net.Request { url: nav.req.url.clone(), dest: .Document, mode: .Navigate }, nav.start_ns)
+    p.host.loads.insert(nav.raw, web.Pending { doc: p.top, what: .Document })
+    p.host.active += 1
+    // The page that goes hears of it, and its scripts may wait for an answer there and then (`document.cookie`, a
+    // synchronous request). Whatever else came meanwhile was put into the backlog. Some of it is this answer.
+    for e in std.mem.take(mut p.host.backlog) { backlog.push(e.clone()) }
+    let waiting = backlog.any({ e => match e { .Head { id, .. } => id.raw == nav.raw, _ => false } })
+    p.host.backlog = move backlog
+    let done = head.clone()
+    if nav.hops > 0 { done.redirected = true }
+    done.wire = .None
+    done.url = nav.req.url.clone()
+    if waiting { p.host.backlog.retain { e => match e { .Head { id, .. } => id.raw != nav.raw, _ => true } } }
+    p.host.on_event(.Head { id: net.ReqId { raw: nav.raw }, head: move done })
+}
+
+/// The most that is kept of forms that were sent, for one and for all of them.
+const MAX_FORM: u64 = 16_777_216
+const MAX_FORMS: u64 = 67_108_864
+
+/// The page that has just come may be the answer to a form. Loading it again takes the form. One that a page sent all
+/// `alone` has done its work, as those that check for robots have, and the address will do.
+fn keep_form(mut t: Tab, mut p: web.Page, req: net.Request, alone: bool) {
+    let w = p.host.window_of(p.top)
+    let id: u64 = 0
+    if req.method != "GET" && !alone { t.form_count += 1; id = t.form_count }
+    p.host.set_form(w, id)
+    let needed = p.host.forms_kept(w)
+    t.forms.retain { k, _r => needed.contains(k) }
+    if id == 0 || req.body.len() > MAX_FORM { return }
+    let used = req.body.len()
+    t.forms.for_each { _, r => used += r.body.len() }
+    if used > MAX_FORMS { t.forms = Map.new() }
+    t.forms.insert(id, req.clone())
+}
+
+/// What went wrong, for a person.
+fn reason(kind: net.ErrorKind, message: str, url: str) -> str {
+    let host = host_of(url)
+    match kind {
+        .BadUrl => "This address isn't a valid one."
+        .Dns => "There is no server called $host, or the network is down."
+        .Connect => "$host refused the connection."
+        .Tls => "$host didn't agree on a secure connection."
+        .Certificate => "$host has a certificate that can't be trusted."
+        .Proxy | .ProxyAuth => "The proxy didn't let us through to $host."
+        .Protocol => "$host sent an answer that makes no sense."
+        .Timeout => "$host took too long to answer."
+        .TooLarge => "The answer from $host is too big."
+        .TooManyRedirects => "This page keeps sending us in circles."
+        .Blocked | .Cors => "This page is blocked."
+        .Aborted => "The connection to $host broke off."
+        .NotFound => "There is no such file."
+    }
+}
+
+fn host_of(url: str) -> str {
+    let from = (url.find("://") ?? return "this page") + 3
+    let rest = url[from..]
+    let end = rest.len()
+    for mark in ["/", "?", "#"] { end = std.num.min(end, rest.find(mark) ?? rest.len()) }
+    let out = base.own(rest[..end])
+    if out.is_empty() { "this page" } else { out }
+}
+
+/// Whether document `d` may have a wish. It is only looked at where it is: this comes with every turn.
+fn wants_away(t: Tab, p: web.Page, d: u32) -> bool {
+    let v: view web.View = p.host.peek(d)
+    !v.retired && !v.gone && !v.asleep && !(v.phase is .Requested) && (p.is_sent(d) || t.wishes.contains(d))
+}
+
+/// Where the documents want to go: links, forms, scripts, `<meta>` refreshes, frames.
+fn wishes(mut t: Tab, mut p: web.Page) {
+    p.host.enter(p.top)
+    // Of a frame that is gone nothing is to be waited for.
+    if !t.wishes.is_empty() { t.wishes.retain { d, _w => d < p.host.documents() && !p.host.peek(d).retired } }
+    for d in p.host.living() {
+        if d >= p.host.documents() { break }
+        if !wants_away(t, p, d) { continue }
+        // A window the page opened by script is a tab of its own: new_windows sees to it.
+        if d != p.top && p.host.window_of(d) != p.host.window_of(p.top) { continue }
+        if p.take_navigation(d) is .Some(req) {
+            if d == p.top {
+                if t.waits_for_window() { p.host.view.arrival = .Auto; continue }
+                start(mut t, mut p, req.clone(), false)
+                return
+            }
+            start_frame(mut t, mut p, d, req.clone())
+            continue
+        }
+        if p.take_refresh(d) is .Some(r) { t.wishes.insert(d, (web.deadline_in((r.0 * 1000.0).to_u64()), r.1.clone())) }
+        let .Some(w) = t.wishes.lookup(d) else { continue }
+        if std.perf.now_ns() < w.0 { continue }
+        let _ = t.wishes.remove(d)
+        p.host.enter(d)
+        let from = p.host.doc.url.clone()
+        p.host.enter(p.top)
+        let req = net.Request { url: w.1.clone(), dest: .Document, mode: .Navigate, stream: true, referrer: move from }
+        if d == p.top {
+            if t.waits_for_window() { p.host.view.arrival = .Auto; continue }
+            if p.host.view.arrival is .Traverse { step_to(mut t, mut p, w.1, false); return }
+            if same_but_fragment(req.referrer, req.url) && !(p.host.view.arrival is .Reload | .Traverse) && to_fragment(mut p, req.url) { continue }
+            start(mut t, mut p, move req, false)
+            return
+        }
+        start_frame(mut t, mut p, d, move req)
+    }
+}
+
+/// What the page wants has to wait: the window has asked for something else, and nobody has touched the page since.
+fn Tab.waits_for_window(t: Tab) -> bool {
+    let .Some(n) = t.nav else { return false }
+    n.typed && !(t.tapped > n.start_ns && std.perf.now_ns() < t.tapped + TAP_NS)
+}
+
+/// So long after someone did something in the page it goes where they want.
+const TAP_NS: u64 = 5_000_000_000
+
+/// A step through the history that isn't under way any more is none to count from.
+fn unbind(t: Tab, mut p: web.Page) {
+    let w = p.host.window_of(p.top)
+    if p.host.bound_for(w).is_none() { return }
+    let going = if t.nav is .Some(n) { n.how is .Traverse } else { t.wishes.contains(p.top) && p.host.view.arrival is .Traverse }
+    if !going { p.host.unbind_step(w) }
+}
+
+/// When the next `<meta>` refresh is due.
+fn next_wish(t: Tab) -> u64 {
+    let at = std.u64.MAX
+    t.wishes.for_each { _, w => if w.0 < at { at = w.0 } }
+    at
+}
+
+pub struct FrameNav { raw: u64, referrer: str, start_ns: u64 }
+
+fn start_frame(mut t: Tab, mut p: web.Page, doc: u32, move req: net.Request) {
+    if !p.frame_may_go(doc, req.url) { p.host.enter(p.top); return }
+    if t.frames.lookup(doc) is .Some(old) { drop_request(mut p, old.raw) }
+    req.dest = .Frame
+    req.mode = .Navigate
+    req.stream = true
+    let from = req.referrer.clone()
+    let start_ns = std.perf.now_ns()
+    p.host.enter(p.top)
+    let id = p.host.start_control_navigation(move req)
+    t.frames.insert(doc, FrameNav { raw: id.raw, referrer: move from, start_ns })
+}
+
+fn frame_of(t: Tab, raw: u64) -> Option<u32> {
+    let found: Option<u32> = .None
+    t.frames.for_each { d, f => if f.raw == raw { found = .Some(d) } }
+    found
+}
+
+fn frame_arrived(mut t: Tab, mut p: web.Page, doc: u32, id: net.ReqId, head: net.Head) {
+    let .Some(f) = t.frames.lookup(doc) else { return }
+    let _ = t.frames.remove(doc)
+    if head.status == 204 || head.status == 205 || is_attachment(head) { drop_request(mut p, id.raw); return }
+    let fresh = p.commit_frame(doc, id, f.referrer, head.clone(), f.start_ns)
+    p.host.enter(fresh)
+    p.host.commit_control_navigation(id.raw)
+    p.host.enter(p.top)
+}
+
+/// Windows the page opened go to the window as addresses, for tabs of their own.
+/// A script may open windows without end. The window hears of four in a second.
+fn Tab.may_open(mut t: Tab) -> bool {
+    let now = std.perf.now_ns()
+    if now > t.opened_from + 1_000_000_000 { t.opened_from = now; t.opened = 0 }
+    t.opened = t.opened.saturating_add(1)
+    t.opened <= 4
+}
+
+fn new_windows(mut t: Tab, mut p: web.Page, fd: std.os.Fd) needs { std.os.Libc } {
+    for u in std.mem.take(mut p.host.tools.popups) {
+        if openable(u.url) && u.url.len() <= MOST_ADDRESS && t.may_open() { send_note(fd, Note { op: "open", url: u.url.clone(), on: t.aside }) }
+    }
+    let i: u64 = 0
+    while i < p.host.tops.len() {
+        let context = p.host.tops[i].context
+        if context == 0 || p.host.tops[i].closed { i += 1; continue }
+        let doc = if p.host.tops[i].doc == web.NO_SLOT { context } else { p.host.tops[i].doc }
+        let url = ""
+        let form: Option<net.Request> = .None
+        if p.take_navigation(doc) is .Some(req) { url = req.url.clone(); if req.method != "GET" { form = .Some(req.clone()) } }
+        else if p.take_refresh(doc) is .Some(r) { url = r.1.clone() }
+        else if p.host.tops[i].submission is .Some(req) { url = req.url.clone(); if req.method != "GET" { form = .Some(req.clone()) } }
+        if url == "" {
+            // It may be told where to go by the script that opened it, in a moment.
+            if t.windows.lookup(context) is .Some(since) {
+                if std.perf.now_ns() < since + 3_000_000_000 { i += 1; continue }
+            } else { t.windows.insert(context, std.perf.now_ns()); i += 1; continue }
+        }
+        let _ = t.windows.remove(context)
+        p.close_window(context)
+        p.host.enter(p.top)
+        // A tab of its own would get the address and not the form. Better here than another page there.
+        if form is .Some(req) {
+            if std.perf.now_ns() < t.tapped + TAP_NS && !t.waits_for_window() { p.host.view.arrival = .Auto; start(mut t, mut p, req.clone(), false) }
+            i += 1
+            continue
+        }
+        if openable(url) && url.len() <= MOST_ADDRESS && !url.starts_with("about:") && t.may_open() { send_note(fd, Note { op: "open", url, on: t.aside }) }
+        i += 1
+    }
+    if p.host.tools.closing.is_some() {
+        p.host.tools.closing = .None
+        // As elsewhere, only a tab that has shown nothing else: with that behind it, it's a person's and not the page's.
+        if way(t, p, true).is_none() && way(t, p, false).is_none() { send_note(fd, Note { op: "close" }) }
+    }
+    // Nothing saves files yet; what the page offers is let go.
+    p.host.tools.downloads.clear()
+}

@@ -1,0 +1,163 @@
+/// What can be done with a space: a name, a colour, and an end.
+namespace lood
+
+/// The name of a space while it is being written, right where it stands.
+pub struct Naming { space: u64, field: ui.TextField }
+
+/// What a space can be coloured with.
+const SPACE_HUES: [f32; 8] = [26.0, 60.0, 115.0, 165.0, 210.0, 250.0, 295.0, 345.0]
+
+priv const MOST_NAME: u64 = 60
+
+fn St.space_ix(s: St, id: u64) -> Option<u64> {
+    for k in 0..s.spaces.len() { if s.spaces[k].id == id { return .Some(k) } }
+    .None
+}
+
+/// A new one takes the first name and the first colour that no other has.
+fn new_space(mut s: St, mut cmds: ui.Cmds<Msg>) {
+    // Its name is there to be written over.
+    let n = s.spaces.len()
+    if n >= SPACE_NAMES.len() { s.say("That is all the spaces there is room for", mut cmds); return }
+    let name = SPACE_NAMES[n].clone()
+    for x in SPACE_NAMES { if s.spaces.find_index({ p => p.name == x }) is .None { name = x.clone(); break } }
+    let hue = HUES[n]
+    for x in HUES { if s.spaces.find_index({ p => p.hue == x }) is .None { hue = x; break } }
+    let id = s.next + 1000
+    s.spaces.push(Space { id, name, hue })
+    s.next += 1
+    name_space(mut s, id, mut cmds)
+}
+
+fn name_space(mut s: St, id: u64, mut cmds: ui.Cmds<Msg>) {
+    let .Some(k) = s.space_ix(id) else { return }
+    to_space(mut s, k)
+    // Its name is in the sidebar.
+    if !s.side_on && !s.peek { s.side_on = true }
+    let field = ui.TextField {}
+    field.set(s.spaces[k].name)
+    field.select_all()
+    s.naming = .Some(Naming { space: id, field })
+    cmds.focus(name_key(s.side_on && !s.docks, s.spaces[k].key()))
+    // One that has yet to slide in takes the keyboard only when it can be seen.
+    cmds.after(std.time.millis(260), .NameFocus)
+}
+
+/// The keyboard leaves the name: it stays as it is written, unless nothing is.
+fn St.keep_name(mut s: St) {
+    let .Some(n) = s.naming else { return }
+    let name = cut(n.field.value.trim(), MOST_NAME)
+    if name != "" && s.space_ix(n.space) is .Some(k) { s.spaces[k].name = name; s.changed = true }
+    s.naming = .None
+}
+
+/// Take a space away. Nothing in it is lost: its tabs go to the space beside it.
+fn drop_space(mut s: St, id: u64, mut cmds: ui.Cmds<Msg>) {
+    let .Some(k) = s.space_ix(id) else { return }
+    let .Some(to) = s.heir(k) else { return }
+    let gone = s.spaces[k].clone()
+    let mine = k == s.space
+    let here = if k == s.space { s.spaces[to].id } else { s.here() }
+    let heir = s.spaces[to].id
+    let (rest, moved): (Vec<Tab>, Vec<Tab>) = ([], [])
+    for t in std.mem.replace(mut s.tabs, []) { if t.space == id { moved.push(Tab { space: heir, ..t.clone() }) } else { rest.push(t.clone()) } }
+    let n = moved.len()
+    rest.append_move(move moved)
+    s.tabs = move rest
+    // With nothing on show there it goes on from here.
+    if s.spaces[to].at == 0 { s.spaces[to].at = gone.at; s.spaces[to].beside = gone.beside; s.spaces[to].share = gone.share }
+    let name = s.spaces[to].name.clone()
+    // Nothing slides: the space on show stays where it is, or its list turns into that of the heir.
+    if k <= s.space { s.counted += 1 }
+    if mine { s.spaces[to].list = gone.key(); s.rolled = .Show }
+    // Whatever was not on show till now comes in.
+    for i in 0..s.tabs.len() { if s.tabs[i].space == heir && i < s.tabs.len() - n == mine { s.tabs[i].fresh = true } }
+    let _ = try s.spaces.remove(k)
+    s.space = s.space_ix(here) ?? 0
+    if mine { s.on_beside = false }
+    s.resizing = false
+    s.drag = .None
+    let (one, two) = (s.spaces[s.space].at, s.spaces[s.space].beside)
+    if one != 0 { s.wake(one) }
+    if two != 0 { s.wake(two) }
+    s.say(if n == 0 { "${gone.name} is gone" } else if n == 1 { "Its tab is in $name now" } else { "Its $n tabs are in $name now" }, mut cmds)
+}
+
+/// Where the tabs of a space would go: the one before it, or after the first.
+fn St.heir(s: St, k: u64) -> Option<u64> { if s.spaces.len() < 2 { .None } else if k > 0 { .Some(k - 1) } else { .Some(1) } }
+
+/// The field in the tree, for focus: in the sidebar beside the page, or in the one that looks in over it.
+fn name_key(on: bool, list: u64) -> ui.Id {
+    let root = ui.key("root")
+    let side = if on { root.child("side").child("body") } else { root.child("peek").child("slide").child("body").child("pad").child("card").child("side") }
+    side.child("deck").child("space").index(list).child("slide").child("body").child("shelf").child("head").child("name").child("field")
+}
+
+/// The name in the sidebar, or the field it becomes.
+fn space_name(s: St, mut v: ui.View<Msg>, pal: Pal, sp: Space) {
+    if s.naming is .Some(n) && n.space == sp.id {
+        let clear = ui.Color.clear()
+        let st = v.style(ui.Style {
+            bg: .Some(clear), hover_bg: .Some(clear), pressed_bg: .Some(clear), pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 2.0 }
+            color: .Some(pal.ink), font: font(12.0, FACE_SEMI), caret_ink: .Some(pal.accent)
+        })
+        v.text_field("field", "Name", n.field, ui.FieldSpec { h: fixed(30.0), style: st }, { move c => Msg.NameEdit { change: move c } })
+        v.on_key(.Enter, ui.Mods {}, .NameDone { keep: true })
+        v.on_key(.Escape, ui.Mods {}, .NameDone { keep: false })
+        return
+    }
+    line(mut v, "t", sp.name, 12.0, FACE_SEMI, pal.soft)
+}
+
+/// A right click on a space opens its menu, and two clicks on its name write it anew.
+fn space_catch(mut v: ui.View<Msg>, id: u64, named: bool) {
+    v.on_input_masked(ui.InputMask.of(.Down)) { move e =>
+        match e.kind {
+            .Down { button: .Right, .. } => .Send(Msg.SpaceMenu { x: e.rect.x + e.x, y: e.rect.y + e.y, id })
+            .Down { button: .Left, clicks } => if named && clicks == 2 { .Send(Msg.NameSpace { id }) } else { .Pass }
+            _ => .Pass
+        }
+    }
+}
+
+priv const HUE_CELL: f32 = 28.0
+
+/// The colours in a row; the space's own has a ring. The window glides to a new one while the menu stays.
+fn hue_row(mut v: ui.View<Msg>, pal: Pal, id: u64, own: f32) {
+    v.row("hues", ui.Box { h: .Fill, align: .Center }) { mut v =>
+        for i in 0..SPACE_HUES.len() {
+            let deg = SPACE_HUES[i]
+            v.stack_ix(i, ui.Box { w: fixed(HUE_CELL), h: fixed(HUE_CELL) }) { mut v =>
+                let on = near_hue(own) == i
+                let st = v.style(ui.Style {
+                    font: font(0.0, 0), corners: .Capsule, pad: ui.Insets.zero()
+                    bg: .Some(ui.Color.clear()), hover_bg: .Some(ask_ghost(pal, 0.10)), pressed_bg: .Some(ask_ghost(pal, 0.18))
+                })
+                v.button_box("hit", "Colour ${i + 1}", .Fill, .Fill, st, .HueSpace { id, hue: deg })
+                let ring = ui.clamp01(v.spring("ring", if on { 100.0 } else { 0.0 }, PILL) / 100.0)
+                let (a, b) = hue(deg, 0.15)
+                let ink = lab(mix(0.60, 0.68, pal.dark), a, b, 1.0)
+                v.row("edge", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.decorative()
+                    let edge = v.style(ui.Style { corners: .Capsule, border_w: 1.5, border: .Some(ink.with_alpha(ring)) })
+                    let side = mix(16.0, 22.0, ring)
+                    v.row("ring", ui.Box { w: fixed(side), h: fixed(side), align: .Center, justify: .Center, style: edge }) { mut v =>
+                        let bead = v.style(ui.Style { corners: .Capsule, bg: .Some(ink) })
+                        v.rect("bead", ui.Box { w: fixed(14.0), h: fixed(14.0), style: bead })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Which of the colours comes closest to `deg`: the first spaces have some of their own.
+fn near_hue(deg: f32) -> u64 {
+    let (best, least) = (0u64, 1e9f32)
+    for i in 0..SPACE_HUES.len() {
+        let d = (deg - SPACE_HUES[i]).abs()
+        if d > 180.0 { d = 360.0 - d }
+        if d < least { least = d; best = i }
+    }
+    best
+}

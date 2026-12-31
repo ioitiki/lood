@@ -1,0 +1,243 @@
+/// The rows above and below what is to be seen, painted while there is time for it. Scrolling then only brings them in,
+/// and the picture can move even while a script holds the page (glass.blood). Boxes that stay in their place while the
+/// page scrolls aren't in them.
+namespace page
+
+/// How far they go up and down, in heights of the picture.
+const AHEAD: f32 = 1.0
+/// And how many bytes there may be for one tab.
+const MOST_AHEAD: u64 = 134_217_728
+
+fn Tab.drop_pane(mut t: Tab) {
+    t.pane = .None
+    t.pane_from = 0
+    t.pane_to = 0
+    t.pane_spots.clear()
+    t.pane_films.clear()
+    t.pane_moving.clear()
+}
+
+/// The row of the pane that is `y` on the page, when it is a whole one.
+fn Tab.pane_row(t: Tab, y: f32) -> Option<i64> {
+    let row = (y - t.pane_at.y) * t.pane_scale
+    if (row - row.round()).abs() > 0.005 || row.abs() > 1_000_000.0 { return .None }
+    .Some(row.round().to_i64())
+}
+
+/// The part of the page that these rows of it show.
+fn Tab.pane_part(t: Tab, from: u32, to: u32) -> base.Rect {
+    base.Rect { x: t.pane_at.x, y: t.pane_at.y + from.to_f32() / t.pane_scale, w: t.pane_at.w, h: (to - from).to_f32() / t.pane_scale }
+}
+
+/// Something changed at `spots`. Of what is outside `zone` nobody knows.
+fn Tab.spoil(mut t: Tab, spots: Vec<base.Rect>, zone: base.Rect) {
+    if t.pane.is_none() { return }
+    let from = std.num.clamp(((zone.y - t.pane_at.y) * t.pane_scale).ceil(), 0.0, t.pane_to.to_f32()).to_u32()
+    let to = std.num.clamp(((zone.bottom() - t.pane_at.y) * t.pane_scale).floor(), 0.0, t.pane_to.to_f32()).to_u32()
+    t.pane_from = std.num.max(t.pane_from, from)
+    t.pane_to = std.num.min(t.pane_to, to)
+    if t.pane_from >= t.pane_to || zone.x > t.pane_at.x + 0.5 || zone.right() < t.pane_at.right() - 0.5 { t.drop_pane(); return }
+    let all = t.pane_part(t.pane_from, t.pane_to)
+    for r in spots { let q = r.intersect(all); if !q.is_empty() { t.pane_spots.push(q) } }
+    // Many small ones are never worth it.
+    if t.pane_spots.len() > 64 {
+        let whole = t.pane_spots[0]
+        for r in t.pane_spots { whole = whole.union(r) }
+        t.pane_spots = [whole]
+    }
+}
+
+/// Bring in `strip` of a picture that shows `clip`, for a page with these marks. What of it isn't right goes to `stale`.
+fn Tab.bring(t: Tab, mut b: raster.Bitmap, clip: base.Rect, strip: base.Rect, content: u64, scale: f32, mut stale: Vec<base.Rect>) -> bool {
+    let .Some(from) = t.pane else { return false }
+    if t.pane_for != content || t.pane_scale != scale || t.pane_at.x != clip.x || from.w != b.w { return false }
+    let .Some(row) = t.pane_row(strip.y) else { return false }
+    let n = (strip.h * scale).round().to_i64()
+    let to = ((strip.y - clip.y) * scale).round().to_i64()
+    if n <= 0 || to < 0 || to + n > b.h.to_i64() || row < t.pane_from.to_i64() || row + n > t.pane_to.to_i64() { return false }
+    let wide = b.w.to_u64() * 4
+    let at = to.to_u64() * wide
+    let src = row.to_u64() * wide
+    let count = n.to_u64() * wide
+    if at + count > b.px.len() || src + count > from.px.len() { return false }
+    let _ = std.slice.copy_from(mut b.px[at..at + count], from.px[src..src + count])
+    for r in t.pane_spots { let q = r.intersect(strip); if !q.is_empty() { stale.push(q) } }
+    for r in t.pane_films { let q = r.intersect(strip); if !q.is_empty() { stale.push(q) } }
+    for i in t.pane_moving { let q = i.1.intersect(strip); if !q.is_empty() { stale.push(q) } }
+    true
+}
+
+/// These boxes move, or are drawn on, and are now here: what the pane has of them is good for nothing.
+fn Tab.note_moving(mut t: Tab, inks: Vec<(u32, base.Rect)>, restless: Vec<u32>) {
+    if t.pane.is_none() { return }
+    for b in restless {
+        let at = inks.find_index({ x => x.0 == b }) ?? continue
+        let r = inks[at].1
+        if t.pane_moving.find_index({ x => x.0 == b }) is .Some(k) { t.pane_moving[k].1 = t.pane_moving[k].1.union(r) } else { t.pane_moving.push((b, r)) }
+    }
+}
+
+/// Now would be the time for it. While a page begins to load the time is better spent on that.
+fn Tab.pane_wanted(t: Tab, p: web.Page, now: u64) -> bool {
+    if !t.visible || t.first { return false }
+    if now < t.scrolled + 1_000_000_000 { return true }
+    now >= t.pane_due && (p.host.view.scripts.loaded || now > t.committed + 2_000_000_000)
+}
+
+/// Paint some more of the pane. True: something was painted, and there may be more to do. `only_rows`: leave what
+/// changed in it for later.
+fn Tab.prepare(mut t: Tab, mut p: web.Page, only_rows: bool) -> bool needs { std.tasks.Tasks } {
+    let .Some(k) = t.kept else { return false }
+    if !t.visible || t.first || !k.sound || k.restless.contains(0) || t.grown != p.host.paint_cache.growths { return false }
+    p.host.enter(p.top)
+    let fresh = !p.host.view.layout_dirty && !p.host.view.sheets_dirty && p.host.view.tree.version == p.host.doc.version
+    if !fresh || p.host.view.styles.pool.is_empty() || marks(mut p) != k.marks { return false }
+    if t.plain_for != k.marks { t.plain_for = k.marks; t.plain = p.host.scrolls_plainly() }
+    if !t.plain { return false }
+    let size = p.host.view.size
+    let high = p.host.view.tree.page.h
+    if high <= size.h + 1.0 { return false }
+    let (w, h) = if t.last is .Some(b) { (b.w, b.h) } else { return false }
+    if !t.pane_fits(k, w, h) && !t.begin_pane(mut p, k, w, h) { return false }
+    t.centre_pane(k.at, h, high)
+    let first = std.num.clamp((0.0 - t.pane_at.y * t.pane_scale).ceil(), 0.0, t.pane_from.to_f32()).to_u32()
+    let tall = if t.pane is .Some(b) { b.h } else { return false }
+    let last = std.num.clamp(((high - t.pane_at.y) * t.pane_scale).floor(), t.pane_to.to_f32(), tall.to_f32()).to_u32()
+    let step = std.num.max(h / 4, 1)
+    // Short of a few rows after a small step is good enough.
+    let few = if only_rows { step / 2 } else { 0 }
+    let below = last - t.pane_to > few
+    let above = t.pane_from - first > few
+    // On the way first, and from a rest it may go either way.
+    let row = t.pane_row(k.at.y) ?? 0
+    let down = if std.perf.now_ns() < t.scrolled + 1_000_000_000 { !t.upwards } else { t.pane_to.to_i64() - row - h.to_i64() <= row - t.pane_from.to_i64() }
+    if below && (down || !above) {
+        let to = std.num.min(t.pane_to + step, last)
+        let part = t.pane_part(t.pane_to, to)
+        if !t.paint_pane(mut p, [part]) { return false }
+        t.pane_to = to
+        return true
+    }
+    if above {
+        let from = std.num.max(t.pane_from.saturating_sub(step), first)
+        let part = t.pane_part(from, t.pane_from)
+        if !t.paint_pane(mut p, [part]) { return false }
+        t.pane_from = from
+        return true
+    }
+    if only_rows { return false }
+    // What has come to rest can be painted like everything else.
+    let moving = p.host.restless_boxes()
+    moving.append_move(p.host.sleeping_boxes())
+    let rest: Vec<(u32, base.Rect)> = []
+    for i in t.pane_moving { if moving.contains(i.0) { rest.push(i) } else { t.pane_spots.push(i.1) } }
+    t.pane_moving = move rest
+    if t.pane_spots.is_empty() { return false }
+    let spots = std.mem.take(mut t.pane_spots)
+    t.paint_pane(mut p, spots)
+}
+
+fn Tab.pane_fits(t: Tab, k: Kept, w: u32, h: u32) -> bool {
+    let .Some(b) = t.pane else { return false }
+    if t.pane_for != k.marks || t.pane_scale != k.scale || t.pane_at.x != k.at.x || b.w != w { return false }
+    let .Some(row) = t.pane_row(k.at.y) else { return false }
+    row >= t.pane_from.to_i64() && row + h.to_i64() <= t.pane_to.to_i64()
+}
+
+/// Make room around the picture there is, or move the pane along with it when it comes near an end.
+fn Tab.begin_pane(mut t: Tab, mut p: web.Page, k: Kept, w: u32, h: u32) -> bool {
+    t.drop_pane()
+    let more = (h.to_f32() * AHEAD).round().to_u32()
+    let tall = h + more * 2
+    let wide = w.to_u64() * 4
+    if wide * tall.to_u64() > MOST_AHEAD { return false }
+    let .Some(b) = t.last else { return false }
+    let over = rows_over(k.at.y * k.scale, p.host.view.tree.page.h * k.scale, h, tall)
+    let px: Vec<u8> = Vec.filled(wide * tall.to_u64(), 255)
+    let at = over.to_u64() * wide
+    if b.px.len() != wide * h.to_u64() { return false }
+    let _ = std.slice.copy_from(mut px[at..at + b.px.len()], b.px)
+    t.pane = .Some(raster.Bitmap { w, h: tall, px: move px })
+    t.pane_scale = k.scale
+    t.pane_at = base.Rect { x: k.at.x, y: k.at.y - over.to_f32() / k.scale, w: w.to_f32() / k.scale, h: tall.to_f32() / k.scale }
+    t.pane_from = over
+    t.pane_to = over + h
+    t.pane_for = k.marks
+    // Under the pinned boxes nobody has painted yet.
+    let clip = t.pane_part(over, over + h)
+    let pinned = p.host.pinned_boxes()
+    for i in k.inks {
+        let q = i.1.intersect(clip)
+        if q.is_empty() { continue }
+        if pinned.contains(i.0) { t.pane_spots.push(grown(q, clip)) } else { t.pane_moving.push(i) }
+    }
+    for r in paint.film_places(p.host.paint_cache) { t.pane_films.push(r) }
+    true
+}
+
+fn grown(r: base.Rect, all: base.Rect) -> base.Rect { base.Rect { x: r.x - 1.0, y: r.y - 1.0, w: r.w + 2.0, h: r.h + 2.0 }.intersect(all) }
+
+/// How much of a pane goes above a picture that shows a page `high` from `y` on, all in rows: half of what there is
+/// beside the picture, but at an end of the page nothing is lost to what is beyond.
+fn rows_over(y: f32, high: f32, h: u32, tall: u32) -> u32 {
+    let spare = tall - std.num.min(h, tall)
+    let above = std.num.clamp(y.floor(), 0.0, spare.to_f32()).to_u32()
+    let below = std.num.clamp((high - y).floor() - h.to_f32(), 0.0, spare.to_f32()).to_u32()
+    std.num.max(std.num.min(spare / 2, above), std.num.min(above, spare - below))
+}
+
+/// Keep the picture in the middle of the pane as it scrolls.
+fn Tab.centre_pane(mut t: Tab, at: base.Point, h: u32, high: f32) {
+    let .Some(b) = t.pane else { return }
+    let tall = b.h
+    let more = (tall - std.num.min(h, tall)) / 2
+    let row = t.pane_row(at.y) ?? return
+    let by = row - rows_over(at.y * t.pane_scale, high * t.pane_scale, h, tall).to_i64()
+    if by.abs() * 2 < more.to_i64() || by == 0 { return }
+    if by.abs() >= tall.to_i64() { t.drop_pane(); return }
+    let .Some(px) = std.mem.replace(mut t.pane, .None) else { return }
+    shift(mut px, by)
+    t.pane = .Some(move px)
+    t.pane_at.y += by.to_f32() / t.pane_scale
+    let from = std.num.clamp(t.pane_from.to_i64() - by, 0, tall.to_i64()).to_u32()
+    let to = std.num.clamp(t.pane_to.to_i64() - by, 0, tall.to_i64()).to_u32()
+    if from >= to { t.drop_pane(); return }
+    t.pane_from = from
+    t.pane_to = to
+    let all = t.pane_part(from, to)
+    t.pane_spots.retain({ r => !r.intersect(all).is_empty() })
+    t.pane_films.retain({ r => !r.intersect(all).is_empty() })
+}
+
+fn fill(mut h: web.Host, o: paint.Options, mut b: raster.Bitmap, parts: Vec<base.Rect>) -> Option<paint.Redone> needs { std.tasks.Tasks } {
+    paint.render_stale(mut h.paint_cache, h.view.tree, h.doc, h.view.styles, mut h.db, h.pictures, o, mut b, parts, [], 0, [], false, { images, jobs, mut ready =>
+        decode_all(images, jobs, mut ready)
+    })
+}
+
+/// Paint these parts of the page into the pane.
+fn Tab.paint_pane(mut t: Tab, mut p: web.Page, parts: Vec<base.Rect>) -> bool needs { std.tasks.Tasks } {
+    let .Some(b) = std.mem.replace(mut t.pane, .None) else { return false }
+    let all = parts[0]
+    for r in parts { all = all.union(r) }
+    p.host.prepare_pictures(all)
+    web.paint_selection(mut p.host)
+    // Animated pictures go on where they are to be seen. Here they only leave their first one.
+    let reels = std.mem.replace(mut p.host.paint_cache.reels, paint.Reels.new())
+    let watch = std.mem.take(mut p.host.paint_cache.watch)
+    let o = web.screen_paint(t.pane_at, t.pane_scale, base.WHITE, false, false)
+    o.bare = true
+    let done = fill(mut p.host, o, mut b, parts)
+    let films = paint.film_places(p.host.paint_cache)
+    let moving = p.host.restless_boxes()
+    moving.append_move(p.host.sleeping_boxes())
+    let inks = paint.ink_places(mut p.host.paint_cache, p.host.view.tree, p.host.doc, p.host.view.styles, moving)
+    p.host.paint_cache.watch = move watch
+    p.host.paint_cache.reels = move reels
+    if refont(mut p.host) || done.is_none() || t.grown != p.host.paint_cache.growths { t.drop_pane(); t.moved = true; return false }
+    t.pane = .Some(move b)
+    for r in films { if !t.pane_films.contains(r) { t.pane_films.push(r) } }
+    let pairs = [(moving[i], inks[i]) for i in 0..std.num.min(moving.len(), inks.len())]
+    t.note_moving(pairs, moving)
+    true
+}

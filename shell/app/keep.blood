@@ -1,0 +1,129 @@
+/// What outlives the window: spaces, tabs and where they were, in one small file.
+namespace lood
+
+@derive(std.Json)
+pub struct KeptTab { pub url: str, pub title: str, pub pinned: bool, pub zoom: f32 = 1.0, pub on: bool = false, pub beside: bool = false, pub home: str = "", pub home_name: str = "" }
+
+@derive(std.Json)
+pub struct KeptSpace { pub name: str, pub hue: f32, pub share: f32 = 0.5, pub tabs: Vec<KeptTab> = [] }
+
+@derive(std.Json)
+pub struct KeptVisit { pub url: str, pub title: str }
+
+@derive(std.Json)
+pub struct Kept {
+    pub version: u32 = 1
+    pub dark: bool = true
+    pub side_on: bool = true
+    pub side_w: f32 = 244.0
+    pub space: u64 = 0
+    pub spaces: Vec<KeptSpace> = []
+    pub visits: Vec<KeptVisit> = []
+}
+
+fn St.kept(s: St) -> Kept {
+    let k = Kept { dark: s.dark, side_on: s.side_on, side_w: s.side_w, space: s.space }
+    for p in s.spaces {
+        let sp = KeptSpace { name: p.name.clone(), hue: p.hue, share: p.share }
+        for t in s.tabs {
+            if t.space != p.id || t.url == "" || t.url.len() > MOST_URL { continue }
+            sp.tabs.push(KeptTab { url: t.url.clone(), title: t.title.clone(), pinned: t.pinned, zoom: t.zoom, on: p.at == t.id, beside: p.beside == t.id, home: if t.home.len() > MOST_URL { "" } else { t.home.clone() }, home_name: t.home_name.clone() })
+        }
+        k.spaces.push(sp)
+    }
+    for v in s.visits { k.visits.push(KeptVisit { url: v.url.clone(), title: v.title.clone() }) }
+    k
+}
+
+/// The window as it was left. Only the tabs on show start their pages; the others wait to be looked at.
+fn restored(k: Kept) -> St {
+    if k.version != 1 || k.spaces.is_empty() { return first_state() }
+    let s = St { dark: k.dark, side_on: k.side_on, side_w: std.f32.clamp(k.side_w, SIDE_MIN, SIDE_MAX) }
+    for p in k.spaces {
+        let sid = s.spaces.len() + 1
+        let sp = Space { id: sid, name: p.name.clone(), hue: p.hue, share: std.f32.clamp(p.share, 0.2, 0.8) }
+        for t in p.tabs {
+            let id = s.add_tab(t.url, t.title, sid, t.pinned)
+            s.tabs[s.tabs.len() - 1].zoom = std.f32.clamp(t.zoom, 0.3, 3.0)
+            if t.pinned {
+                // Sessions of before had no such thing: what it shows is what it was pinned for.
+                s.tabs[s.tabs.len() - 1].home = if t.home != "" { t.home.clone() } else { t.url.clone() }
+                s.tabs[s.tabs.len() - 1].home_name = if t.home != "" { t.home_name.clone() } else { t.title.clone() }
+            }
+            if t.on { sp.at = id } else if t.beside { sp.beside = id }
+        }
+        if sp.at == 0 { sp.at = sp.beside; sp.beside = 0 }
+        s.spaces.push(sp)
+    }
+    for v in k.visits { s.visits.push(Visit { url: v.url.clone(), title: v.title.clone() }) }
+    if k.space < s.spaces.len() { s.space = k.space }
+    s
+}
+
+/// `~/.local/state/lood/session.json`, on a Mac `~/Library/Application Support/lood/session.json`, or where
+/// `LOOD_SESSION` says; empty keeps nothing.
+fn session_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("LOOD_SESSION") is .Some(p) { return p.clone() }
+    let home = std.sys.Env.var_non_empty("HOME") ?? "/tmp"
+    let state = std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? std.path.join(home, if on_mac() { "Library/Application Support" } else { ".local/state" })
+    std.path.join(state, "lood/session.json")
+}
+
+/// `.None` when another window has the session.
+fn lock_session(path: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } {
+    if path == "" { return .None }
+    let _ = try std.sys.Fs.make_dir_all(std.path.parent(path) catch { _ => "." })
+    std.sys.Fs.try_lock_path(path) catch { _ => .None }
+}
+
+fn load_session(path: str) -> St needs { std.sys.Fs } {
+    if path == "" { return first_state() }
+    let text = std.sys.Fs.read_text(path) catch { _ => return first_state() }
+    let kept = try std.json.decode<Kept>(text)
+    if kept is .Ok(k) && k.version == 1 && !k.spaces.is_empty() { return restored(k) }
+    // Damaged, or written by a later version. Whoever knows better can still have it.
+    let _ = try std.sys.Fs.rename(path, "$path.bad")
+    first_state()
+}
+
+/// Written beside the old one and moved over it, so a crash can't leave half a session. `last` is what
+/// is there already.
+fn save_session(path: str, s: St, mut last: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if path == "" { return }
+    let text = std.json.encode(s.kept())
+    if text == last { return }
+    let wrote = try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) catch { _ => "." })?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+    }
+    last = text
+    if wrote is .Err(e) { std.sys.Stdio.eprintln("lood: the session was not saved: ${e.path}") }
+}
+
+priv const ICON_MOST: u64 = 1 << 20
+
+/// Where the icon of `host` is kept, beside the session; empty if nothing is kept.
+fn icon_path(session: str, host: str) -> str {
+    if session == "" || host == "" || host.len() > 200 || host.byte(0) == '.' { return "" }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '.' || c == '-') { return "" }
+    }
+    std.path.join(std.path.parent(session) catch { _ => "." }, "icons/$host")
+}
+
+/// An icon as its page sent it. One that can't be written is only missing next time.
+fn keep_icon(session: str, host: str, body: Vec<u8>) needs { std.sys.Fs } {
+    let path = icon_path(session, host)
+    if path == "" || body.len() > ICON_MOST { return }
+    let _ = try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) catch { _ => "." })?
+        std.sys.Fs.write_atomic(path, body)?
+    }
+}
+
+fn kept_icon(session: str, host: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let path = icon_path(session, host)
+    if path == "" { return .None }
+    match try std.sys.Fs.read(path) { .Ok(b) => if b.len() > 13 { .Some(move b) } else { .None }, .Err(_) => .None }
+}

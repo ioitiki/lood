@@ -1,0 +1,80 @@
+/// Small pieces the views share.
+namespace lood
+
+fn fixed(pt: f32) -> ui.Sizing { .Fixed { pt } }
+
+/// Lay `body`, `w` wide, `dx` right of where it would be; negative goes left. A child wider than its
+/// row hangs over the row's start when the row aligns to its end.
+fn shifted<Msg>(mut v: ui.View<Msg>, key: str, w: f32, dx: f32, body: (mut ui.View<Msg>) -> ()) {
+    v.col(key, ui.Box { w: fixed(std.f32.max(w + dx, 0.0)), h: .Fill, align: .End }) { mut v =>
+        v.col("body", ui.Box { w: fixed(w), h: .Fill }) { mut v => body(mut v) }
+    }
+}
+
+fn text_style(pt: f32, face: u8, ink: ui.Color) -> ui.Style {
+    ui.Style { font: font(pt, face), color: .Some(ink), text_trim: .Cap }
+}
+
+/// One line of text that ends in an ellipsis when there is no room.
+fn line<Msg>(mut v: ui.View<Msg>, key: str, text: str, pt: f32, face: u8, ink: ui.Color) {
+    let st = v.style(text_style(pt, face, ink))
+    v.text_box(key, text, .Fill, .Hug, st)
+}
+
+fn word<Msg>(mut v: ui.View<Msg>, key: str, text: str, pt: f32, face: u8, ink: ui.Color) {
+    let st = v.style(text_style(pt, face, ink))
+    v.text(key, text, st)
+}
+
+/// A square button with an icon in it.
+fn tool<Msg>(mut v: ui.View<Msg>, key: str, name: str, ico: Ico, size: f32, pal: Pal, ink: ui.Color, move msg: Msg, glyph: f32 = 0.0) {
+    v.stack(key, ui.Box { w: fixed(size), h: fixed(size) }) { mut v =>
+        let st = v.style(ui.Style {
+            font: font(0.0, 0), radius: size * 0.28, pad: ui.Insets.zero()
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(pal.hover), pressed_bg: .Some(pal.lit)
+        })
+        v.button_box("hit", name, .Fill, .Fill, st, move msg)
+        v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            icon(mut v, "i", ico, if glyph > 0.0 { glyph } else { size * 0.56 }, ink)
+        }
+    }
+}
+
+/// A page's icon, or its first letter on a patch of its colour while there is none.
+fn badge<Msg>(mut v: ui.View<Msg>, key: str, t: Tab, size: f32, pal: Pal) {
+    if t.loading && t.live {
+        spinner(mut v, key, size, pal.accent)
+        return
+    }
+    if !t.icon.is_none() {
+        // A black shape on the dark, or a white one on the light, gets a plate to stand on.
+        let l = t.icon_look.light
+        let plate = if pal.dark > 0.5 { l < 0.3 } else { l > 0.88 }
+        let k = if plate { size * 0.76 } else { size }
+        let back = if !plate { ui.Color.clear() } else if pal.dark > 0.5 { white(0.92) } else { black(0.62) }
+        let clip = v.style(ui.Style { radius: size * 0.22, clip_children: true, bg: .Some(back) })
+        v.row(key, ui.Box { w: fixed(size), h: fixed(size), align: .Center, justify: .Center, style: clip }) { mut v =>
+            v.image("i", ui.Size { w: k, h: k }, t.icon)
+        }
+        return
+    }
+    monogram(mut v, key, t.name(), if t.url == "" { "" } else { host_of(t.url) }, size, pal)
+}
+
+/// The first letter of `name` on a colour that is always the same for the same `seed`.
+fn monogram<Msg>(mut v: ui.View<Msg>, key: str, name: str, seed: str, size: f32, pal: Pal) {
+    let h: u32 = 7
+    for i in 0..seed.len() { h = (h * 31 + seed.byte(i).to_u32()) % 3600 }
+    let (a, b) = hue(h.to_f32() / 10.0, 0.105)
+    let patch = v.style(ui.Style {
+        radius: size * 0.28
+        gradient: .Some(ui.Gradient { from: lab(0.66, a, b, 1.0), to: lab(0.52, a, b, 1.0), vertical: true })
+    })
+    v.row(key, ui.Box { w: fixed(size), h: fixed(size), align: .Center, justify: .Center, style: patch }) { mut v =>
+        let c: u32 = if name.len() > 0 { std.text.decode_char(name, 0).c } else { 'L' }
+        let letter = ""
+        letter.push_scalar(if c >= 'a' && c <= 'z' { c - 32 } else { c })
+        word(mut v, "c", letter, size * 0.56, FACE_BIG, white(0.96))
+    }
+}

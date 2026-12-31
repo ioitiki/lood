@@ -1,0 +1,144 @@
+/// The whole window, drawn from what it knows.
+namespace lood
+
+fn draw(s: St, mut v: ui.View<Msg>) {
+    let tint = match s.focused_ix() { .Some(i) => if s.tabs[i].live { page_tint(s.tabs[i].tint, s.tabs[i].icon_look) } else { NO_TINT }, .None => NO_TINT }
+    let (a, b) = mood(s.spaces[s.space].hue, tint)
+    let ca = v.spring("mood-a", a * 1000.0, TIDE) / 1000.0
+    let cb = v.spring("mood-b", b * 1000.0, TIDE) / 1000.0
+    let dark = v.spring("dark", if s.dark { 100.0 } else { 0.0 }, GLIDE) / 100.0
+    let pal = palette(ca, cb, ui.clamp01(dark))
+    let back = v.style(ui.Style { gradient: .Some(ui.Gradient { from: pal.top, to: pal.low, vertical: true }) })
+    v.stack("root", ui.Box { h: .Fill, style: back }) { mut v =>
+        shortcuts(mut v)
+        let glow = v.style(ui.Style { gradient: .Some(ui.Gradient { from: pal.glow, to: pal.glow.with_alpha(0.0) }) })
+        v.rect("glow", ui.Box { w: fixed(glow_w(s)), h: .Fill, style: glow })
+        v.decorative()
+        let open = v.spring("side", if s.side_on { 100.0 } else { 0.0 }, GLIDE) / 100.0
+        let all = shelves(s, mut v, !s.docks)
+        let x = PAD + (s.side_w - PAD) * open
+        let k = peeks(s, mut v)
+        if k < 0.004 && open > 0.002 {
+            shifted(mut v, "side", s.side_w, (open - 1.0) * s.side_w) { mut v => side(s, mut v, pal, s.side_w, all) }
+        }
+        area(s, mut v, pal, x)
+        if s.side_on { divider(mut v, pal, "edge", s.side_w - PAD, { ev => .Some(Msg.SideDrag { ev }) }) }
+        look_in(s, mut v, pal, all, k, 1.0 - open)
+        link_mark(s, mut v, pal, x)
+        choice(s, mut v, pal, x)
+        say_over(s, mut v, pal, x)
+        tip_over(s, mut v, pal)
+        hint(s, mut v, pal)
+        if all.find_index({ h => h.at == s.space }) is .Some(i) { in_hand(s, mut v, pal, all[i], s.side_at(), x) }
+        bar(s, mut v, pal)
+        menu(s, mut v, pal)
+        toast(s, mut v, pal, x)
+    }
+}
+
+/// How far the light at the window's left edge reaches.
+priv fn glow_w(s: St) -> f32 { std.f32.max(s.win.w * 0.55, 1.0) }
+
+/// How far the hidden sidebar looks in. One that is to stay does so until it has come to rest beside the page.
+priv fn peeks(s: St, mut v: ui.View<Msg>) -> f32 {
+    if s.side_on && !s.docks { return 0.0 }
+    // Everything in the window is under some control, so with none under it the pointer has left.
+    // Only after a moment: what is under it may just have been taken away, as a name's field is.
+    let lost = v.spring("lost", if v.hovered().is_none() { 100.0 } else { 0.0 }, GLIDE)
+    let gone = lost > 50.0 && v.hovered().is_none() && s.menu is .None && s.drag is .None && s.naming is .None
+    let on = s.side_on || s.peek && !gone
+    v.spring("peek", if on { 100.0 } else { 0.0 }, GLIDE) / 100.0
+}
+
+/// While the sidebar is hidden, the pointer at the window's edge calls it in over the page. `k`: how far it is in,
+/// `loose`: how far it is from its place beside the page.
+priv fn look_in(s: St, mut v: ui.View<Msg>, pal: Pal, all: Vec<Shelf>, k: f32, loose: f32) {
+    if !s.side_on {
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.stack("brink", ui.Box { w: fixed(6.0), h: .Fill, style: clear }) { mut v => v.rect("r", ui.Box { h: .Fill, style: clear }) }
+        v.on_input_masked(ui.InputMask.of(.Move)) { move e => match e.kind { .Move => .Send(Msg.Peek { on: true }), _ => .Pass } }
+        v.on_click(.Nothing)
+    }
+    if k < 0.004 { return }
+    let w = s.side_w
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.stack("peek", ui.Box { h: .Fill, style: over }) { mut v =>
+        if s.peek {
+            // The rest of the window: once the pointer is there, the sidebar goes.
+            v.row("away", ui.Box { h: .Fill, pad: ui.Insets { left: w + SIDE_RIM, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+                v.rect("r", ui.Box { h: .Fill, style: clear })
+                v.on_input_masked(ui.InputMask.of(.Move)) { move e => match e.kind { .Move => .Send(Msg.Peek { on: false }), _ => .Pass } }
+            }
+        }
+        shifted(mut v, "slide", w + PAD * loose, (k - 1.0) * (w + PAD + 30.0 * loose) * loose) { mut v =>
+            v.col("pad", ui.Box { h: .Fill, pad: ui.Insets { left: PAD * loose, top: (if on_mac() { 2.0 } else { PAD }) * loose, right: 0.0, bottom: PAD * loose } }) { mut v =>
+                let st = v.style(ui.Style {
+                    overlay: true, radius: ROUND * loose, gradient: .Some(ui.Gradient { from: pal.top, to: pal.low, vertical: true })
+                    border_w: 1.0, border: .Some(pal.sheet_line.with_alpha(pal.sheet_line.a * loose)), shadow_blur: 40.0, shadow_dy: 10.0, shadow_alpha: 0.5 * loose
+                })
+                v.stack("card", ui.Box { h: .Fill, style: st }) { mut v =>
+                    // The part of the window's glow that would be here.
+                    let end = pal.glow.with_alpha(pal.glow.a * (1.0 - std.f32.min(w / glow_w(s), 1.0)))
+                    v.rect("glow", ui.Box { h: .Fill, style: v.style(ui.Style { radius: ROUND * loose, gradient: .Some(ui.Gradient { from: pal.glow, to: end }) }) })
+                    v.decorative()
+                    v.rect("hold", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+                    v.on_click(.Nothing)
+                    v.col("side", ui.Box { h: .Fill }) { mut v => side(s, mut v, pal, w, all) }
+                }
+                // On its way out it lies over the edge that would call it back.
+                v.on_input_masked(ui.InputMask.of(.Move)) { move e => match e.kind { .Move => if s.peek || s.side_on { .Pass } else { .Send(Msg.Peek { on: true }) }, _ => .Pass } }
+            }
+        }
+    }
+}
+
+/// `cmd` is Command on a Mac and Control elsewhere.
+priv fn ctrl() -> ui.Mods { ui.Mods { cmd: true } }
+priv fn ctrl_shift() -> ui.Mods { ui.Mods { cmd: true, shift: true } }
+
+priv fn shortcuts(mut v: ui.View<Msg>) {
+    v.key(.Char { ch: 't' }, ctrl(), .BarOpen { edit: false })
+    v.key(.Char { ch: 'l' }, ctrl(), .BarOpen { edit: true })
+    v.key(.Char { ch: 'k' }, ctrl(), .BarOpen { edit: false })
+    v.key(.Char { ch: 't' }, ctrl_shift(), .Reopen)
+    v.key(.Char { ch: 'w' }, ctrl(), .CloseThis)
+    v.key(.Char { ch: 'b' }, ctrl(), .Side)
+    v.key(.Char { ch: 's' }, ctrl(), .Side)
+    v.key(.Char { ch: 'r' }, ctrl(), .Reload)
+    v.key(.F { n: 5 }, ui.Mods {}, .Reload)
+    v.key(.Char { ch: 'd' }, ctrl(), .PinThis)
+    v.key(.Char { ch: 'c' }, ctrl_shift(), .CopyUrl)
+    v.key(.Char { ch: '\\' }, ctrl(), .Split { id: 0 })
+    // The system has Command with Tab on a Mac.
+    v.key(.Tab, if on_mac() { ui.Mods { ctrl: true } } else { ctrl() }, .Step { by: 1 })
+    v.key(.Tab, if on_mac() { ui.Mods { ctrl: true, shift: true } } else { ctrl_shift() }, .Step { by: -1 })
+    v.key(.PageDown, ctrl(), .Step { by: 1 })
+    v.key(.PageUp, ctrl(), .Step { by: -1 })
+    if on_mac() {
+        // Option with an arrow goes by words there.
+        v.key(.Char { ch: '[' }, ctrl(), .Back)
+        v.key(.Char { ch: ']' }, ctrl(), .Forward)
+    } else {
+        v.key(.Left, ui.Mods { opt: true }, .Back)
+        v.key(.Right, ui.Mods { opt: true }, .Forward)
+    }
+    v.key(.Left, ui.Mods { cmd: true, opt: true }, .StepSpace { by: -1 })
+    v.key(.Right, ui.Mods { cmd: true, opt: true }, .StepSpace { by: 1 })
+    v.key(.Char { ch: 'f' }, ctrl(), .FindOpen)
+    v.key(.Char { ch: 'g' }, ctrl(), .FindStep { by: 1 })
+    v.key(.Char { ch: 'g' }, ctrl_shift(), .FindStep { by: -1 })
+    v.key(.F { n: 3 }, ui.Mods {}, .FindStep { by: 1 })
+    v.key(.F { n: 3 }, ui.Mods { shift: true }, .FindStep { by: -1 })
+    v.key(.Char { ch: '=' }, ctrl(), .Zoom { by: 1.0 })
+    // On the number pad, and where + needs no Shift.
+    v.key(.Char { ch: '+' }, ctrl(), .Zoom { by: 1.0 })
+    v.key(.Char { ch: '+' }, ctrl_shift(), .Zoom { by: 1.0 })
+    v.key(.Char { ch: '-' }, ctrl(), .Zoom { by: -1.0 })
+    v.key(.Char { ch: '0' }, ctrl(), .Zoom { by: 0.0 })
+    v.key(.Char { ch: 'l' }, ctrl_shift(), .Theme)
+    for n in 1..10u64 {
+        v.key(.Char { ch: 48 + n.to_u32() }, ctrl(), .PickAt { n })
+        if n <= 6 { v.key(.Char { ch: 48 + n.to_u32() }, if on_mac() { ui.Mods { ctrl: true } } else { ui.Mods { opt: true } }, .ToSpace { at: n - 1 }) }
+    }
+}
