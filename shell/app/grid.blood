@@ -201,9 +201,9 @@ priv fn tile_presses(mut v: ui.View<Msg>, id: u64) {
 
 /// A tile on its way. `r`: where it is, from the area's corner, and `page`: where it is as a page. `wide`: how wide it is at
 /// its place among the others. `g`: how much of a page it is, `e`: how far it has come in, `on`: its page is on show. `name`:
-/// how far its name can be seen.
+/// how far its name can be seen. `wraps`: it is between two lines.
 @derive(Copy)
-priv struct Tile { id: u64, r: ui.Rect, page: ui.Rect, wide: f32, g: f32, e: f32, on: bool, name: f32, live: bool, hot: bool, grown: f32 }
+priv struct Tile { id: u64, r: ui.Rect, page: ui.Rect, wide: f32, g: f32, e: f32, on: bool, name: f32, live: bool, hot: bool, grown: f32, wraps: bool }
 
 /// How much larger or smaller than its place it is drawn.
 priv fn Tile.scale(t: Tile) -> f32 { (1.0 - (1.0 - TILE_SMALL) * (1.0 - t.e)) * mix(1.0, TILE_GROWN, t.grown) }
@@ -245,7 +245,8 @@ priv fn grid_space(s: St, mut v: ui.View<Msg>, pal: Pal, q: Shelf, h: Halves, ro
         let name = if id == 0 && !here { "more" } else { "tile" }
         let on = here && s.on_show(id)
         let f = ui.clamp01(v.spring("on-$name-$id", if on { 100.0 } else { 0.0 }, turn) / 100.0)
-        let place = l.at(v.spring("col-$name-$id", (k % rest.cols).to_f32() * 100.0, PILL) / 100.0, v.spring("line-$name-$id", (k / rest.cols).to_f32() * 100.0, PILL) / 100.0).offset(q.off * room.w, -top)
+        let line = v.spring("line-$name-$id", (k / rest.cols).to_f32() * 100.0, PILL) / 100.0
+        let place = l.at(v.spring("col-$name-$id", (k % rest.cols).to_f32() * 100.0, PILL) / 100.0, line).offset(q.off * room.w, -top)
         // Not those that pass by under a pointer that stands still.
         let hot = s.grid.on && o > 0.9 && q.off == 0.0 && v.hover_within(v.id_at(name, id))
         let grown = ui.clamp01(v.spring("$name-$id", if hot { 100.0 } else { 0.0 }, QUICK) / 100.0)
@@ -256,25 +257,39 @@ priv fn grid_space(s: St, mut v: ui.View<Msg>, pal: Pal, q: Shelf, h: Halves, ro
         let g = f * (1.0 - o)
         let t = Tile {
             id, r: blend(from, page, g), page, wide: place.w, g, e: 1.0 - (1.0 - come_in(o, if k > first { k - first } else { 0 })) * (1.0 - f)
-            on, name: smooth(0.8, 1.0, o), live: s.grid.on, hot, grown: grown * (1.0 - ui.clamp01(g))
+            on, name: smooth(0.8, 1.0, o), live: s.grid.on, hot, grown: grown * (1.0 - ui.clamp01(g)), wraps: (line - (k / rest.cols).to_f32()).abs() > 0.004
         }
         if id == picked { ring = .Some(t) }
         // What nobody can see is left out, but not what was seen a moment ago: it would fade where it was.
         if t.r.bottom() + TILE_NAME < -room.h || t.r.y > room.h * 2.0 { continue }
         all.push(t)
     }
-    // What is or was a page is above the others, and the one that has the keyboard above all. The "+" can be seen through, so
-    // it passes below them.
-    for pass in 0..5u64 {
+    // The half of a split that has the keyboard has its ring as a page. On the way the two are one, or if they are apart one
+    // goes before the other comes.
+    let mark: Option<Tile> = if ring is .Some(t) { .Some(ringed(mut v, t, l, rest, sp, ids, picked, room, q.off, top)) } else { .None }
+    let (seen, lead) = (smooth(0.6, 0.8, o) * ui.clamp01(1.0 - q.off.abs() * 2.0), 0.0f32)
+    if here && sp.beside != 0 && mark is .Some(m) {
         for t in all {
-            let level: u64 = if t.id == 0 { 0 } else if t.on && t.id == s.focused() { 4 } else if t.on { 3 } else if t.g > 0.0 { 2 } else { 1 }
-            if level != pass { continue }
-            one_tile(s, mut v, pal, t, if t.id == 0 && !here { "more" } else { "tile" }, h.of(s, t.id), room, still)
+            if !t.on || t.id != s.focused() { continue }
+            let apart = ui.clamp01(gap_between(m.r, t.r) * 0.5)
+            lead = h.of(s, t.id).ring * smooth(0.1 * apart, 0.2, t.g)
+            seen *= 1.0 - apart * smooth(0.0, 0.1, t.g)
         }
-        if pass == 1 && ring is .Some(t) && !t.on { grid_ring(mut v, pal, t, l, rest, sp, ids, picked, room, q.off, top, o) }
     }
-    if ring is .Some(t) && t.on { grid_ring(mut v, pal, t, l, rest, sp, ids, picked, room, q.off, top, o) }
+    // What is or was a page is above the others, and the one that has the keyboard above all. A tile that changes its line
+    // slips under the lines, and below it is the "+", which can be seen through.
+    for pass in 0..6u64 {
+        for t in all {
+            if t.level(s) != pass { continue }
+            one_tile(s, mut v, pal, t, if t.id == 0 && !here { "more" } else { "tile" }, h.of(s, t.id), room, still)
+            if pass == 5 && lead > 0.004 { ring_at(mut v, pal, "lead", t, room, lead) }
+        }
+        // It lies on all that are at their place, and goes along with one that isn't.
+        if mark is .Some(t) && seen > 0.004 && pass == (if t.on { 5 } else if t.wraps { t.level(s) } else { 2 }) { ring_at(mut v, pal, "ring", t, room, seen) }
+    }
 }
+
+priv fn Tile.level(t: Tile, s: St) -> u64 { if t.on { if t.id == s.focused() { 5 } else { 4 } } else if t.g > 0.0 { 3 } else if t.id == 0 { 0 } else if t.wraps { 1 } else { 2 } }
 
 priv fn one_tile(s: St, mut v: ui.View<Msg>, pal: Pal, t: Tile, key: str, to: Half, room: ui.Rect, still: bool) {
     let cut = cut_off(room, t.g)
@@ -287,20 +302,17 @@ priv fn one_tile(s: St, mut v: ui.View<Msg>, pal: Pal, t: Tile, key: str, to: Ha
             if s.find(t.id) is .Some(i) { tile(s, mut v, pal, s.tabs[i], t, r, to, room) } else { plus_tile(mut v, pal, t, r) }
         }
     }
-    // The half of a split that has the keyboard has its ring as a page, and on the way the other one takes over.
-    let lead = if t.on && t.id == to.id { to.ring * smooth(0.0, 0.2, t.g) } else { 0.0 }
-    if lead > 0.004 { ring_at(mut v, pal, "lead", t, room, lead) }
 }
 
-/// The ring goes from tile to tile, and along with one that flies.
-priv fn grid_ring(mut v: ui.View<Msg>, pal: Pal, t: Tile, l: Lay, rest: Lay, sp: Space, ids: Vec<u64>, picked: u64, room: ui.Rect, off: f32, top: f32, o: f32) {
+priv fn gap_between(a: ui.Rect, b: ui.Rect) -> f32 { std.f32.max(std.f32.max((a.x - b.x).abs(), (a.y - b.y).abs()), std.f32.max((a.w - b.w).abs(), (a.h - b.h).abs())) }
+
+/// Where the ring is, for the picked tile `t`. It goes from tile to tile, and along with one that flies.
+priv fn ringed(mut v: ui.View<Msg>, t: Tile, l: Lay, rest: Lay, sp: Space, ids: Vec<u64>, picked: u64, room: ui.Rect, off: f32, top: f32) -> Tile {
     let key = sp.key()
     let k = ids.find_index({ x => x == picked }) ?? 0
     let at = l.at(v.spring("ring-col-$key", (k % rest.cols).to_f32() * 100.0, PILL) / 100.0, v.spring("ring-line-$key", (k / rest.cols).to_f32() * 100.0, PILL) / 100.0).offset(off * room.w, -top)
     let grown = v.spring("ring-grown-$key", t.grown * 100.0, QUICK) / 100.0
-    let a = smooth(0.6, 0.8, o) * ui.clamp01(1.0 - off.abs() * 2.0)
-    if a <= 0.004 { return }
-    ring_at(mut v, pal, "ring", Tile { r: blend(at, t.page, t.g), grown, ..t }, room, a)
+    Tile { r: blend(at, t.page, t.g), grown, ..t }
 }
 
 priv fn ring_at(mut v: ui.View<Msg>, pal: Pal, key: str, t: Tile, room: ui.Rect, a: f32) {
@@ -338,7 +350,7 @@ priv fn tile(s: St, mut v: ui.View<Msg>, pal: Pal, t: Tab, q: Tile, r: ui.Rect, 
     let note = if t.ask.open { 15.0 } else { 0.0 }
     let w = std.f32.ceil(std.f32.min(v.measure_text(t.name(), face) * 1.03 + 1.0, std.f32.max(q.wide - 21.0 - note, 1.0)))
     v.row("name", tile_foot(mut v, r, 21.0 + w + note, q.name)) { mut v =>
-        badge(mut v, "b", t, 14.0, pal)
+        tile_badge(mut v, t, 14.0, pal)
         v.text_box("t", t.name(), fixed(w), .Hug, v.style(text_style(12.5, FACE_MED, if q.on { pal.ink } else { pal.soft })))
         if t.ask.open { ask_dot(mut v, pal) }
     }
@@ -354,19 +366,20 @@ priv fn tile_foot(mut v: ui.View<Msg>, r: ui.Rect, w: f32, a: f32) -> ui.Box {
 /// The page as it was drawn last, from its top, which grows with the tile into what the page's card has. Without a picture its
 /// icon, and with an error a sign.
 priv fn tile_page(s: St, mut v: ui.View<Msg>, pal: Pal, t: Tab, q: Tile, to: Half, room: ui.Rect) {
-    let seen = v.spring("seen", if t.img.is_none() { 0.0 } else { 100.0 }, GLIDE) / 100.0
+    let there = !t.failed() && !t.img.is_none()
+    let seen = ui.clamp01(v.spring("seen", if t.img.is_none() { 0.0 } else { 100.0 }, GLIDE) / 100.0)
+    // What stands for the page stays whole until the page is there, or the dark would show through the two. Then it goes unseen.
+    let under = 1.0 - ui.clamp01(v.spring("under", if there && seen >= 1.0 { 100.0 } else { 0.0 }, QUICK) / 100.0)
+    // It gives way to what its card has then, and hardly meets it on the way.
+    let gone = smooth(0.2, 0.55, q.g)
+    if under > 0.004 { tile_stand_in(mut v, pal, t, q.r.w, under, gone, there) }
     let k = q.r.w / to.w
-    if !t.failed() && !t.img.is_none() {
-        v.rect("ground", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(paper(t)), opacity: ui.clamp01(seen) }) })
+    if there {
+        v.rect("ground", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(paper(t)), opacity: seen }) })
         let own = t.iw / s.win.scale
         let w = mix(q.wide, own, q.g)
         k = w / own
-        shifted(mut v, "page", w, t.lean(to.w, s.win.scale) * q.g) { mut v => v.image_styled("pic", ui.Size { w, h: w * t.ih / t.iw }, t.img, v.style(ui.Style { opacity: ui.clamp01(seen) })) }
-    }
-    // What stands for a page that has no picture gives way to what its card has then, and hardly meets it on the way.
-    let small = 1.0 - smooth(0.2, 0.55, q.g)
-    if (t.failed() || t.img.is_none() || seen < 1.0) && small > 0.004 {
-        v.stack("small", ui.Box { h: .Fill, style: v.style(ui.Style { opacity: small * (if t.failed() { 1.0 } else { ui.clamp01(1.0 - seen) }) }) }) { mut v => tile_stand_in(mut v, pal, t, q.r.w) }
+        shifted(mut v, "page", w, t.lean(to.w, s.win.scale) * q.g) { mut v => v.image_styled("pic", ui.Size { w, h: w * t.ih / t.iw }, t.img, v.style(ui.Style { opacity: seen })) }
     }
     // What lies on the picture is as large as that, and only there when it is nearly a page.
     let marks = smooth(0.5, 1.0, q.g)
@@ -377,16 +390,43 @@ priv fn tile_page(s: St, mut v: ui.View<Msg>, pal: Pal, t: Tab, q: Tile, to: Hal
     if q.on && to.id == t.id && to.asks > 0.01 { ask_veil(mut v, pal, to.asks) }
 }
 
-priv fn tile_stand_in(mut v: ui.View<Msg>, pal: Pal, t: Tab, w: f32) {
-    if !t.failed() && t.thumb_w > 0.0 && !t.thumb.is_none() {
+/// `under`: how far it is needed. `gone`: how far a page's card has taken over, and `there`: the page has its picture.
+priv fn tile_stand_in(mut v: ui.View<Msg>, pal: Pal, t: Tab, w: f32, under: f32, gone: f32, there: bool) {
+    let small = !t.failed() && t.thumb_w > 0.0 && !t.thumb.is_none()
+    // It may come later than the large one.
+    let thumb = ui.clamp01(v.spring("thumb", if small { 100.0 } else { 0.0 }, GLIDE) / 100.0)
+    let face = under * (1.0 - gone) * (1.0 - thumb)
+    if face > 0.004 {
+        v.row("face", ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { opacity: face }) }) { mut v => v.decorative(); tile_badge(mut v, t, 40.0, pal) }
+    }
+    // As soon as the large picture comes over it, the small one goes no further, but back from where it is.
+    let left = ui.clamp01(v.spring("left", if there { 0.0 } else { gone * 100.0 }, if there { QUICK } else { AT_ONCE }) / 100.0)
+    let a = under * thumb * (1.0 - left)
+    if !small || a <= 0.004 { return }
+    v.stack("small", ui.Box { h: .Fill, style: v.style(ui.Style { opacity: a }) }) { mut v =>
         // A page that hasn't said anything yet has no background of its own.
         if t.began { v.rect("ground", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(t.bg, 1.0)) }) }) }
         v.image("pic", ui.Size { w, h: w * t.thumb_h / t.thumb_w }, t.thumb)
-        return
     }
-    v.row("face", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-        v.decorative()
-        if t.failed() { icon(mut v, "i", .Warn, 40.0, pal.accent, 1.1) } else { badge(mut v, "b", t, 40.0, pal) }
+}
+
+/// The badge of a tab, or the sign that it failed when it is large. One fades into the other and is still in the tree
+/// meanwhile: what leaves a tile in the frame in which that is picked would stay behind.
+priv fn tile_badge(mut v: ui.View<Msg>, t: Tab, size: f32, pal: Pal) {
+    let is: u64 = if t.failed() && size > 20.0 { 3 } else if t.loading && t.live { 2 } else if !t.icon.is_none() { 1 } else { 0 }
+    v.stack("b", ui.Box { w: fixed(size), h: fixed(size) }) { mut v =>
+        for k in 0..4u64 {
+            let a = ui.clamp01(v.spring("b$k", if is == k { 100.0 } else { 0.0 }, QUICK) / 100.0)
+            if a <= 0.004 || k == 1 && t.icon.is_none() { continue }
+            v.stack_ix(k, ui.Box { h: .Fill, style: v.style(ui.Style { opacity: a }) }) { mut v =>
+                match k {
+                    0 => monogram(mut v, "b", t.name(), if t.url == "" { "" } else { host_of(t.url) }, size, pal)
+                    1 => badge(mut v, "b", Tab { loading: false, ..t.clone() }, size, pal)
+                    2 => spinner(mut v, "b", size, pal.accent)
+                    _ => icon(mut v, "b", .Warn, size, pal.accent, 1.1)
+                }
+            }
+        }
     }
 }
 

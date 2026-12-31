@@ -663,10 +663,10 @@ test "on a Mac the sidebar's things stand beside the window's own buttons" {
     assert there.plus == here.plus.offset(0.0, -7.0) && there.count == here.count.offset(0.0, -7.0)
 }
 
-/// How many things can be seen that have left the tree and still fade where they were.
-priv fn Desk.ghosts(d: Desk) -> u64 {
+/// How many things can be seen that have left the tree and still fade where they were, from `x` on.
+priv fn Desk.ghosts(d: Desk, x: f32 = -1000.0) -> u64 {
     let n: u64 = 0
-    for i in d.scene.slab.shown.exiting_from.to_u64()..d.scene.slab.shown.id.len() { if d.scene.slab.shown.alpha[i] > 0.004 { n += 1 } }
+    for i in d.scene.slab.shown.exiting_from.to_u64()..d.scene.slab.shown.id.len() { if d.scene.slab.shown.alpha[i] > 0.004 && d.scene.slab.shown.presented[i].x >= x { n += 1 } }
     n
 }
 
@@ -680,12 +680,12 @@ priv fn Desk.hear(mut d: Desk, mut s: St, ms: u64) {
     let _ = d.scene.step_with(s, mut d.shell, ui.OutlineText {}, draw)
 }
 
-/// Lets a second go by in such frames and returns the most ghosts there were in one of them.
-priv fn Desk.haunted(mut d: Desk, mut s: St, ms: u64) -> u64 {
-    let most = d.ghosts()
+/// Lets a second go by in such frames and returns the most ghosts there were in one of them, from `x` on.
+priv fn Desk.haunted(mut d: Desk, mut s: St, ms: u64, x: f32 = -1000.0) -> u64 {
+    let most = d.ghosts(x)
     for _i in 0..1000 / ms + 1 {
         d.hear(mut s, ms)
-        most = std.num.max<u64>(most, d.ghosts())
+        most = std.num.max<u64>(most, d.ghosts(x))
     }
     most
 }
@@ -1250,13 +1250,14 @@ test "it comes to rest" {
     d.tell(mut s, .Grid)
     assert s.blink_due() == 0
     d.tick(mut s, 2000)
-    d.tick(mut s, 16)
+    // One thing that moves may follow another.
+    for _i in 0..2u64 { d.tick(mut s, 16) }
     assert !d.scene.wants_frame()
     d.tell(mut s, .GridShut)
     assert s.blink_due() != 0
     s.tabs[i].caret = .None
     d.tick(mut s, 2000)
-    d.tick(mut s, 16)
+    for _i in 0..2u64 { d.tick(mut s, 16) }
     assert !d.scene.wants_frame()
 }
 
@@ -1295,4 +1296,118 @@ test "a page that failed flies with its button where that was" {
     d.tell(mut s, .Grid)
     let flying = d.scene.rect_of(grid_tile(rows[2]).child("marks").child("trouble").child("again")) ?? ui.Rect.zero()
     assert real.w > 0.0 && off_by(real, flying) < 0.5
+}
+
+test "a sleeping tab that is picked leaves nothing behind when its icon comes" {
+    // What it has while it sleeps: a letter, an icon, or the sign that it failed.
+    for has in 0..3u64 {
+        for ms in [16u64, 60, 150] {
+            let (s, d, rows) = five()
+            // Not in the sidebar, where a letter fades into what comes.
+            let x = s.area().x
+            let slot = ui.ExternalSlot.new(1)
+            let i = s.find(rows[4]) ?? 0
+            s.tabs[i].live = false
+            if has == 1 && slot is .Some(n) { s.tabs[i].icon = ui.ImageId.external(n) }
+            if has == 2 { s.tabs[i].error = "no" }
+            d.tell(mut s, .Grid)
+            d.tick(mut s, 2000)
+            d.tell(mut s, .Pick { id: rows[4] })
+            assert s.tabs[i].loading && d.ghosts(x) == 0
+            d.hear(mut s, ms)
+            d.hear(mut s, ms)
+            assert d.ghosts(x) == 0
+            if slot is .Some(n) { s.tabs[i].icon = ui.ImageId.external(n) }
+            s.tabs[i].loading = false
+            assert d.haunted(mut s, ms, x) == 0
+            assert d.scene.rect_of(grid_key()) is .None
+        }
+    }
+}
+
+/// How early a thing is drawn.
+priv fn Desk.nth(d: Desk, id: ui.Id) -> u64 { d.scene.slab.shown.id.find_index({ x => x == id }) ?? 0 }
+
+test "a tile that changes its line passes below the others" {
+    let (s, d, rows) = five()
+    d.tell(mut s, .Grid)
+    d.tick(mut s, 2000)
+    d.tell(mut s, .Close { id: rows[0] })
+    let between: u64 = 0
+    for _i in 0..90u64 {
+        d.tick(mut s, 16)
+        // The fourth goes from the start of the second line to the end of the first.
+        let y = d.tile(rows[3]).y - cell_of(s, 2).y
+        if y < 2.0 { continue }
+        between += 1
+        let at = d.nth(grid_tile(rows[3]))
+        assert d.nth(grid_tile(0)) < at
+        for k in [1u64, 2, 4] { assert at < d.nth(grid_tile(rows[k])) }
+    }
+    assert between > 5
+}
+
+test "there are never two rings at different places" {
+    // After so many frames all tabs is there, or still on its way; and so many go by from the last key to the pick.
+    for early in [6u64, 12, 20, 120] {
+        for gap in [0u64, 2, 6, 14] {
+            for to in [3u64, 4] {
+                let (s, d, rows) = five()
+                d.tell(mut s, .Split { id: rows[3] })
+                d.tell(mut s, .Pick { id: rows[2] })
+                d.tick(mut s, 2000)
+                d.tell(mut s, .Grid)
+                for _i in 0..early { assert !d.two_rings(s); d.tick(mut s, 16) }
+                for _k in 2..to { d.tell(mut s, .GridStep { dx: 1, dy: 0 }) }
+                for _i in 0..gap { assert !d.two_rings(s); d.tick(mut s, 16) }
+                d.tell(mut s, .GridGo)
+                assert s.focused() == rows[to]
+                let one: u64 = 0
+                while d.scene.rect_of(grid_key()) is .Some(_) {
+                    assert !d.two_rings(s)
+                    one += 1
+                    assert one < 90
+                    d.tick(mut s, 16)
+                }
+            }
+        }
+    }
+}
+/// Whether two rings can be seen that aren't at the same place.
+priv fn Desk.two_rings(d: Desk, s: St) -> bool {
+    let all: Vec<ui.Rect> = []
+    if d.scene.rect_of(grid_key().child("ring").index(0).child("clip").child("at")) is .Some(r) { all.push(r) }
+    for t in s.tabs { if d.scene.rect_of(grid_key().child("lead").index(t.id).child("clip").child("at")) is .Some(r) { all.push(r) } }
+    for a in all { if off_by(a, all[0]) > 2.5 { return true } }
+    false
+}
+
+test "the dark never shows through a page whose picture comes on the way" {
+    let assert .Some(n) = ui.ExternalSlot.new(1)
+    for wait in [0u64, 2, 4, 6, 9] {
+        let (s, d, rows) = five()
+        let i = s.find(rows[4]) ?? 0
+        s.tabs[i].began = true
+        s.tabs[i].thumb = ui.ImageId.external(n)
+        s.tabs[i].thumb_w = 480.0
+        s.tabs[i].thumb_h = 300.0
+        d.tell(mut s, .Grid)
+        d.tick(mut s, 2000)
+        d.tell(mut s, .Pick { id: rows[4] })
+        for _i in 0..wait { d.tick(mut s, 16) }
+        s.tabs[i].img = ui.ImageId.external(n)
+        s.tabs[i].iw = 948.0
+        s.tabs[i].ih = 784.0
+        let last: f32 = 0.0
+        let at = grid_tile(rows[4])
+        for _i in 0..90u64 {
+            d.tick(mut s, 16)
+            if d.scene.rect_of(at) is .None { break }
+            // How much of the light there is, of the small picture and of the large one's ground over it.
+            let whole = 1.0 - (1.0 - d.air(at.child("small"))) * (1.0 - d.air(at.child("ground")))
+            assert whole > last - 0.01
+            last = whole
+        }
+        assert last > 0.9
+    }
 }
