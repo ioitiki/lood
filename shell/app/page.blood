@@ -4,11 +4,12 @@ namespace lood
 const ROUND: f32 = 12.0
 
 /// One page, or two side by side. `x` is where the first starts; both slide when the sidebar or the
-/// split changes, over pictures that already have their final size.
+/// split changes, over pictures that already have their final size. The upper edge is the quicker one: the page is out of
+/// the way of what flies into the pill.
 fn area(s: St, mut v: ui.View<Msg>, pal: Pal, x: f32) {
     let sp = s.spaces[s.space]
     let split = v.spring("split", if sp.beside != 0 { 100.0 } else { 0.0 }, GLIDE) / 100.0
-    let top = v.spring("top", s.card_top(), GLIDE)
+    let top = v.spring("top", s.card_top(), CLEAR)
     v.stack("area", ui.Box.fill()) { mut v =>
         let full = std.f32.max(s.win.w - x - PAD, 80.0)
         let left = left_share(full, sp.share)
@@ -86,19 +87,19 @@ priv fn card(s: St, mut v: ui.View<Msg>, pal: Pal, key: str, part: Part, id: u64
             // Where a page goes and none comes there is the start page, and one of the two is gone before the other is
             // written in its place.
             let go = if main { v.spring("go", if at is .Some(_) { 100.0 } else { 0.0 }, GLIDE) / 100.0 } else { 1.0 }
-            if at is .Some(i) { sheet(s, mut v, pal, s.tabs[i], w, ui.clamp01(go * 2.0 - 1.0), main || part == .Beside) }
-            else if part == .Parted && s.parted is .Some(t) { sheet(s, mut v, pal, t, w, 1.0, false) }
+            if at is .Some(i) { sheet(s, mut v, pal, s.tabs[i], w, top, ui.clamp01(go * 2.0 - 1.0), main || part == .Beside) }
+            else if part == .Parted && s.parted is .Some(t) { sheet(s, mut v, pal, t, w, top, 1.0, false) }
             if main {
                 let p = v.spring("space-${s.counted}", s.space.to_f32() * 100.0, GLIDE) / 100.0
                 for k in 0..s.spaces.len() {
                     let off = k.to_f32() - p
                     let a = 1.0 - std.f32.max(go * 5.0, off.abs() * 2.0)
-                    if a > 0.004 { start(s, mut v, pal, w, k, off, ui.clamp01(a)) }
+                    if a > 0.004 { start(s, mut v, pal, w, top, k, off, ui.clamp01(a)) }
                 }
             }
             let awaited = match at { .Some(i) => s.tabs[i].awaited(), .None => main }
             let ink = ui.clamp01(v.spring("ink", if awaited { 100.0 } else { 0.0 }, if awaited { GLIDE } else { QUICK }) / 100.0)
-            if ink > 0.01 { pen(s, mut v, ink) }
+            if ink > 0.01 { pen(s, mut v, top, ink) }
             find_over(s, mut v, pal, at, w, s.finds[if key == "two" { 1 } else { 0 }])
             ask_over(s, mut v, pal, at, if part == .Parted { s.parted } else { .None }, w)
         }
@@ -110,15 +111,15 @@ priv fn card(s: St, mut v: ui.View<Msg>, pal: Pal, key: str, part: Part, id: u64
     }
 }
 
-/// Where the mark stands in a card. The same place on the start page and while a page is awaited, so
+/// Where the mark stands in a card that begins at `top`. The same place on the start page and while a page is awaited, so
 /// that it stays put from one to the other and only the rest changes.
-priv fn mark_top(s: St) -> f32 { std.f32.max((s.win.h - s.card_top() - PAD) * 0.5 - 175.0, 16.0) }
-priv fn below_mark(s: St) -> ui.Insets { ui.Insets { left: 0.0, top: mark_top(s) + MARK + 10.0, right: 0.0, bottom: 0.0 } }
+priv fn mark_top(s: St, top: f32) -> f32 { std.f32.max((s.win.h - top - PAD) * 0.5 - 175.0, 16.0) }
+priv fn below_mark(s: St, top: f32) -> ui.Insets { ui.Insets { left: 0.0, top: mark_top(s, top) + MARK + 10.0, right: 0.0, bottom: 0.0 } }
 
 /// The mark has a layer of its own: a picture in something that fades away would be gone at once.
-priv fn pen(s: St, mut v: ui.View<Msg>, a: f32) {
+priv fn pen(s: St, mut v: ui.View<Msg>, top: f32, a: f32) {
     let st = v.style(ui.Style { opacity: a })
-    v.col("pen", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top: mark_top(s), right: 0.0, bottom: 0.0 }, style: st }) { mut v =>
+    v.col("pen", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top: mark_top(s, top), right: 0.0, bottom: 0.0 }, style: st }) { mut v =>
         v.decorative()
         mark(s, mut v, "mark")
     }
@@ -131,7 +132,7 @@ priv fn bare(t: Tab) -> bool { t.img.is_none() || t.error != "" }
 
 /// A page's picture and what the window draws over it. `a`: how far the start page has made room for it.
 /// `fades`: another may take its place. One that is pushed out would fade over what pushes it.
-priv fn sheet(s: St, mut v: ui.View<Msg>, pal: Pal, t: Tab, w: f32, a: f32, fades: bool) {
+priv fn sheet(s: St, mut v: ui.View<Msg>, pal: Pal, t: Tab, w: f32, top: f32, a: f32, fades: bool) {
     let h = s.win.h - s.card_top() - PAD
     let turn = v.style(ui.Style { fade_enter: true, fade_exit: fades })
     v.stack_ix(t.id, ui.Box { h: .Fill, style: turn }) { mut v =>
@@ -147,7 +148,7 @@ priv fn sheet(s: St, mut v: ui.View<Msg>, pal: Pal, t: Tab, w: f32, a: f32, fade
             shifted(mut v, "at", size.w, off) { mut v => v.image_styled("pic", size, t.img, v.style(ui.Style { opacity: pic })) }
         }
         let wait = std.f32.min(1.0 - seen * 3.0, still)
-        if wait > 0.004 { waiting(s, mut v, pal, t, ui.clamp01(wait)) }
+        if wait > 0.004 { waiting(s, mut v, pal, t, top, ui.clamp01(wait)) }
         if t.caret is .Some(c) && t.id == s.focused() { caret(s, mut v, c, t, off) }
         scroll_mark(s, mut v, t, h)
         if fail > 0.502 { trouble(mut v, pal, t, failed, ui.clamp01(fail * 2.0 - 1.0)) }
@@ -175,9 +176,9 @@ priv fn pulse(mut v: ui.View<Msg>, pal: Pal, w: f32, a: f32) {
 }
 
 /// Before the first picture: under the mark, where it is going.
-priv fn waiting(s: St, mut v: ui.View<Msg>, pal: Pal, t: Tab, a: f32) {
+priv fn waiting(s: St, mut v: ui.View<Msg>, pal: Pal, t: Tab, top: f32, a: f32) {
     let st = v.style(ui.Style { opacity: a })
-    v.col("waiting", ui.Box { h: .Fill, align: .Center, pad: below_mark(s), style: st }) { mut v =>
+    v.col("waiting", ui.Box { h: .Fill, align: .Center, pad: below_mark(s, top), style: st }) { mut v =>
         v.decorative()
         v.spacer("a", .Fill, fixed(8.0))
         word(mut v, "host", host_of(t.url), 13.0, FACE_MED, pal.soft)
@@ -256,8 +257,8 @@ priv fn trouble(mut v: ui.View<Msg>, pal: Pal, t: Tab, failed: bool, a: f32) {
 
 /// A space without an open tab: a place to start from. It passes to the side as the space does in the sidebar, `off` of
 /// the way.
-priv fn start(s: St, mut v: ui.View<Msg>, pal: Pal, w: f32, k: u64, off: f32, a: f32) {
-    let pad = ui.Insets { left: std.f32.max(off, 0.0) * 160.0, right: std.f32.max(-off, 0.0) * 160.0, ..below_mark(s) }
+priv fn start(s: St, mut v: ui.View<Msg>, pal: Pal, w: f32, top: f32, k: u64, off: f32, a: f32) {
+    let pad = ui.Insets { left: std.f32.max(off, 0.0) * 160.0, right: std.f32.max(-off, 0.0) * 160.0, ..below_mark(s, top) }
     v.col_at("start", s.spaces[k].key(), ui.Box { h: .Fill, align: .Center, gap: 10.0, pad, style: v.style(ui.Style { opacity: a }) }) { mut v =>
         word(mut v, "name", s.spaces[k].name, 34.0, FACE_BIG, pal.ink)
         v.spacer("a", .Fill, fixed(8.0))
@@ -276,7 +277,8 @@ priv fn start(s: St, mut v: ui.View<Msg>, pal: Pal, w: f32, k: u64, off: f32, a:
             }
         }
         v.spacer("b", .Fill, fixed(14.0))
-        dials(s, mut v, pal, wide, s.pin_ids(s.spaces[k].id), s.win.h - s.card_top() - PAD - pad.top - DIALS_AT)
+        // As many as there is room for once the card has come to rest, or a row could come and go on the way.
+        dials(s, mut v, pal, wide, s.pin_ids(s.spaces[k].id), s.win.h - s.card_top() - PAD - below_mark(s, s.card_top()).top - DIALS_AT)
     }
 }
 

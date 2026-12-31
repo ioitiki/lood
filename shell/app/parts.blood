@@ -4,9 +4,9 @@ namespace lood
 fn fixed(pt: f32) -> ui.Sizing { .Fixed { pt } }
 
 /// Lay `body`, `w` wide, `dx` right of where it would be; negative goes left. A child wider than its
-/// row hangs over the row's start when the row aligns to its end.
-fn shifted<Msg>(mut v: ui.View<Msg>, key: str, w: f32, dx: f32, body: (mut ui.View<Msg>) -> ()) {
-    v.col(key, ui.Box { w: fixed(std.f32.max(w + dx, 0.0)), h: .Fill, align: .End }) { mut v =>
+/// row hangs over the row's start when the row aligns to its end. `a`: how far it can be seen.
+fn shifted<Msg>(mut v: ui.View<Msg>, key: str, w: f32, dx: f32, body: (mut ui.View<Msg>) -> (), a: f32 = 1.0) {
+    v.col(key, ui.Box { w: fixed(std.f32.max(w + dx, 0.0)), h: .Fill, align: .End, style: v.style(ui.Style { opacity: ui.clamp01(a) }) }) { mut v =>
         v.col("body", ui.Box { w: fixed(w), h: .Fill }) { mut v => body(mut v) }
     }
 }
@@ -49,13 +49,14 @@ fn tool<Msg>(mut v: ui.View<Msg>, key: str, name: str, ico: Ico, size: f32, pal:
     }
 }
 
-/// The same in whatever it is to fill.
+/// A button that shows nothing of itself until the pointer is on it.
+fn bare_button(radius: f32, hover: ui.Color, pressed: ui.Color) -> ui.Style {
+    ui.Style { font: font(0.0, 0), radius, pad: ui.Insets.zero(), bg: .Some(ui.Color.clear()), hover_bg: .Some(hover), pressed_bg: .Some(pressed) }
+}
+
+/// A button with an icon in whatever it is to fill.
 fn tool_in<Msg>(mut v: ui.View<Msg>, name: str, ico: Ico, radius: f32, glyph: f32, pal: Pal, ink: ui.Color, move msg: Msg) {
-    let st = v.style(ui.Style {
-        font: font(0.0, 0), radius, pad: ui.Insets.zero()
-        bg: .Some(ui.Color.clear()), hover_bg: .Some(pal.hover), pressed_bg: .Some(pal.lit)
-    })
-    v.button_box("hit", name, .Fill, .Fill, st, move msg)
+    v.button_box("hit", name, .Fill, .Fill, v.style(bare_button(radius, pal.hover, pal.lit)), move msg)
     v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
         v.decorative()
         icon(mut v, "i", ico, glyph, ink)

@@ -2,20 +2,45 @@
 namespace lood
 
 /// The room for the window's own buttons on a Mac.
-priv const LIGHTS_W: f32 = 66.0
+const LIGHTS_W: f32 = 66.0
 
-/// `w` wide. The same thing whether it stands beside the page or looks in over it.
-fn side(s: St, mut v: ui.View<Msg>, pal: Pal, w: f32, shelves: Vec<Shelf>, tides: [Wash; 2]) {
-    v.col("tools", ui.Box { pad: ui.Insets { left: 8.0, top: side_pad(), right: 8.0, bottom: 0.0 }, gap: 8.0 }) { mut v =>
-        tools(s, mut v, pal)
-        address(s, mut v, pal, tides)
+/// Where the sidebar has what the pill has too, in the window. "+" and the counter have the size they have in the pill.
+pub struct Nest { side: ui.Rect, back: ui.Rect, ahead: ui.Rect, again: ui.Rect, address: ui.Rect, plus: ui.Rect, count: ui.Rect }
+
+/// In a sidebar `w` wide whose pins end at `low`.
+fn nest(w: f32, low: f32, mac: bool) -> Nest {
+    let y = side_pad(mac)
+    let tool = ui.Rect.new(w - 8.0 - TOOL, y, TOOL, TOOL)
+    let head = shelf_y(mac) + low
+    Nest {
+        // The window's own buttons are at the left on a Mac.
+        side: ui.Rect { x: 8.0 + (if mac { LIGHTS_W } else { 0.0 }), ..tool }
+        back: tool.offset((TOOL + 2.0) * -2.0, 0.0), ahead: tool.offset(-TOOL - 2.0, 0.0), again: tool
+        address: ui.Rect.new(8.0, y + TOOL + 8.0, w - 16.0, FIELD_H)
+        plus: ui.Rect.new(8.0 + ICON_X + ICON * 0.5 - 13.0, head + NAME_H + ROW_H * 0.5 - 12.0, 26.0, 24.0)
+        count: ui.Rect.new(w - 8.0 - NAME_END - COUNT_W, head + (NAME_H - COUNT_H) * 0.5, COUNT_W, COUNT_H)
     }
-    v.spacer("air", .Fill, fixed(8.0))
+}
+
+/// `w` wide. The same thing whether it stands beside the page or looks in over it. `out`: what flies between it and the
+/// pill is drawn by the pill now, and only has its place here.
+fn side(s: St, mut v: ui.View<Msg>, pal: Pal, w: f32, shelves: Vec<Shelf>, tides: [Wash; 2], out: bool) {
+    let n = nest(w, 0.0, on_mac())
+    v.stack("tools", ui.Box { h: fixed(shelf_y()), style: v.style(ui.Style { opacity: if out { 0.0 } else { 1.0 } }) }) { mut v =>
+        tools(s, mut v, pal, n, 0.0)
+        placed(mut v, "address", n.address) { mut v =>
+            let body = v.style(ui.Style { radius: 10.0, clip_children: true, bg: .Some(pal.well) })
+            v.stack("well", ui.Box { h: .Fill, style: body }) { mut v =>
+                tide_in(mut v, pal, tides, n.address.w)
+                address(s, mut v, pal, 0.0)
+            }
+        }
+    }
     let clip = v.style(ui.Style { clip_children: true })
     v.stack("deck", ui.Box { h: .Fill, style: clip }) { mut v =>
         for h in shelves {
             v.stack_at("space", s.spaces[h.at].key(), ui.Box { h: .Fill }) { mut v =>
-                shifted(mut v, "slide", w, h.off * w) { mut v => v.stack("shelf", ui.Box { h: .Fill }) { mut v => shelf(s, mut v, pal, h, w) } }
+                shifted(mut v, "slide", w, h.off * w) { mut v => v.stack("shelf", ui.Box { h: .Fill }) { mut v => shelf(s, mut v, pal, h, w, out) } }
             }
         }
     }
@@ -25,19 +50,23 @@ fn side(s: St, mut v: ui.View<Msg>, pal: Pal, w: f32, shelves: Vec<Shelf>, tides
     foot(s, mut v, pal)
 }
 
-priv fn tools(s: St, mut v: ui.View<Msg>, pal: Pal) {
+/// The buttons of the page and of the sidebar itself. `p`: how far they are in the pill, where there is none for forward.
+fn tools(s: St, mut v: ui.View<Msg>, pal: Pal, n: Nest, p: f32) {
     let t = s.focused_ix()
     let back = match t { .Some(i) => s.tabs[i].can_back, .None => false }
     let forward = match t { .Some(i) => s.tabs[i].can_forward, .None => false }
     let busy = match t { .Some(i) => s.tabs[i].loading, .None => false }
-    // The window's own buttons are at the left on a Mac.
-    v.row("bar", ui.Box { align: .Center, gap: 2.0, pad: ui.Insets { left: if on_mac() { LIGHTS_W } else { 0.0 }, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-        tool(mut v, "side", "Hide sidebar", .Side, TOOL, pal, pal.soft, .Side)
-        v.space()
-        tool(mut v, "back", "Back", .Back, 30.0, pal, if back { pal.ink } else { dim(pal) }, .Back)
-        tool(mut v, "forward", "Forward", .Forward, 30.0, pal, if forward { pal.ink } else { dim(pal) }, .Forward)
-        tool(mut v, "again", if busy { "Stop" } else { "Reload" }, if busy { .Stop } else { .Reload }, 30.0, pal,
-            if t is .None { dim(pal) } else { pal.ink }, if busy { Msg.Stop } else { Msg.Reload })
+    let (radius, glyph) = (mix(TOOL * 0.28, 8.0, p), mix(TOOL * 0.56, 16.0, p))
+    placed(mut v, "side", n.side) { mut v => tool_in(mut v, if p > 0.5 { "Show sidebar" } else { "Hide sidebar" }, .Side, radius, glyph, pal, pal.soft, .Side) }
+    placed(mut v, "back", n.back) { mut v => tool_in(mut v, "Back", .Back, radius, glyph, pal, if back { pal.ink } else { dim(pal) }, .Back) }
+    let a = left_of(p)
+    if a > 0.004 {
+        v.col("ahead", ui.Box { style: v.style(ui.Style { opacity: a }), ..stand(n.ahead) }) { mut v =>
+            v.stack("at", ui.Box { w: fixed(n.ahead.w), h: fixed(n.ahead.h) }) { mut v => tool_in(mut v, "Forward", .Forward, radius, glyph, pal, if forward { pal.ink } else { dim(pal) }, .Forward) }
+        }
+    }
+    placed(mut v, "again", n.again) { mut v =>
+        tool_in(mut v, if busy { "Stop" } else { "Reload" }, if busy { .Stop } else { .Reload }, radius, glyph, pal, if t is .None { dim(pal) } else { pal.ink }, if busy { Msg.Stop } else { Msg.Reload })
     }
 }
 
@@ -76,43 +105,36 @@ fn tide_in(mut v: ui.View<Msg>, pal: Pal, tides: [Wash; 2], w: f32) {
     }
 }
 
-/// The address. A tide of the accent rises in it while the page loads.
-priv fn address(s: St, mut v: ui.View<Msg>, pal: Pal, tides: [Wash; 2]) {
-    let body = v.style(ui.Style { radius: 10.0, clip_children: true, bg: .Some(pal.well) })
-    v.stack("address", ui.Box { h: fixed(FIELD_H), style: body }) { mut v =>
-        let here = s.focused_ix()
-        tide_in(mut v, pal, tides, s.side_w - 16.0)
-        let st = v.style(ui.Style {
-            font: font(0.0, 0), radius: 10.0, pad: ui.Insets.zero()
-            bg: .Some(ui.Color.clear()), hover_bg: .Some(pal.well), pressed_bg: .Some(pal.hover)
-        })
-        v.button_box("hit", "Address", .Fill, .Fill, st, .BarOpen { edit: true })
-        v.row("face", ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets { left: 11.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
-            match here {
-                .Some(i) => {
-                    let t = s.tabs[i]
-                    icon(mut v, "lock", if t.secure { .Lock } else { .Globe }, 13.0, pal.soft)
-                    line(mut v, "host", host_of(t.url), 13.0, FACE_MED, pal.ink)
-                }
-                .None => {
-                    icon(mut v, "lens", .Search, 13.0, pal.soft)
-                    line(mut v, "hint", "Search or enter address", 13.0, FACE, pal.soft)
+/// The address without its ground: lock and host, or what to do where no tab is on show. `p`: how far it is in the pill.
+fn address(s: St, mut v: ui.View<Msg>, pal: Pal, p: f32) {
+    let st = v.style(bare_button(mix(10.0, 8.0, p), ui.Color.mix_srgb(pal.well, pal.hover, p), ui.Color.mix_srgb(pal.hover, pal.lit, p)))
+    v.button_box("hit", "Address", .Fill, .Fill, st, .BarOpen { edit: true })
+    v.row("face", ui.Box { h: .Fill, align: .Center, gap: mix(8.0, 5.5, p), pad: ui.Insets { left: mix(11.0, 6.5, p), top: 0.0, right: mix(10.0, 4.0, p), bottom: 0.0 } }) { mut v =>
+        v.decorative()
+        match s.focused_ix() {
+            .Some(i) => {
+                icon(mut v, "lock", if s.tabs[i].secure { .Lock } else { .Globe }, 13.0, pal.soft)
+                line(mut v, "host", host_of(s.tabs[i].url), 13.0, FACE_MED, pal.ink)
+            }
+            .None => {
+                icon(mut v, "lens", .Search, 13.0, pal.soft)
+                v.stack("hint", ui.Box {}) { mut v =>
+                    let long = left_of(p)
+                    if long > 0.004 { line(mut v, "long", "Search or enter address", 13.0, FACE, pal.soft.scale_alpha(long)) }
+                    if long < 0.996 { line(mut v, "short", "Search or address", 13.0, FACE, pal.soft.scale_alpha(1.0 - long)) }
                 }
             }
         }
     }
 }
 
-fn new_row(mut v: ui.View<Msg>, pal: Pal) {
+/// `a`: how far its "+" can be seen, which may be on its way to the pill.
+fn new_row(mut v: ui.View<Msg>, pal: Pal, a: f32) {
     v.stack("row", ui.Box { h: fixed(ROW_H) }) { mut v =>
-        let st = v.style(ui.Style {
-            font: font(0.0, 0), radius: 9.0, pad: ui.Insets.zero()
-            bg: .Some(ui.Color.clear()), hover_bg: .Some(pal.well), pressed_bg: .Some(pal.hover)
-        })
-        v.button_box("hit", "New tab", .Fill, .Fill, st, .BarOpen { edit: false })
-        v.row("face", ui.Box { h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        v.button_box("hit", "New tab", .Fill, .Fill, v.style(bare_button(9.0, pal.well, pal.hover)), .BarOpen { edit: false })
+        v.row("face", ui.Box { h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(ICON_X, 0.0) }) { mut v =>
             v.decorative()
-            icon(mut v, "i", .Plus, 16.0, pal.soft)
+            icon(mut v, "i", .Plus, ICON, pal.soft.scale_alpha(a))
             line(mut v, "t", "New tab", 13.0, FACE_MED, pal.soft)
         }
     }
@@ -133,11 +155,7 @@ priv fn dot(s: St, mut v: ui.View<Msg>, pal: Pal, i: u64) {
     v.stack_ix(s.spaces[i].id, ui.Box { w: .Hug, h: fixed(28.0) }) { mut v =>
         let on = v.spring("on", if s.space == i { 100.0 } else { 0.0 }, PILL) / 100.0
         let w = std.f32.max(8.0 + 14.0 * on, 6.0)
-        let st = v.style(ui.Style {
-            font: font(0.0, 0), radius: 8.0, pad: ui.Insets.zero()
-            bg: .Some(ui.Color.clear()), hover_bg: .Some(pal.well), pressed_bg: .Some(pal.hover)
-        })
-        v.button_box("hit", s.spaces[i].name, fixed(w + 14.0), .Fill, st, .ToSpace { at: i })
+        v.button_box("hit", s.spaces[i].name, fixed(w + 14.0), .Fill, v.style(bare_button(8.0, pal.well, pal.hover)), .ToSpace { at: i })
         v.row("face", ui.Box { w: fixed(w + 14.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.decorative()
             let (a, b) = hue(s.spaces[i].hue, 0.15)

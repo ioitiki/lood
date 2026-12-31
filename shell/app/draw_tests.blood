@@ -48,6 +48,97 @@ priv fn pill_key() -> ui.Id { ui.key("root").child("pill") }
 priv fn Desk.in_pill(d: Desk, name: str) -> Option<ui.Rect> { d.scene.rect_of(pill_key().child(name).child("at")) }
 priv fn Desk.pin_in_pill(d: Desk, id: u64) -> Option<ui.Rect> { d.scene.rect_of(pill_key().child("pin").index(id).child("at")) }
 
+priv const GRIPS: [str; 6] = ["body", "side", "back", "again", "plus", "count"]
+
+priv fn grip_ids() -> Vec<ui.Id> {
+    let ids: Vec<ui.Id> = []
+    for name in GRIPS { ids.push(pill_key().child(name).child("at")) }
+    ids
+}
+
+priv fn Desk.rects(d: Desk, ids: Vec<ui.Id>) -> Vec<Option<ui.Rect>> {
+    let all: Vec<Option<ui.Rect>> = []
+    for id in ids { all.push(d.scene.rect_of(id)) }
+    all
+}
+
+/// The longest way a corner of `a` is from the same one of `b`. What isn't there is far away.
+priv fn way_between(a: Option<ui.Rect>, b: Option<ui.Rect>) -> f32 {
+    let (.Some(p), .Some(q)) = (a, b) else { return 1000.0 }
+    let (l, r) = ((p.x - q.x).abs(), (p.right() - q.right()).abs())
+    let (t, u) = ((p.y - q.y).abs(), (p.bottom() - q.bottom()).abs())
+    std.f32.hypot(std.f32.max(l, r), std.f32.max(t, u))
+}
+
+/// Lets `frames` go by and returns the longest way any corner of any of these nodes made in one of them.
+priv fn Desk.watch(mut d: Desk, mut s: St, ids: Vec<ui.Id>, frames: u64) -> f32 {
+    let most: f32 = 0.0
+    let last = d.rects(ids)
+    for _i in 0..frames {
+        d.tick(mut s, 16)
+        let now = d.rects(ids)
+        for k in 0..ids.len() { most = std.f32.max(most, way_between(last[k], now[k])) }
+        last = move now
+    }
+    most
+}
+
+priv fn side_key() -> ui.Id { ui.key("root").child("side").child("body") }
+priv fn shelf_key(s: St) -> ui.Id { side_key().child("deck").child("space").index(s.spaces[0].key()).child("slide").child("body").child("shelf") }
+
+/// Where the sidebar has the things of `GRIPS`.
+priv fn grips_at_home(s: St) -> Vec<ui.Id> {
+    let (tools, head) = (side_key().child("tools"), shelf_key(s).child("head"))
+    [tools.child("address").child("at"), tools.child("side").child("at"), tools.child("back").child("at"), tools.child("again").child("at"), head.child("row").child("face").child("i"), head.child("name").child("count")]
+}
+priv fn tile_id(s: St, id: u64) -> ui.Id { shelf_key(s).index(id).child("clip").child("at").child("tab") }
+priv fn row_icon(id: u64) -> ui.Id { pill_key().child("row").index(id).child("at") }
+priv fn pin_id(id: u64) -> ui.Id { pill_key().child("pin").index(id).child("at") }
+
+/// Whether both have the same place, or for "+" and the counter the same middle.
+priv fn same_places(a: Vec<Option<ui.Rect>>, b: Vec<Option<ui.Rect>>) -> bool {
+    for k in 0..a.len() {
+        let (.Some(x), .Some(y)) = (a[k], b[k]) else { return false }
+        if k == 4 || k == 5 {
+            if (x.x + x.w * 0.5 - y.x - y.w * 0.5).abs() > 0.5 || (x.y + x.h * 0.5 - y.y - y.h * 0.5).abs() > 0.5 { return false }
+        } else if way_between(.Some(x), .Some(y)) > 0.5 { return false }
+    }
+    true
+}
+
+/// Lets the pill go home, which it has to do within two seconds and without a jump at the end, and returns the longest
+/// way made in one frame.
+priv fn Desk.home(mut d: Desk, mut s: St, pins: Vec<u64>) -> f32 {
+    let (ids, homes) = (grip_ids(), grips_at_home(s))
+    for id in pins { ids.push(pin_id(id)); homes.push(tile_id(s, id)) }
+    let most: f32 = 0.0
+    let last = d.rects(ids)
+    for _i in 0..125u64 {
+        d.tick(mut s, 16)
+        if d.scene.rect_of(pill_key()) is .None { return if same_places(last, d.rects(homes)) { most } else { 2000.0 } }
+        let now = d.rects(ids)
+        for k in 0..ids.len() { most = std.f32.max(most, way_between(last[k], now[k])) }
+        last = move now
+    }
+    3000.0
+}
+
+/// As `folded`, but with the sidebar.
+priv fn unfolded() -> (St, Pill) {
+    let (s, p) = folded()
+    s.side_on = true
+    (s, p)
+}
+
+/// Whether everything is exactly where the pill has it.
+priv fn Desk.is_folded(d: Desk, s: St) -> bool {
+    let pins = s.pin_ids(s.here())
+    let p = pill_at(s.win.w, pins_wide(pins.len()), on_mac())
+    for k in 0..pins.len() { if d.pin_in_pill(pins[k]) != .Some(p.pin(k)) { return false } }
+    d.in_pill("body") == .Some(p.body) && d.in_pill("side") == .Some(p.side) && d.in_pill("back") == .Some(p.back) && d.in_pill("again") == .Some(p.again)
+        && d.in_pill("plus") == .Some(p.plus) && d.in_pill("count") == .Some(p.count) && d.scene.rect_of(ui.key("root").child("side")) is .None
+}
+
 /// Four pins and a row that has loaded, without the sidebar, and where everything has its place in the pill.
 priv fn folded() -> (St, Pill) {
     let s = first_state()
@@ -288,8 +379,187 @@ test "the tide goes on where it was when the sidebar goes and comes" {
     let wash = d.scene.rect_of(pill_key().child("body").child("at").child("cap").child("tide").index(s.tide_at).child("wash")) ?? ui.Rect.zero()
     assert (wash.w - p.body.w * 0.5).abs() < 2.0
     d.tell(mut s, .Side)
-    d.tick(mut s, 16)
-    let side = ui.key("root").child("side").child("body").child("tools").child("address")
+    d.tick(mut s, 2000)
+    let side = ui.key("root").child("side").child("body").child("tools").child("address").child("at").child("well")
     let there = d.scene.rect_of(side.child("tide").index(s.tide_at).child("wash")) ?? ui.Rect.zero()
     assert (there.w - (s.side_w - 16.0) * 0.5).abs() < 2.0
+}
+
+test "what flies starts where it was and ends in the pill" {
+    let (s, _p) = unfolded()
+    let pin = s.pin_ids(s.here())[0]
+    let d = desk(mut s, 1200.0, 800.0)
+    let (ids, homes) = (grip_ids(), grips_at_home(s))
+    ids.push(pin_id(pin))
+    homes.push(tile_id(s, pin))
+    let was = d.rects(homes)
+    d.tell(mut s, .Side)
+    assert same_places(was, d.rects(ids))
+    d.tick(mut s, 1500)
+    assert d.is_folded(s)
+}
+
+test "and back" {
+    let (s, _p) = unfolded()
+    let pin = s.pin_ids(s.here())[0]
+    let d = desk(mut s, 1200.0, 800.0)
+    let homes = grips_at_home(s)
+    homes.push(tile_id(s, pin))
+    let was = d.rects(homes)
+    d.tell(mut s, .Side)
+    d.tick(mut s, 1500)
+    d.tell(mut s, .Side)
+    assert d.in_pill("body") == .Some(pill_at(1200.0, pins_wide(4), on_mac()).body)
+    d.tick(mut s, 1500)
+    assert d.scene.rect_of(pill_key()) is .None
+    assert same_places(was, d.rects(homes))
+}
+
+test "the fold has no jump" {
+    let (s, _p) = unfolded()
+    let pins = s.pin_ids(s.here())
+    let d = desk(mut s, 1200.0, 800.0)
+    d.tell(mut s, .Side)
+    let ids = grip_ids()
+    ids.push(pin_id(pins[0]))
+    ids.push(pin_id(pins[3]))
+    ids.push(s.page_key())
+    let most = d.watch(mut s, ids, 90)
+    assert most > 5.0 && most < 60.0
+    assert d.is_folded(s)
+    d.tell(mut s, .Side)
+    let back = d.home(mut s, pins)
+    assert back > 5.0 && back < 60.0
+}
+
+test "it turns round half way" {
+    let (s, _p) = unfolded()
+    let pins = s.pin_ids(s.here())
+    let d = desk(mut s, 1200.0, 800.0)
+    let homes = grips_at_home(s)
+    let was = d.rects(homes)
+    d.tell(mut s, .Side)
+    for _i in 0..8u64 { d.tick(mut s, 16) }
+    let before = d.rects(grip_ids())
+    d.tell(mut s, .Side)
+    assert same_places(before, d.rects(grip_ids()))
+    assert d.home(mut s, pins) < 60.0
+    assert same_places(was, d.rects(homes))
+}
+
+test "a tab that goes and a space that changes don't disturb the fold" {
+    for k in 0..3u64 {
+        let (s, _p) = unfolded()
+        let _ = s.add_tab("https://work.com/", "", s.spaces[1].id, true)
+        let pin = s.pin_ids(s.here())[1]
+        let d = desk(mut s, 1200.0, 800.0)
+        d.tell(mut s, .Side)
+        let ids: Vec<ui.Id> = [pill_key().child("body").child("at"), pill_key().child("side").child("at"), pill_key().child("count").child("at")]
+        assert d.watch(mut s, ids, 6) < 60.0
+        let before = d.rects(ids)
+        d.tell(mut s, if k == 0 { .CloseThis } else if k == 1 { .ToSpace { at: 1 } } else { .Pick { id: pin } })
+        assert same_places(before, d.rects(ids))
+        assert d.watch(mut s, ids, 90) < 60.0
+        assert d.is_folded(s)
+    }
+}
+
+test "from a peek to staying nothing flies" {
+    // Also when the sidebar has only begun to look in.
+    for ms in [1000u64, 60] {
+        let (s, _p) = folded()
+        let d = desk(mut s, 1200.0, 800.0)
+        d.scene.input_with(mut s, .Move { x: 2.0, y: 300.0 }, draw, { mut s, move m, move c => update(mut s, move m, mut c); c })
+        d.tick(mut s, 0)
+        d.tick(mut s, ms)
+        assert s.peek
+        let rest = grip_ids()
+        let was = d.rects(rest)
+        d.tell(mut s, .Side)
+        assert s.docks
+        for _i in 0..63u64 {
+            if d.scene.rect_of(pill_key()) is .Some(_) { assert ms == 60 && same_places(was, d.rects(rest)) }
+            d.tick(mut s, 16)
+        }
+        // It has come to rest, and now it stands beside the page.
+        d.tell(mut s, .Tick)
+        assert !s.docks && d.scene.rect_of(pill_key()) is .None && d.scene.rect_of(side_key()) is .Some(_)
+    }
+}
+
+test "the start page goes with its card" {
+    let s = first_state()
+    let d = desk(mut s, 1200.0, 800.0)
+    let pen = s.page_key().child("pen").child("mark")
+    for _k in 0..2u64 {
+        let last = d.scene.rect_of(pen) ?? ui.Rect.zero()
+        assert last.h == MARK
+        d.tell(mut s, .Side)
+        for _i in 0..90u64 {
+            d.tick(mut s, 16)
+            let now = d.scene.rect_of(pen) ?? ui.Rect.zero()
+            let card = d.scene.rect_of(s.page_key()) ?? ui.Rect.zero()
+            assert (now.y - last.y).abs() < 4.0
+            assert (now.x + now.w * 0.5 - card.x - card.w * 0.5).abs() < 0.5
+            last = now
+        }
+        let still = first_state()
+        still.side_on = s.side_on
+        assert desk(mut still, 1200.0, 800.0).scene.rect_of(pen) == .Some(last)
+    }
+}
+
+test "the fold comes to rest" {
+    let (s, _p) = unfolded()
+    s.open_url("https://b.com/", false)
+    s.tabs[s.focused_ix() ?? 0].loading = false
+    let d = desk(mut s, 1200.0, 800.0)
+    for _k in 0..2u64 {
+        d.tell(mut s, .Side)
+        d.tick(mut s, 2000)
+        d.tick(mut s, 16)
+        assert !d.scene.wants_frame()
+    }
+}
+
+test "the icons of the rows that can be seen go into the counter, first the first" {
+    let (s, p) = unfolded()
+    for i in 0..30u64 { let _ = s.add_tab("https://row$i.com/", "", s.here(), false) }
+    let d = desk(mut s, 1200.0, 800.0)
+    let rows = s.row_ids(s.here())
+    let home = d.scene.rect_of(tile_id(s, rows[0]).child("icon").child("b")) ?? ui.Rect.zero()
+    d.tell(mut s, .Side)
+    assert way_between(d.scene.rect_of(row_icon(rows[0])), .Some(home)) < 0.5
+    // The list ends in the middle of one, and that one stays with its title.
+    let n = rows_seen(0.0, list_room(800.0, 4), rows.len()).1
+    assert n > 9 && n < 30
+    assert d.scene.rect_of(row_icon(rows[n - 1])) is .Some(_) && d.scene.rect_of(row_icon(rows[n])) is .None
+    for _i in 0..12u64 { d.tick(mut s, 16) }
+    let (one, last) = (d.scene.rect_of(row_icon(rows[0])) ?? ui.Rect.zero(), d.scene.rect_of(row_icon(rows[5])) ?? ui.Rect.zero())
+    assert one.x > last.x && one.x < p.count.x
+    d.tick(mut s, 1500)
+    assert d.scene.rect_of(row_icon(rows[0])) is .None
+}
+
+test "a sidebar that looks in is whole" {
+    let (s, _p) = unfolded()
+    let d = desk(mut s, 1200.0, 800.0)
+    d.tell(mut s, .Side)
+    d.tick(mut s, 100)
+    d.scene.input_with(mut s, .Move { x: 2.0, y: 300.0 }, draw, { mut s, move m, move c => update(mut s, move m, mut c); c })
+    d.tick(mut s, 0)
+    d.tick(mut s, 400)
+    // The button in it is there to be clicked, and there is nothing to be seen of the pill.
+    assert s.peek && d.scene.rect_of(pill_key()) is .None
+    let side = ui.key("root").child("peek").child("slide").child("body").child("pad").child("card").child("side")
+    d.click_in(mut s, d.scene.rect_of(side.child("tools").child("side").child("at")) ?? ui.Rect.zero())
+    assert s.side_on && s.docks
+}
+
+test "on a Mac the sidebar's things stand beside the window's own buttons" {
+    let (here, there) = (nest(244.0, 100.0, false), nest(244.0, 100.0, true))
+    assert here.side == ui.Rect.new(8.0, 8.0, 30.0, 30.0) && there.side == ui.Rect.new(74.0, 1.0, 30.0, 30.0)
+    assert here.again.right() == 236.0 && there.again == here.again.offset(0.0, -7.0) && there.back == here.back.offset(0.0, -7.0)
+    assert there.back.x > there.side.right() && there.address == here.address.offset(0.0, -7.0)
+    assert there.plus == here.plus.offset(0.0, -7.0) && there.count == here.count.offset(0.0, -7.0)
 }

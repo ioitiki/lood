@@ -194,6 +194,29 @@ const PILL: motion.Token = motion.Token {
 const TIDE: motion.Token = motion.Token {
     enter: motion.Spring { duration: 0.80, bounce: 0.0 }, exit: motion.Spring { duration: 0.80, bounce: 0.0 }
 }
+/// The sidebar and the pill become each other: what stands in them, the capsule itself, the page's upper edge, the pins
+/// across and up, and the icons of the rows.
+const FOLD: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.42, bounce: 0.0 }, exit: motion.Spring { duration: 0.42, bounce: 0.0 }
+}
+const CAP: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.40, bounce: 0.14 }, exit: motion.Spring { duration: 0.40, bounce: 0.14 }
+}
+const CLEAR: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.28, bounce: 0.0 }, exit: motion.Spring { duration: 0.28, bounce: 0.0 }
+}
+const OVER: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.46, bounce: 0.12 }, exit: motion.Spring { duration: 0.46, bounce: 0.12 }
+}
+const UP: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.36, bounce: 0.12 }, exit: motion.Spring { duration: 0.36, bounce: 0.12 }
+}
+const TUCK: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.40, bounce: 0.0 }, exit: motion.Spring { duration: 0.40, bounce: 0.0 }
+}
+const AT_ONCE: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.001, bounce: 0.0 }, exit: motion.Spring { duration: 0.001, bounce: 0.0 }
+}
 const POP: motion.Token = motion.Token {
     enter: motion.Spring { duration: 0.30, bounce: 0.22 }, exit: motion.Spring { duration: 0.17, bounce: 0.0 }
 }
