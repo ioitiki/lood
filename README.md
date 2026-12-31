@@ -78,7 +78,7 @@ You need an x86-64 machine with Wayland and Vulkan, some 16 GB of free memory fo
 ```sh
 git clone https://github.com/ioitiki/lood && cd lood
 nix develop
-tools/build.sh          # the first time: fetches the sources, then several minutes of compiling
+tools/build.sh          # takes several minutes the first time
 out/lood                # or: out/lood https://example.com
 ```
 
