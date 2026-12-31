@@ -4,14 +4,21 @@
   #all div { position: absolute; width: 110px; height: 34px; overflow: hidden }
   #press { position: absolute; left: 0; top: 0; width: 100px; height: 40px; background: #d03030 }
   #press.on { background: #30a040 }
-  #run { position: absolute; left: 0; top: 60px; width: 40px; height: 40px; background: #3050c0 }
+  #run, #side { position: absolute; left: 0; top: 60px; width: 40px; height: 40px; background: #3050c0 }
+  #side { top: 120px }
+  @keyframes spin { to { transform: rotate(360deg) } }
+  .spins { animation: spin 1s linear infinite }
+  .slides.on ~ #side { transform: translateX(80px); transition: transform 4s linear }
 </style>
 <style id="rule"></style>
-<div id="all"></div><div id="press"></div><div id="run"></div>
+<div id="all"></div><div id="press"></div><div id="run"></div><div id="side"></div>
 <script>
-// Busy for as many seconds as the address says, with tasks of as many ms and a pause after each, then something that a
+// `?busy=4,30,5`: busy for as many seconds, with tasks of as many ms and a pause after each, then something that a
 // script moves with every frame. With a 1 at the end each task writes a rule too, and nothing painted before is any good.
-const [seconds, long, pause, rules] = (location.search.slice(1) || '4,30,5').split(',').map(Number)
+// `&spins=N`: something turns all the time, from N ms on. `&slides`: a press sets something going for 4 s.
+// `&later`: what comes of a press, of text that is pasted and of a way back comes a moment later.
+const ways = new URLSearchParams(location.search)
+const [seconds = 4, long = 30, pause = 5, rules] = ways.get('busy')?.split(',').map(Number) ?? []
 const from = performance.now(), end = from + 1000 * seconds
 const tiles = []
 for (let i = 0; i < 600; i++) {
@@ -20,13 +27,19 @@ for (let i = 0; i < 600; i++) {
   all.append(e)
   tiles.push(e)
 }
-press.onpointerdown = () => press.classList.toggle('on')
+const answer = () => press.classList.toggle('on')
+const heard = ways.has('later') ? () => setTimeout(answer, 0) : answer
+press.onpointerdown = onpaste = onpopstate = heard
+if (ways.has('slides')) press.classList.add('slides')
+if (ways.has('spins')) setTimeout(() => { run.classList.add('spins'); at('turns') }, +ways.get('spins'))
+for (let i = 0; ways.has('later') && i < 12; i++) history.pushState(i, '')
 let n = 0, stage = ''
 const at = (name) => { if (name !== stage) saw('stage', stage = name) }
+
 function task() {
   const now = performance.now()
   if (now > end) return calm(now)
-  if (now > from + 1000) at('busy')
+  if (now > from + 1000 && !stage) at('busy')
   for (let k = 0; k < 40; k++) {
     const e = tiles[n * 7 % tiles.length]
     e.textContent = `Text ${n} of it`
@@ -39,6 +52,7 @@ function task() {
   setTimeout(task, pause)
 }
 function calm(began) {
+  run.classList.remove('spins')
   requestAnimationFrame(function step() {
     const past = performance.now() - began
     run.style.transform = `translateX(${past % 1000}px)`

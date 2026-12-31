@@ -159,7 +159,10 @@ fn read_commands(fd: std.os.Fd, glass: std.sync.Mutex<Glass>, nudges: std.sync.C
             if b.len() < used + 5 + length { break }
             if bytes[used + 4] == KIND_JSON {
                 match try std.json.decode_bytes<Cmd>(bytes[used + 5..used + 5 + length]) {
-                    .Ok(c) => if c.op == "answer" { let _ = words.send(web.Word { id: c.seq, yes: c.on, text: c.text.clone(), hush: c.hush }.event()) }
+                    .Ok(c) => if c.op == "answer" {
+                        glass.with { mut g => g.replied = std.perf.now_ns() }
+                        let _ = words.send(web.Word { id: c.seq, yes: c.on, text: c.text.clone(), hush: c.hush }.event())
+                    }
                     else {
                         // The order counts: a script that asks hears of this before the page can have obeyed it.
                         if ends_page(c.op) { ends += 1; let _ = words.send(web.Word { ends }.event()) }

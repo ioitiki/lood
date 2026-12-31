@@ -9,8 +9,9 @@ const AHEAD: f32 = 1.0
 const MOST_AHEAD: u64 = 134_217_728
 /// While scripts are busy the rows get no more than one part of this many of the time.
 const SHARE_AHEAD: u64 = 20
-/// But these many, in CSS px, are always there where someone scrolled last: more than one step of the wheel. A script
-/// may hold the page for long, and then only they can answer the first step.
+/// But these many, in CSS px, are always there where someone scrolled last, if the page goes on that far: more than one
+/// step of the wheel. A script may hold the page for long, and then only they can answer the first step. Half of a low
+/// window is enough, since the pane may have no room for more.
 const NEAR: f32 = 160.0
 
 fn Tab.drop_pane(mut t: Tab) {
@@ -91,6 +92,12 @@ fn Tab.pane_wanted(t: Tab, p: web.Page, now: u64) -> bool {
     now >= t.pane_due && (p.host.view.scripts.loaded || now > t.committed + 2_000_000_000)
 }
 
+/// Someone scrolled the page from `was` to `y`.
+fn Tab.heads(mut t: Tab, was: f32, y: f32) { if y != was { t.upwards = y < was } }
+
+/// NEAR in rows of a picture that is `h` high.
+fn near_rows(h: u32, scale: f32) -> u32 { std.num.min((NEAR * scale).ceil().to_u32(), h / 2) }
+
 /// Fewer rows than NEAR are painted where the page would go on.
 fn Tab.pane_short(t: Tab, mut p: web.Page) -> bool {
     p.host.enter(p.top)
@@ -98,9 +105,13 @@ fn Tab.pane_short(t: Tab, mut p: web.Page) -> bool {
     let h = if t.last is .Some(b) { b.h } else { return false }
     if t.pane.is_none() { return true }
     let row = t.pane_row(k.at.y) ?? return true
-    let near = (NEAR * t.pane_scale).to_i64()
-    if t.upwards { return row - t.pane_from.to_i64() < near && t.pane_part(t.pane_from, t.pane_from).y >= 1.0 }
-    t.pane_to.to_i64() - row - h.to_i64() < near && t.pane_part(t.pane_to, t.pane_to).y <= p.host.view.tree.page.h - 1.0
+    let near = near_rows(h, t.pane_scale).to_i64()
+    if t.upwards {
+        let left = t.pane_part(t.pane_from, t.pane_from).y
+        return row - t.pane_from.to_i64() < near && left * t.pane_scale >= 1.0
+    }
+    let left = p.host.view.tree.page.h - t.pane_part(t.pane_to, t.pane_to).y
+    t.pane_to.to_i64() - row - h.to_i64() < near && left * t.pane_scale >= 1.0
 }
 
 /// Paint some more of the pane. True: something was painted, and there may be more to do. `only_rows`: leave what
@@ -122,15 +133,16 @@ fn Tab.prepare(mut t: Tab, mut p: web.Page, only_rows: bool) -> bool needs { std
     let first = std.num.clamp((0.0 - t.pane_at.y * t.pane_scale).ceil(), 0.0, t.pane_from.to_f32()).to_u32()
     let tall = if t.pane is .Some(b) { b.h } else { return false }
     let last = std.num.clamp(((high - t.pane_at.y) * t.pane_scale).floor(), t.pane_to.to_f32(), tall.to_f32()).to_u32()
-    let step = std.num.max(h / 4, 1)
-    // Short of a few rows after a small step is good enough.
-    let few = if only_rows { step / 2 } else { 0 }
+    let now = std.perf.now_ns()
+    let short = t.spares(now) && t.pane_short(mut p)
+    let step = std.num.max(if short { std.num.max(h / 4, near_rows(h, t.pane_scale)) } else { h / 4 }, 1)
+    // Short of a few rows after a small step is good enough, but not of the nearest.
+    let few = if only_rows && !short { step / 2 } else { 0 }
     let below = last - t.pane_to > few
     let above = t.pane_from - first > few
     // On the way first, and from a rest it may go either way.
     let row = t.pane_row(k.at.y) ?? 0
-    let now = std.perf.now_ns()
-    let on = now < t.scrolled + 1_000_000_000 || t.spares(now) && t.pane_short(mut p)
+    let on = short || now < t.scrolled + 1_000_000_000
     let down = if on { !t.upwards } else { t.pane_to.to_i64() - row - h.to_i64() <= row - t.pane_from.to_i64() }
     if below && (down || !above) {
         let to = std.num.min(t.pane_to + step, last)

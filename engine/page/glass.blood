@@ -39,6 +39,8 @@ struct Glass {
     waiting: bool = false
     seq: u32 = 0
     trace: bool = false
+    /// When someone answered the question of a script, which hears of it without the page. 0: the page knows.
+    replied: u64 = 0
     /// For the trace: why it isn't free.
     why: str = ""
 }
@@ -98,7 +100,12 @@ fn Glass.show(mut g: Glass, fd: std.os.Fd) needs { std.os.Libc } {
     let whole = g.pane.is_some() && g.from <= g.row && g.to >= g.row + h
     if !whole || bytes != wide * h.to_u64() { return }
     let by = std.num.clamp(((aim - g.at.y) * g.scale).round().to_i64(), g.from - g.row, g.to - g.row - h)
-    if by == g.by { return }
+    if by == g.by {
+        // For the trace, and for whoever wants to know whether there were any.
+        let turns = ((aim - g.at.y) * g.scale).round() != 0.0
+        if g.trace && by == 0 && turns { std.os.write_stderr("ahead: nothing, no rows ahead that way\n") }
+        return
+    }
     let px: Vec<u8> = Vec.with_capacity(bytes)
     g.rows(mut px, wide, by, std.num.min(by + h, 0), false)
     g.rows(mut px, wide, std.num.max(by, 0), std.num.min(by + h, h), true)
@@ -210,6 +217,7 @@ fn Tab.take_back(mut t: Tab, glass: std.sync.Mutex<Glass>) {
         }
         g.queue.retain({ q => q.0 > t.heard })
         t.outrun = g.upto
+        if g.replied != 0 { t.act(g.replied); g.replied = 0 }
     }
 }
 

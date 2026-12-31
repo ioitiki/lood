@@ -31,7 +31,8 @@ const pages = path.join(here, 'checks')
 //           limits: numbers the probe must have printed, in this order: `of` has the number in brackets, `least` and
 //           `most` are a number or a function of what one whole picture cost in the middle, in ms
 //           never: what the page must not have said
-// timed     it is about time: it runs by itself when the others are done, and pictures aren't compared on the way
+// timed     it is about time: it runs by itself when the others are done, a second time if it fails, and pictures
+//           aren't compared on the way
 // picture   whether --against compares the last picture
 // known     why it is all right for now that what is expected doesn't come: it is told, and doesn't fail
 const checks = [
@@ -216,7 +217,7 @@ const checks = [
   },
   {
     // But nobody who does something waits for longer than the task of 30 ms that is on its way.
-    name: 'answers', page: 'busy.html?9,30,5', picture: false, args: ['--early'], timed: true,
+    name: 'answers', page: 'busy.html?busy=9', picture: false, args: ['--early'], timed: true,
     steps: ['until:stage=busy', 'tap:30,20:12', 'wait:1200', 'turn:12'],
     expect: { saw: { stage: 'over' }, limits: [
       { of: / tap: n=12 .* p90 ([\d.]+)/, most: (cost) => 30 + 2 * cost },
@@ -227,10 +228,41 @@ const checks = [
     // While a long task holds the page the first step of the wheel can only be answered with rows that were painted
     // ahead. A page of which each picture is new has to have them all the same. Without them a step waits up to 270 ms,
     // but may be lucky: that there were none is told by the page itself.
-    name: 'first-step', page: 'busy.html?18,250,20,1', picture: false, args: ['--early'], timed: true,
-    steps: ['until:stage=busy', ...Array(6).fill(['wait:2130', 'turn:1']).flat()],
-    expect: { saw: { stage: 'over' }, limits: Array(6).fill({ of: / turn 100: n=1 min ([\d.]+)/, most: 200 }),
+    name: 'first-step', page: 'busy.html?busy=19,250,20,1', picture: false, args: ['--early'], timed: true,
+    // Down, and up again once the page has been scrolled up.
+    steps: ['until:stage=busy', ...Array(3).fill(['wait:2130', 'turn:1']).flat(), 'scroll:700', 'scroll:600',
+      ...Array(3).fill(['wait:2130', 'turn:1:-100']).flat()],
+    expect: { saw: { stage: 'over' },
+      limits: [100, 100, 100, -100, -100, -100]
+        .map((dy) => ({ of: RegExp(` turn ${dy}: n=1 min ([\\d.]+)`), most: 200 })),
       never: [/^ahead: nothing, no rows ahead/m] },
+  },
+  {
+    // What a press sets going runs freely, also beside something that turns all the time. That is held back again
+    // later. Held back it would be 10 pictures a second at most.
+    name: 'set-going', page: 'busy.html?busy=11&slides&spins=0', picture: false, args: ['--early'], timed: true,
+    steps: ['until:stage=turns', 'wait:1500', 'tap:30,20', 'wait:1200', 'count:2400', 'wait:2000', 'count:2400'],
+    expect: { saw: { stage: 'over' }, limits: [
+      { of: / count: .* = ([\d.]+)\/s,/, least: 13 },
+      { of: / count: .* = ([\d.]+)\/s,/, most: 10 },
+    ] },
+  },
+  {
+    // A pointer that passes now and then doesn't let the page's own spinner go.
+    name: 'passing', page: 'busy.html?busy=8&spins=2500', picture: false, args: ['--early'], timed: true,
+    steps: ['until:stage=busy', 'wait:1200', 'move:600,300', 'until:stage=turns', 'move:620,300', 'wait:900',
+      'count:1200', 'move:640,300', 'wait:900', 'count:1200'],
+    expect: { saw: { stage: 'over' }, limits: Array(2).fill({ of: / count: .* = ([\d.]+)\/s,/, most: 10 }) },
+  },
+  {
+    // What a script shows a moment after text was pasted or someone went back is an answer too.
+    name: 'later', page: 'busy.html?busy=9&later', picture: false, timed: true,
+    args: ['--early', '--size', '1920x1200'],
+    steps: ['until:stage=busy', 'wait:1200', 'tap:30,20:10:paste', 'wait:1200', 'tap:30,20:10:back'],
+    expect: { saw: { stage: 'over' }, limits: [
+      { of: / paste: n=10 .* p50 ([\d.]+)/, most: (cost) => 60 + 2 * cost },
+      { of: / back: n=10 .* p50 ([\d.]+)/, most: (cost) => 60 + 2 * cost },
+    ] },
   },
   {
     name: 'kill', page: 'wheel.html', picture: false,
@@ -452,19 +484,25 @@ server.listen(0, '127.0.0.1', async () => {
   const list = checks.filter((c) => !names.length || names.includes(c.name))
   const done = []
   let told = 0, failed = 0
-  const some = async (which, n) => {
+  const some = async (which, n, tries = 1) => {
     let next = 0
     await Promise.all(Array.from({ length: n }, async () => {
       while (next < which.length) {
         const i = which[next++]
         done[i] = await run(list[i])
+        for (let t = 1; done[i].failed && t < tries; t++) {
+          const first = done[i]
+          done[i] = await run(list[i])
+          done[i].text += `\n       the first try: ${first.text}`
+        }
         if (done[i].failed) failed++
         while (done[told]) console.log(done[told++].text)
       }
     }))
   }
   await some([...list.keys()].filter((i) => !list[i].timed), opt.against ? 3 : 6)
-  await some([...list.keys()].filter((i) => list[i].timed), 1)
+  // Where others keep the machine busy a number may be off once. Two in a row are no bad luck.
+  await some([...list.keys()].filter((i) => list[i].timed), 1, 2)
   console.log(`${list.length} checks, ${failed} failed, ${((performance.now() - began) / 1000).toFixed(0)} s`)
   process.exit(failed ? 1 : 0)
 })

@@ -211,9 +211,12 @@ pub struct Tab {
     /// When the last picture was begun, and what it cost.
     look_from: u64 = 0
     look_cost: u64 = 0
-    /// Something moves by itself, and it was someone here who set it going.
+    /// Until when what the page shows is the answer to what someone did, and until when it is if something moves.
+    answers_until: u64 = 0
+    moves_until: u64 = 0
+    /// The same after a pointer that only passes, and whether something moved in the last picture.
+    hover_until: u64 = 0
     moving: bool = false
-    led: bool = false
 }
 
 /// The wait between frames that a page has when nothing is in the way, and the longest that slow scripts get.
@@ -232,7 +235,13 @@ const STRAIN: f64 = 0.5
 const FRESH: u64 = 1_000_000_000
 /// How long after someone did something what the page shows counts as the answer to it.
 const ANSWER: u64 = 1_000_000_000
-/// Pictures of a strained page's own doing begin this many times their cost apart, so painting gets a quarter at most.
+/// How long it does at most when something moves: they may have set that going. A spinner would never end.
+const ANSWER_MOVES: u64 = 5_000_000_000
+/// How long it does after a pointer that only passes, when something moves: what is under it may change its looks. That
+/// is short, or a page would hardly be held back under a hand on the mouse.
+const HOVER: u64 = 500_000_000
+/// Pictures of a strained page's own doing begin this many times their cost apart. With up to 100 ms for each that is a
+/// quarter of the time. Slower ones take more, because of APART_MOST.
 const APART: u64 = 4
 /// More than ten a second tell nobody more about a page that is still being put together.
 const APART_LEAST: u64 = 100_000_000
@@ -268,9 +277,23 @@ fn Tab.count_due(t: Tab, p: web.Page) -> u64 {
 /// Its scripts need the time more than what it shows by itself does.
 fn Tab.spares(t: Tab, now: u64) -> bool { t.strained && now > t.committed + FRESH }
 
-/// Someone did something just now, or still does, or watches what they set going.
+/// Someone did something just now, or still does, or watches what they may have set going.
 fn Tab.attended(t: Tab, now: u64) -> bool {
-    now < std.num.max(t.tapped, t.scrolled) + ANSWER || t.held != 0 || t.glide != 0.0 || t.led
+    if now < t.answers_until || t.held != 0 || t.glide != 0.0 { return true }
+    t.moving && now < std.num.max(t.moves_until, t.hover_until)
+}
+
+/// Someone did something, whatever it was.
+fn Tab.act(mut t: Tab, now: u64) {
+    t.answers_until = now + ANSWER
+    t.moves_until = now + ANSWER_MOVES
+}
+
+/// Whether something moves in the picture that was just made. What begins to when the answer is over, or goes on when
+/// all had come to rest, is the page's own.
+fn Tab.note_motion(mut t: Tab, moving: bool, now: u64) {
+    if now >= t.answers_until && !(moving && t.moving) { t.moves_until = 0 }
+    t.moving = moving
 }
 
 fn Tab.fail(mut t: Tab, url: str, why: str) {
@@ -345,6 +368,8 @@ fn obey(mut t: Tab, mut p: web.Page, fd: std.os.Fd, c: Cmd) -> bool needs { std.
     let was = p.host.view.scroll
     if c.op is "down" | "up" | "key" | "text" { t.tapped = std.perf.now_ns() }
     if c.op is "move" | "down" | "up" | "wheel" | "key" | "text" | "paste" | "find" | "scroll" { t.touched = std.perf.now_ns() }
+    if c.op is "move" | "leave" && c.buttons == 0 { t.hover_until = std.perf.now_ns() + HOVER }
+    else if c.op != "shown" { t.act(std.perf.now_ns()) }
     if c.op == "shown" {
         if c.seq == t.seq {
             t.waiting = false
@@ -410,7 +435,10 @@ fn obey(mut t: Tab, mut p: web.Page, fd: std.os.Fd, c: Cmd) -> bool needs { std.
         _ => {}
     }
     p.host.enter(p.top)
-    if c.op is "wheel" | "scroll" | "find" && p.host.view.scroll != was { p.host.hands_on() }
+    if c.op is "wheel" | "scroll" | "find" && p.host.view.scroll != was {
+        p.host.hands_on()
+        t.heads(was.y, p.host.view.scroll.y)
+    }
     t.fresh = true
     true
 }
@@ -511,7 +539,7 @@ fn turns(mut t: Tab, mut p: web.Page, fd: std.os.Fd, glass: std.sync.Mutex<Glass
             t.moved = false
             let was = p.host.view.scroll
             if glide(mut t, mut p) { t.moved = true }
-            if p.host.view.scroll != was { p.host.hands_on() }
+            if p.host.view.scroll != was { p.host.hands_on(); t.heads(was.y, p.host.view.scroll.y) }
             // Animations go by the clock of the frame.
             let moving = t.visible && (t.begins <= now || t.lively && p.host.in_motion())
             if moving { web.tick(mut p.host, true) }
@@ -557,9 +585,7 @@ fn turns(mut t: Tab, mut p: web.Page, fd: std.os.Fd, glass: std.sync.Mutex<Glass
             t.drawn = if asked { after } else if vain { after + std.num.clamp((after - now) * 4, FRAME, 250_000_000) } else { after + std.num.clamp(after - now, FRAME, 60_000_000) }
             // Only the picture tells that something moves in it.
             let motion = moving || t.visible && t.lively && p.host.in_motion()
-            // What moved before they came is the page's own affair.
-            if motion && !t.moving { t.led = after < t.touched + ANSWER } else if !motion { t.led = false }
-            t.moving = motion
+            t.note_motion(motion, after)
             if motion || t.holding {
                 t.moved = true
                 // Something turns out of sight, or too slowly to see: look now and then.

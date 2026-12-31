@@ -11,11 +11,12 @@
 //   wheel:N[:DY]     N wheel steps of DY (100) px, one after each picture; prints latency
 //   flood:N[:DY]     N wheel steps every 8 ms, whatever comes back; prints the picture rate, and how many were
 //                    painted ahead while the page was busy
-//   tap:X,Y[:N]      press there N times, whatever the page is doing; prints how long it took each time until a picture
-//                    had another colour there
+//   tap:X,Y[:N[:DO]] press there N times, whatever the page is doing; prints how long it took each time until a picture
+//                    had another colour there. DO: `paste` or `back` instead of the press
 //   turn:N[:DY]      N wheel steps, whatever the page is doing; prints how long it took each time until a picture
 //                    showed another place
 //   pictures:TEXT    count the pictures until the title has TEXT in it; prints the rate
+//   count:MS         count the pictures of that time; prints the rate
 //   move:X,Y  click:X,Y[:BUTTON]  hold:X,Y  release  drag:X,Y,X2,Y2  type:TEXT  key:NAME  paste:TEXT  copy
 //   go:URL back forward reload stop
 //   size:WxH[@S]  dark:0|1  visible:0|1  find:TEXT  scroll:Y
@@ -59,7 +60,7 @@ for (let i = 2; i < process.argv.length; i++) {
   else rest.push(a)
 }
 const url = rest.shift()
-if (!url) { console.error(fs.readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 35).join('\n')); process.exit(2) }
+if (!url) { console.error(fs.readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 36).join('\n')); process.exit(2) }
 
 const t0 = performance.now()
 const ms = (n) => n.toFixed(1)
@@ -280,21 +281,23 @@ async function step(s) {
       break
     }
     case 'tap': {
-      const [xy, n = 1] = arg.split(':'), all = []
+      const [xy, n = 1, how = 'tap'] = arg.split(':'), all = []
       ;[pointer.x, pointer.y] = xy.split(',').map(Number)
       const px = (n) => Math.round(n * pic.scale)
       const colour = (p) => p.px.readUInt32LE((px(pointer.y) * p.w + px(pointer.x)) * 4)
-      send({ op: 'move', ...pointer })
+      const down = { op: 'down', ...pointer, buttons: 1, count: 1 }
+      const cmd = { tap: down, paste: { op: 'paste', text: 'x' }, back: { op: 'back' } }[how]
+      if (how === 'tap') send({ op: 'move', ...pointer })
       for (let i = 0; i < +n; i++) {
         const was = colour(pic)
-        const took = await answered({ op: 'down', ...pointer, buttons: 1, count: 1 }, (p) => colour(p) !== was)
-        send({ op: 'up', ...pointer, buttons: 0, count: 1 })
-        if (took === null) { say(`no picture for tap ${i}`); break }
+        const took = await answered(cmd, (p) => colour(p) !== was)
+        if (how === 'tap') send({ op: 'up', ...pointer, buttons: 0, count: 1 })
+        if (took === null) { say(`no picture for ${how} ${i}`); break }
         all.push(took)
         // Not in step with the page.
         await sleep(97)
       }
-      say(`tap: ${stats(all)}`)
+      say(`${how}: ${stats(all)}`)
       break
     }
     case 'turn': {
@@ -309,12 +312,13 @@ async function step(s) {
       say(`turn ${dy}: ${stats(all)}, now y=${pic.y}`)
       break
     }
-    case 'pictures': {
+    case 'pictures': case 'count': {
       const p0 = pics, began = performance.now(), held = starved()
-      if (!await until(`the title ${JSON.stringify(arg)}`, () => state.title?.includes(arg))) break
+      if (op === 'count') await sleep(+arg)
+      else if (!await until(`the title ${JSON.stringify(arg)}`, () => state.title?.includes(arg))) break
       const took = performance.now() - began, without = starved() - held
       const rate = (time) => ms((pics - p0) * 1000 / time)
-      say(`pictures: ${pics - p0} in ${ms(took)} ms = ${rate(took)}/s,`,
+      say(`${op}: ${pics - p0} in ${ms(took)} ms = ${rate(took)}/s,`,
         `${rate(took - without)}/s without the time it waited for a processor`)
       break
     }

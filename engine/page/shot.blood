@@ -133,7 +133,6 @@ fn patch(mut t: Tab, mut p: web.Page, clip: base.Rect, content: u64, restless: V
     let brought: Vec<base.Rect> = []
     if by != 0 {
         shift(mut b, by)
-        t.upwards = by < 0
         let high = by.abs().to_f32() / scale
         let strip = base.Rect { x: clip.x, y: if by > 0 { clip.y + h.to_f32() / scale - high } else { clip.y }, w: clip.w, h: high }
         if t.bring(mut b, clip, strip, content, scale, mut stale) {
