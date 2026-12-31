@@ -1,0 +1,24 @@
+<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="plain.css"><script src="report.js"></script>
+<style>
+  .at { width: 100px; height: 40px; background: #ddd }
+  .card:has(> input:checked) { background: #30a040 }
+  .card:not(:has(input)) { background: #3050c0 }
+  #box { container: box / inline-size; width: 50vw; height: 100px }
+  #in { background: #d03030; height: 40px }
+  @container box (min-width: 300px) { #in { background: #30a040 } }
+  #media { background: #d03030 }
+  @media (max-width: 600px) { #media { background: #30a040 } }
+  @media (prefers-color-scheme: dark) { body { background: #222; color: #eee } }
+</style>
+<div class="at card" id="has" style="left:20px;top:20px"><input type="checkbox" id="tick"></div>
+<div class="at card" id="without" style="left:140px;top:20px"></div>
+<div class="at" id="box" style="left:20px;top:80px"><div id="in"></div></div>
+<div class="at" id="media" style="left:20px;top:200px"></div>
+<script>
+const look = (e) => getComputedStyle(e).backgroundColor.replace(/rgba?|[() ]/g, '')
+const all = () => { saw('has', `${look(has)} ${look(without)}`); saw('container', look(document.getElementById('in'))); saw('media', look(media)); saw('body', look(document.body)) }
+all()
+tick.onchange = all
+matchMedia('(prefers-color-scheme: dark)').onchange = (e) => { saw('dark', e.matches); all() }
+new ResizeObserver(all).observe(box)
+</script>

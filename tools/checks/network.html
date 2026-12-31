@@ -1,0 +1,37 @@
+<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="plain.css"><script src="report.js"></script>
+<body><script>
+const xhr = (method, url, body) => new Promise((r) => {
+  const x = new XMLHttpRequest()
+  x.open(method, url); x.setRequestHeader('X-Word', 'xhr'); x.onloadend = () => r(x); x.send(body)
+})
+;(async () => {
+  const got = await fetch('/data?a=1', { headers: { 'X-Word': 'fetch' } })
+  const d = await got.json()
+  saw('fetch', `${got.status} ${d.method} ${d.query} ${d.word}`)
+  const post = await (await fetch('/data', { method: 'POST', body: JSON.stringify({ a: [1, 'é'] }) })).json()
+  saw('post', `${post.method} ${post.body}`)
+  saw('missing', (await fetch('/nothing')).status)
+  const stop = new AbortController()
+  const slow = fetch('/never', { signal: stop.signal }).catch((e) => e.name)
+  stop.abort()
+  saw('abort', await slow)
+  const x = await xhr('PUT', '/data?b=2', 'text')
+  const xd = JSON.parse(x.responseText)
+  saw('xhr', `${x.status} ${xd.method} ${xd.query} ${xd.word} ${xd.body}`)
+  const reader = (await fetch('/slowly')).body.getReader()
+  let text = '', done, value
+  while ({ done, value } = await reader.read(), !done) text += new TextDecoder().decode(value)
+  saw('stream', text)
+
+  // Kept from one load of the page to the next.
+  const n = +(localStorage.getItem('n') ?? 0) + 1
+  localStorage.setItem('n', n)
+  sessionStorage.setItem('s', (sessionStorage.getItem('s') ?? '') + 'x')
+  document.cookie = `c${n}=v${n}; path=/`
+  saw('stored', `${n} ${sessionStorage.getItem('s')}`)
+  saw('cookie', document.cookie)
+  saw('sent', (await (await fetch('/data')).json()).cookie)
+  // The probe's `reload` waits for a picture.
+  document.body.textContent = document.title
+})()
+</script>

@@ -1,0 +1,11 @@
+<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="plain.css"><script src="report.js"></script>
+<form action="/echo">
+  <input type="hidden" name="hid" value="h&amp;1">
+  <input class="at" name="word" required style="left:20px;top:20px;width:300px;height:30px">
+  <input type="checkbox" name="on" checked><input type="checkbox" name="off">
+  <button class="at" name="by" value="button" style="left:20px;top:70px;width:100px;height:30px">Send</button>
+</form>
+<script>
+document.forms[0].method = location.search === '?post' ? 'post' : 'get'
+saw('form', 'ready')
+</script>

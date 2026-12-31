@@ -179,6 +179,10 @@ The engine isn't in this repository. `tools/vendor.sh` fetches it at a pinned co
 patches, and `tools/build.sh` does that by itself the first time. Change what you like in `engine/vendor/`, then run
 `tools/patches.sh`: it writes your changes back into `engine/patches/`, which is what git keeps.
 
+`node tools/page-checks.mjs` opens the pages in `tools/checks/` in the page program you built and sees that forms, history,
+styles, images and the rest still do what they should, in under a minute. With `--against PATH` it also compares the
+pictures with those of another build.
+
 <details>
 <summary><b>Variables and files</b></summary>
 <br>

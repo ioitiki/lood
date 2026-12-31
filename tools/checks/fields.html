@@ -1,0 +1,13 @@
+<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="plain.css"><script src="report.js"></script>
+<input class="at" id="text" style="left:20px;top:20px;width:300px;height:30px">
+<input class="at" id="number" type="number" style="left:20px;top:70px;width:300px;height:30px">
+<input class="at" id="date" type="date" style="left:20px;top:120px;width:300px;height:30px">
+<textarea class="at" id="area" style="left:20px;top:170px;width:300px;height:80px"></textarea>
+<div class="at" id="edit" contenteditable style="left:20px;top:270px;width:300px;height:60px;border:1px solid #888">old</div>
+<script>
+for (const f of document.querySelectorAll('input, textarea')) {
+  f.oninput = () => saw(f.id, f.value.replace(/\n/g, '/'))
+  f.onchange = () => saw(f.id + '-changed', f.value.replace(/\n/g, '/'))
+}
+edit.oninput = () => saw('edit', edit.textContent)
+</script>

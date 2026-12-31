@@ -1,0 +1,28 @@
+<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="plain.css"><script src="report.js"></script>
+<style>
+  img { position: absolute }
+  .fit { width: 100px; height: 100px; top: 100px; background: #ddd }
+  .sprite { width: 32px; height: 32px; top: 220px; background: url(sheet.png) }
+</style>
+<img src="four.png" style="left:20px;top:20px"><img src="four.jpg" style="left:100px;top:20px">
+<img src="four.webp" style="left:180px;top:20px"><img src="four.avif" style="left:260px;top:20px">
+<img src="four.gif" style="left:340px;top:20px"><img src="four.svg" style="left:420px;top:20px">
+<img src="twice.gif" style="left:500px;top:20px">
+<img class="fit" src="four.png" style="left:20px;object-fit:contain"><img class="fit" src="four.png" style="left:140px;object-fit:cover">
+<img class="fit" src="four.png" style="left:260px;object-fit:none;object-position:right bottom"><img class="fit" src="four.png" style="left:380px">
+<div class="at sprite" style="left:20px"></div><div class="at sprite" style="left:72px;background-position:-32px 0"></div>
+<div class="at sprite" style="left:124px;background-position:-96px -32px"></div>
+<div class="at sprite" style="left:176px;background-size:64px 32px;background-position:-16px 0"></div>
+<img src="photo.jpg" style="left:20px;top:280px;width:120px;height:90px"><img src="photo.jpg" style="left:160px;top:280px;width:400px;height:300px">
+<img src="missing.png" alt="gone" id="gone" style="left:580px;top:280px">
+<svg class="at" width="60" height="60" style="left:580px;top:100px"><circle cx="30" cy="30" r="28" fill="#3050c0"/></svg>
+<script>
+gone.onerror = () => saw('missing', 'error')
+addEventListener('load', async () => {
+  const all = [...document.images].filter((i) => i !== gone)
+  saw('sizes', all.slice(0, 7).map((i) => `${i.currentSrc.split('.').pop()} ${i.naturalWidth}x${i.naturalHeight}`).join(', '))
+  await Promise.all(all.map((i) => i.decode()))
+  saw('photo', `${all.at(-1).naturalWidth}x${all.at(-1).naturalHeight}`)
+  saw('decoded', all.length)
+})
+</script>

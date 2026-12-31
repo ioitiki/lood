@@ -1,0 +1,31 @@
+<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="plain.css"><script src="report.js"></script>
+<style>
+  .at { width: 80px; height: 40px; background: #3050c0 }
+  @keyframes go { from { transform: none; background: #d03030 } 50% { opacity: .2 } to { transform: translateX(300px); background: #30a040 } }
+  #anim { animation: go .3s linear 2 alternate-reverse forwards }
+  #turn { transition: left .3s ease, background .3s }
+  #turn.over { left: 320px !important; background: #e0c020 }
+</style>
+<div class="at" id="anim" style="left:20px;top:20px"></div>
+<div class="at" id="turn" style="left:20px;top:80px"></div>
+<div class="at" id="frame" style="left:20px;top:140px"></div>
+<div class="at" id="made" style="left:20px;top:200px"></div>
+<script>
+const look = (e) => getComputedStyle(e)
+let rounds = 0, between = false
+anim.onanimationiteration = () => rounds++
+anim.onanimationend = () => saw('animation', `${rounds} ${look(anim).transform} ${look(anim).backgroundColor}`)
+turn.ontransitionend = (e) => { if (e.propertyName === 'left') saw('transition', `${look(turn).left} ${between}`) }
+painted().then(() => { turn.className += ' over' })
+let n = 0, last = 0, forward = true
+requestAnimationFrame(function step(t) {
+  const x = parseFloat(look(turn).left)
+  if (x > 20 && x < 320) between = true
+  if (t < last) forward = false
+  last = t
+  frame.style.transform = `translateX(${++n * 10}px)`
+  if (n < 30) requestAnimationFrame(step); else saw('frames', `${n} ${forward}`)
+})
+made.animate([{ transform: 'none' }, { transform: 'translateX(300px)' }], { duration: 200, fill: 'forwards' }).finished
+  .then(() => saw('animate', look(made).transform))
+</script>

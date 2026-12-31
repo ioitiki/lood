@@ -1,0 +1,12 @@
+<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="plain.css"><script src="report.js"></script>
+<button class="at" id="go" style="left:20px;top:20px;width:100px;height:30px">Ask</button>
+<script>
+go.onclick = () => {
+  saw('alert', alert('Look here'))
+  saw('confirm', confirm('Go on?'))
+  saw('confirm2', confirm('Go on again?'))
+  saw('prompt', prompt('Your name?', 'nobody'))
+  saw('prompt2', prompt('And now?', 'nobody'))
+}
+saw('page', 'ready')
+</script>

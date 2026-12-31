@@ -1,0 +1,21 @@
+<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="plain.css"><script src="report.js"></script>
+<input class="at" id="box" type="checkbox" style="left:20px;top:20px;width:20px;height:20px">
+<label class="at" for="box2" style="left:20px;top:50px;width:200px;height:20px">By its label</label>
+<input class="at" id="box2" type="checkbox" checked style="left:240px;top:50px;width:20px;height:20px">
+<form>
+  <input class="at" type="radio" name="r" value="one" checked style="left:20px;top:90px;width:20px;height:20px">
+  <input class="at" type="radio" name="r" value="two" style="left:60px;top:90px;width:20px;height:20px">
+  <input class="at" type="radio" name="r" value="three" style="left:100px;top:90px;width:20px;height:20px">
+</form>
+<select class="at" id="menu" style="left:20px;top:130px;width:200px;height:30px">
+  <option>red<option disabled>green<optgroup label="Dark"><option value="navy">blue<option>black</optgroup>
+</select>
+<input class="at" type="range" id="slide" min="0" max="100" value="0" style="left:20px;top:190px;width:200px;height:20px">
+<script>
+box.onchange = () => saw('box', box.checked)
+box2.onchange = () => saw('box2', box2.checked)
+document.forms[0].onchange = (e) => saw('radio', new FormData(document.forms[0]).get('r'))
+let changes = 0
+menu.onchange = () => saw('menu', `${menu.value} ${++changes}`)
+slide.oninput = () => saw('slide', slide.value > 40 && slide.value < 60 ? 'middle' : slide.value)
+</script>

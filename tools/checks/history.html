@@ -1,0 +1,18 @@
+<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="plain.css"><script src="report.js"></script>
+<body style="height:3000px">
+<input class="at" id="word" style="left:20px;top:620px;width:300px;height:30px">
+<a class="at" href="history-next.html" style="left:20px;top:670px;width:100px;height:30px">Next</a>
+<script>
+let turns = 0, before = -1
+setInterval(() => {
+  turns++
+  if (before >= 0 && turns > before + 2) { saw('timer', 'goes on'); before = -1 }
+}, 20)
+addEventListener('pagehide', () => { before = turns })
+addEventListener('scrollend', () => saw('place', scrollY))
+word.oninput = () => saw('word', word.value)
+addEventListener('pageshow', (e) => {
+  saw('kept', e.persisted)
+  if (e.persisted) painted().then(() => saw('return', `${word.value} at ${scrollY}`))
+})
+</script>

@@ -1,0 +1,46 @@
+<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="plain.css"><script src="report.js"></script>
+<style>
+  my-box { position: absolute; top: 20px; width: 300px; height: 100px; --tone: #3050c0 }
+  my-box::part(foot) { background: #e0c020 }
+</style>
+<my-box style="left:20px" class="wide"><b slot="name">Name</b><i>rest</i></my-box>
+<my-box style="left:340px"><b slot="name">Name</b><i>rest</i></my-box>
+<div class="at" id="late" style="left:20px;top:150px;width:300px;height:40px"></div>
+<div class="at" id="shut" style="left:340px;top:150px;width:300px;height:40px"></div>
+<script>
+const sheet = new CSSStyleSheet()
+sheet.replaceSync('.adopted { background: #30a040; height: 20px }')
+customElements.define('my-box', class extends HTMLElement {
+  connectedCallback() {
+    const root = this.attachShadow({ mode: 'open' })
+    root.innerHTML = `<style>
+      :host { display: block; background: #ddd }
+      :host(.wide) { background: var(--tone) }
+      ::slotted(b) { display: block; height: 30px; background: #d03030 }
+      p { margin: 0; height: 20px }
+    </style><slot name="name"></slot><div class="adopted"></div><slot></slot><p part="foot">foot</p>`
+    root.adoptedStyleSheets = [sheet]
+  }
+})
+const look = (e, what = 'backgroundColor') => getComputedStyle(e)[what].replace(/rgba?|[() ]/g, '')
+const [one, two] = document.querySelectorAll('my-box')
+saw('host', `${look(one)} ${look(two)}`)
+saw('slotted', look(one.querySelector('b')))
+saw('unslotted', look(one.querySelector('i')))
+saw('part', look(one.shadowRoot.querySelector('p')))
+saw('adopted', look(one.shadowRoot.querySelector('.adopted')))
+sheet.insertRule('.adopted { outline: 3px solid #000 }', 1)
+saw('inserted', look(two.shadowRoot.querySelector('.adopted'), 'outlineWidth'))
+// Rules added to the page's own sheet, before and after something has been drawn.
+const own = document.styleSheets[1]
+own.insertRule('#late { background: #d03030 }', own.cssRules.length)
+painted().then(() => {
+  own.insertRule('#late { background: #30a040 }', own.cssRules.length)
+  saw('late', look(late))
+  own.deleteRule(own.cssRules.length - 1)
+  saw('deleted', look(late))
+  const root = shut.attachShadow({ mode: 'closed' })
+  root.innerHTML = '<style>:host { background: #3050c0 } p { color: #fff }</style><p>p of its own</p>'
+  saw('closed', `${shut.shadowRoot} ${look(shut)}`)
+})
+</script>

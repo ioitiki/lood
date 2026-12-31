@@ -1,0 +1,22 @@
+<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="plain.css"><script src="report.js"></script>
+<style>
+  @font-face { font-family: Blocks; src: url(blocks.woff2) format('woff2') }
+  @font-face { font-family: Plain; src: url(blocks.ttf) }
+  @font-face { font-family: Late; src: url(blocks.ttf?late); font-display: swap }
+  span { font-size: 40px; line-height: 50px; white-space: pre }
+</style>
+<span class="at" id="woff2" style="left:20px;top:20px;font-family:Blocks,serif;color:#30a040">abc de</span>
+<span class="at" id="ttf" style="left:20px;top:80px;font-family:Plain,serif;color:#3050c0">abc de</span>
+<span class="at" id="made" style="left:20px;top:140px;color:#d03030">abc de</span>
+<script>
+document.fonts.ready.then(async () => {
+  // A letter of this font is as wide as it is high.
+  saw('woff2', woff2.offsetWidth); saw('ttf', ttf.offsetWidth)
+  const face = new FontFace('Made', 'url(blocks.woff2)')
+  document.fonts.add(await face.load())
+  made.style.fontFamily = 'Made'
+  saw('made', made.offsetWidth)
+  saw('check', `${document.fonts.check('20px Made')} ${document.fonts.check('20px Late')}`)
+  saw('late', (await document.fonts.load('20px Late')).length)
+})
+</script>

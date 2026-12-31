@@ -1,0 +1,13 @@
+<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="plain.css"><script src="report.js"></script>
+<style>div { height: 100px } div:nth-child(odd) { background: #ddeeff }</style>
+<body><script>
+for (let i = 0; i < 300; i++) document.body.append(Object.assign(document.createElement('div'), { textContent: `Row ${i}` }))
+let turns = 0
+addEventListener('wheel', () => turns++, { passive: true })
+const settled = () => { saw('place', scrollY); saw('heard', turns > 0) }
+addEventListener('scrollend', settled)
+saw('page', 'ready')
+// Most of the time a script keeps the page from doing anything else.
+const work = () => { const end = performance.now() + 80; while (performance.now() < end); }
+if (location.search === '?busy') setInterval(work, 100)
+</script>

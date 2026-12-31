@@ -1,0 +1,32 @@
+<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="plain.css"><script src="report.js"></script>
+<canvas class="at" id="a" width="200" height="150" style="left:20px;top:20px"></canvas>
+<canvas class="at" id="b" width="200" height="150" style="left:240px;top:20px"></canvas>
+<img class="at" id="copy" style="left:460px;top:20px">
+<img class="at" id="blob" style="left:20px;top:190px">
+<script>
+const at = (c, x, y) => c.getContext('2d').getImageData(x, y, 1, 1).data.join(',')
+addEventListener('load', async () => {
+  const img = new Image()
+  img.src = 'four.png'
+  await img.decode()
+  const g = a.getContext('2d')
+  g.fillStyle = '#ddd'; g.fillRect(0, 0, 200, 150)
+  g.drawImage(img, 10, 10, 128, 96)
+  g.beginPath(); g.arc(160, 110, 30, 0, Math.PI * 2); g.fillStyle = '#d03030'; g.fill()
+  g.strokeStyle = '#000'; g.lineWidth = 4; g.strokeRect(20, 115, 60, 25)
+  saw('image', `${at(a, 20, 20)} ${at(a, 130, 100)}`)
+  // A canvas as the source of another, of an image and of a bitmap.
+  const h = b.getContext('2d')
+  h.save(); h.translate(200, 0); h.scale(-1, 1); h.drawImage(a, 0, 0); h.restore()
+  saw('mirror', at(b, 179, 20))
+  const bitmap = await createImageBitmap(a, 10, 10, 64, 48)
+  h.drawImage(bitmap, 0, 102)
+  saw('bitmap', `${bitmap.width}x${bitmap.height} ${at(b, 5, 107)}`)
+  copy.src = a.toDataURL()
+  await copy.decode()
+  saw('url', `${copy.naturalWidth}x${copy.naturalHeight}`)
+  blob.src = URL.createObjectURL(await new Promise((r) => a.toBlob(r)))
+  await blob.decode()
+  saw('blob', `${blob.naturalWidth}x${blob.naturalHeight}`)
+})
+</script>

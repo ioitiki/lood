@@ -1,0 +1,14 @@
+<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="plain.css"><script src="report.js"></script>
+<div class="at" id="box" style="left:20px;top:20px;width:200px;height:40px;background:#d03030"></div>
+<script>
+window.expectsErrors = true
+onerror = (message, file, line) => { saw('caught', `${message} line ${line}`) }
+addEventListener('unhandledrejection', (e) => { e.preventDefault(); saw('refused', e.reason) })
+</script>
+<script>saw('before', 'ran'); null.nothing; saw('after', 'ran')</script>
+<script>this is no script</script>
+<script>
+Promise.reject('no')
+setTimeout(() => { throw new Error('late') }, 0)
+setTimeout(() => { box.style.background = '#30a040'; saw('next', 'ran') }, 20)
+</script>

@@ -7,14 +7,17 @@
 //   wait:MS          let time pass
 //   load             wait until the page is not loading
 //   quiet            wait until no picture has come for 300 ms
+//   settle           wait until everything the page has done so far is in the picture, however slow the machine is
 //   wheel:N[:DY]     N wheel steps of DY (100) px, one after each picture; prints latency
-//   flood:N[:DY]     N wheel steps every 8 ms, whatever comes back; prints the picture rate
+//   flood:N[:DY]     N wheel steps every 8 ms, whatever comes back; prints the picture rate, and how many were
+//                    painted ahead while the page was busy
 //   move:X,Y  click:X,Y[:BUTTON]  hold:X,Y  release  drag:X,Y,X2,Y2  type:TEXT  key:NAME  paste:TEXT  copy
 //   go:URL back forward reload stop
 //   size:WxH[@S]  dark:0|1  visible:0|1  find:TEXT  scroll:Y
 //   answer:yes|no|hush|=TEXT   answer the question of alert, confirm or prompt (with --asks)
 //   pick:N           choose row N of the menu of a select, -1 for none
 //   title            print the title
+//   until:TEXT       wait until the title has TEXT in it
 //   shot:FILE        write the last picture as PNG
 //   cpu:MS           what the page process uses while nothing happens
 //   kill             kill -9 the page
@@ -47,7 +50,7 @@ for (let i = 2; i < process.argv.length; i++) {
   else rest.push(a)
 }
 const url = rest.shift()
-if (!url) { console.error(fs.readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 28).join('\n')); process.exit(2) }
+if (!url) { console.error(fs.readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 27).join('\n')); process.exit(2) }
 
 const t0 = performance.now()
 const ms = (n) => n.toFixed(1)
@@ -134,6 +137,27 @@ async function until(what, test, limit = opt.timeout) {
   return true
 }
 const quiet = (n = 300) => until('quiet', () => performance.now() - lastPic > n, 10000)
+// A silent page may only be slow. But it obeys a command, paints, and only then takes the next command, and it always
+// answers `copy`: when two answers in a row come without a picture between them, there is nothing left to paint.
+async function painted() {
+  for (let calm = 0; calm < 2;) {
+    const from = notes.length, was = pics
+    send({ op: 'copy' })
+    if (!await until('an answer', () => notes.slice(from).some((n) => n.op === 'copied'))) return false
+    calm = pics === was ? calm + 1 : 0
+  }
+  return true
+}
+async function settle(limit = 10000) {
+  const end = performance.now() + limit
+  while (await painted()) {
+    // What goes by the clock, such as the next image of a GIF, gets the time to come.
+    const was = pics
+    await sleep(300)
+    if (!await painted() || pics === was) return
+    if (performance.now() > end) return say('TIMEOUT waiting for the page to settle')
+  }
+}
 function stats(all) {
   const s = [...all].sort((a, b) => a - b)
   if (!s.length) return 'nothing'
@@ -193,6 +217,7 @@ async function step(s) {
       break
     }
     case 'quiet': await quiet(); break
+    case 'settle': await settle(); break
     case 'wheel': {
       const [n, dy = 100] = arg.split(':').map(Number)
       await quiet(100)
@@ -201,7 +226,7 @@ async function step(s) {
         const y = pic?.y
         const began = performance.now()
         send({ op: 'wheel', x: pointer.x, y: pointer.y, dx: 0, dy })
-        const p = await nextPicture(500)
+        const p = await nextPicture()
         if (!p) { say(`no picture for wheel ${i} at y=${y}`); break }
         all.push(performance.now() - began)
         await sleep(20)
@@ -212,8 +237,8 @@ async function step(s) {
     case 'flood': {
       const [n, dy = 24] = arg.split(':').map(Number)
       const p0 = pics, began = performance.now(), times = []
-      let last = began
-      const watch = () => { const t = performance.now(); times.push(t - last); last = t; onPicture.push(watch) }
+      let last = began, ahead = 0
+      const watch = () => { const t = performance.now(); times.push(t - last); last = t; if (pic.seq >>> 31) ahead++; onPicture.push(watch) }
       onPicture.push(watch)
       for (let i = 0; i < n; i++) {
         send({ op: 'wheel', x: pointer.x, y: pointer.y, dx: 0, dy })
@@ -221,7 +246,7 @@ async function step(s) {
       }
       const took = performance.now() - began
       onPicture = onPicture.filter((f) => f !== watch)
-      say(`flood: ${pics - p0} pictures in ${ms(took)} ms = ${((pics - p0) * 1000 / took).toFixed(0)}/s, gaps ${stats(times)}`)
+      say(`flood: ${pics - p0} pictures in ${ms(took)} ms = ${((pics - p0) * 1000 / took).toFixed(0)}/s, ${ahead} painted ahead, gaps ${stats(times)}`)
       break
     }
     case 'move': [pointer.x, pointer.y] = arg.split(',').map(Number); send({ op: 'move', ...pointer }); await sleep(120); break
@@ -291,6 +316,7 @@ async function step(s) {
     }
     case 'pick': if (await until('a menu', () => list, 3000)) { send({ op: 'pick', seq: list, at: +arg }); list = 0; await sleep(150) } break
     case 'title': await sleep(100); say('title', JSON.stringify(state.title)); break
+    case 'until': if (!await until(`the title ${JSON.stringify(arg)}`, () => state.title?.includes(arg))) say('the title is', JSON.stringify(state.title)); break
     case 'shot': png(path.resolve(opt.out, arg || 'shot.png'), pic); break
     case 'icon': if (icon) png(path.resolve(opt.out, arg || 'icon.png'), icon); else say('no icon'); break
     case 'thumb': if (thumb) png(path.resolve(opt.out, arg || 'thumb.png'), thumb); else say('no thumbnail'); break

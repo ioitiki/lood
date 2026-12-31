@@ -1,0 +1,16 @@
+<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="plain.css"><script src="report.js"></script>
+<style>#part:target { background: #30a040 }</style>
+<body style="height:3000px">
+<a class="at" href="#part" style="left:20px;top:20px;width:100px;height:30px">Part</a>
+<a class="at" href="history-next.html" target="_blank" style="left:20px;top:70px;width:100px;height:30px">New tab</a>
+<button class="at" id="push" style="left:20px;top:120px;width:100px;height:30px">Push</button>
+<p class="at" id="where" style="left:20px;top:170px"></p>
+<div class="at" id="part" style="left:20px;top:1000px;width:300px;height:100px">The part</div>
+<script>
+addEventListener('hashchange', async () => { await painted(); saw('hash', `${location.hash || 'none'} at ${scrollY}`) })
+// The address is to be seen in the page too: the probe's `back` and `forward` wait for a picture.
+const tell = () => { const at = location.pathname + location.search; saw('address', at); where.textContent = at }
+push.onclick = () => { history.pushState({ n: 7 }, '', 'pushed?n=7'); tell() }
+addEventListener('popstate', (e) => { tell(); saw('state', JSON.stringify(e.state)) })
+saw('page', 'ready')
+</script>
