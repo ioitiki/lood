@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/media/banner.svg" width="100%" alt="lood: a web browser that takes on the color of the page you're on.">
+  <img src="docs/media/banner.svg" width="100%" alt="lood. Insanely fast. Stupidly smooth.">
 </p>
 
 <p align="center">
