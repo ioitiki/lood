@@ -137,10 +137,10 @@ priv fn ask_sheet(s: St, mut v: ui.View<Msg>, pal: Pal, t: Tab, open: bool, k: f
     v.stack("ask", ui.Box { h: .Fill }) { mut v =>
         let veil = v.style(ui.Style { bg: .Some(black(mix(0.16, 0.34, pal.dark) * a)) })
         v.rect("veil", ui.Box { h: .Fill, style: veil })
-        // The page under it gets nothing, and a click beside the sheet doesn't answer it.
+        // The page under it gets nothing, and a click beside the sheet doesn't answer it. A line may still begin there.
         if open {
             let id = t.id
-            v.on_input({ move e => match e.kind { .Key { .. } | .Text { .. } | .Composing { .. } | .Wheel { .. } => .Pass, .Down { .. } => .Send(Msg.AskFocus { id }), _ => .Take } })
+            v.on_input({ move e => match e.kind { .Key { .. } | .Text { .. } | .Composing { .. } | .Wheel { .. } => .Pass, .Down { button: .Right, .. } => .Pass, .Down { .. } => .Send(Msg.AskFocus { id }), _ => .Take } })
         }
         v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { left: 16.0, top: 16.0, right: 16.0, bottom: 16.0 + h * 0.14 + 10.0 * (1.0 - a) } }) { mut v =>
             let st = v.style(ui.Style {
@@ -157,7 +157,7 @@ priv fn ask_sheet(s: St, mut v: ui.View<Msg>, pal: Pal, t: Tab, open: bool, k: f
                 }
                 ask_ways(mut v, pal, t)
             }
-            if open { v.on_input_masked(ui.InputMask.of(.Down)) { move e => match e.kind { .Down { .. } => .Send(Msg.AskFocus { id: t.id }), _ => .Pass } } }
+            if open { v.on_input_masked(ui.InputMask.of(.Down)) { move e => match e.kind { .Down { button: .Right, .. } => .Pass, .Down { .. } => .Send(Msg.AskFocus { id: t.id }), _ => .Pass } } }
         }
     }
 }

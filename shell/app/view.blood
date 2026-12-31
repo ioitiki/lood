@@ -33,6 +33,7 @@ fn draw(s: St, mut v: ui.View<Msg>) {
         bar(s, mut v, pal)
         menu(s, mut v, pal)
         toast(s, mut v, pal, x)
+        stroke_over(s, mut v, pal)
     }
 }
 

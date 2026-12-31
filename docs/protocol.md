@@ -93,10 +93,13 @@ waits, so that the two never write at once.
 
 ## The menu of a page
 
-A press of the right button goes to the page first, as `down` and `up` with a `seq`. The page tells of the link under
-the pointer (`hover`) and then answers with `edit`, and the window opens its menu by that, or doesn't when the page has
-called off `contextmenu`. A page that is silent for 200 ms gets the menu as things were last known. With Shift the menu
-comes at once and the page hears nothing.
+The window keeps a press of the right button to itself until the button is up, since a line may be drawn with it: an L,
+down and then right, closes the tab. Of such a line the page hears nothing but where the pointer is afterwards (`move`).
+
+A click goes to the page first, as `down` and `up` with a `seq`. The page tells of the link under the pointer (`hover`)
+and then answers with `edit`, and the window opens its menu by that, or doesn't when the page has called off
+`contextmenu`. A page that is silent for 200 ms gets the menu as things were last known. With Shift the menu comes at
+once, before the button is up, and the page hears nothing.
 
 ## Closing a tab
 

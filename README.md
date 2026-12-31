@@ -133,6 +133,9 @@ and forward are <kbd>⌘[</kbd> and <kbd>⌘]</kbd>.
 | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>C</kbd> | copy the address |
 | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>L</kbd> | light or dark |
 
+Hold the right button on a page, draw an L, down and then right, and let go: the tab closes. That is why a page's
+right-click menu opens only when the button comes up. <kbd>Esc</kbd> calls a line off.
+
 Right click a tab, a page, or the name or dot of a space for what else can be done with it. Double click the name of a
 space to change it. Some pages have a right-click menu of their own; with <kbd>Shift</kbd> lood's opens instead.
 

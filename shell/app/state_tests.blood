@@ -7,9 +7,13 @@ priv fn with_tabs(n: u64) -> (St, Vec<u64>) {
     (s, ids)
 }
 
+/// As the window does it: what an update sends on is done before anything else.
 priv fn send(mut s: St, move m: Msg) {
     let cmds = ui.Cmds.new<Msg>()
     update(mut s, move m, mut cmds)
+    let next: Vec<Msg> = []
+    cmds.drain({ move e => match move e { .Send { msg } => next.push(move msg), _ => {} } })
+    for x in move next { send(mut s, move x) }
 }
 
 priv fn drag(kind: ui.DragKind, x: f32, y: f32, dy: f32, top: f32) -> ui.DragEvent {
@@ -1284,11 +1288,18 @@ priv fn right_press(mut s: St, id: u64, mods: ui.Mods = ui.Mods {}) {
     send(mut s, .Page { id, ev: ui.InputEvent { mods, ..point(card, .Down { button: .Right, clicks: 1 }, card.x + 40.0, card.y + 50.0) } })
 }
 
+/// Pressed at 40, 50 of the page and let go `dx`, `dy` from there.
+priv fn right_click(mut s: St, id: u64, dx: f32 = 0.0, dy: f32 = 0.0) {
+    right_press(mut s, id)
+    let card = s.card(id)
+    send(mut s, .Page { id, ev: point(card, .Up { button: .Right }, card.x + 40.0 + dx, card.y + 50.0 + dy) })
+}
+
 test "a page's menu waits for what the page says of it" {
     let (s, ids) = with_tabs(1)
     let id = ids[0]
     s.now = 5_000_000_000
-    right_press(mut s, id)
+    right_click(mut s, id)
     assert s.menu is .None
     assert told(s, id, "up") is .Some(c) && c.button == 2 && c.seq == 0
     let .Some(c) = told(s, id, "down") else { assert false; return }
@@ -1301,7 +1312,7 @@ test "a page's menu waits for what the page says of it" {
     assert s.menu is .Some(m) && m.page && m.tab == id && m.link == "https://site0.com/next"
     assert s.tabs[s.find(id) ?? 0].chosen == 2
     // The page has a menu of its own.
-    right_press(mut s, id)
+    right_click(mut s, id)
     assert s.menu is .None
     let again = told(s, id, "down") ?? Cmd {}
     assert again.seq != c.seq
@@ -1309,15 +1320,62 @@ test "a page's menu waits for what the page says of it" {
     s.now += SOON_NS * 2
     assert !s.menu_due() && s.menu is .None
     // It is busy.
-    right_press(mut s, id)
+    right_click(mut s, id)
     assert !s.menu_due()
     s.now += SOON_NS
     assert s.menu_due() && s.menu is .Some(_)
-    // And with Shift nobody is asked.
+    // And with Shift nobody is asked, and nobody waits for the button to come up.
     send(mut s, .MenuShut)
     let n = s.orders.len()
     right_press(mut s, id, ui.Mods { shift: true })
-    assert s.menu is .Some(_) && s.orders.len() == n
+    assert s.menu is .Some(_) && s.orders.len() == n && !s.stroke.open
+}
+
+test "a page hears of the right button once it is up" {
+    let (s, ids) = with_tabs(1)
+    let id = ids[0]
+    s.now = 5_000_000_000
+    let n = s.orders.len()
+    right_press(mut s, id)
+    assert s.orders.len() == n && s.menu is .None && s.soon is .None
+    let card = s.card(id)
+    send(mut s, .Page { id, ev: point(card, .Up { button: .Right }, card.x + 40.0, card.y + 50.0) })
+    assert told(s, id, "down") is .Some(c) && c.x == 40.0 && c.y == 50.0
+    assert told(s, id, "up") is .Some(_)
+    // From then on it has been used, and is asked before it goes.
+    send(mut s, .CloseThis)
+    assert s.find(id) is .Some(_) && told(s, id, "close") is .Some(_)
+}
+
+test "with Ctrl the right button is the page's at once" {
+    let (s, ids) = with_tabs(1)
+    right_press(mut s, ids[0], ui.Mods { cmd: true })
+    assert told(s, ids[0], "down") is .Some(c) && c.button == 2 && !s.stroke.open
+}
+
+test "a hand that slips a little still clicks" {
+    let (s, ids) = with_tabs(1)
+    let id = ids[0]
+    s.now = 5_000_000_000
+    s.tabs[s.find(id) ?? 0].zoom = 2.0
+    right_click(mut s, id, 9.0, -8.0)
+    // The page hears where it went down, and the menu comes where the pointer is.
+    assert told(s, id, "down") is .Some(c) && c.x == 20.0 && c.y == 25.0
+    assert told(s, id, "move") is .None
+    s.now += SOON_NS
+    let card = s.card(id)
+    assert s.menu_due() && s.menu is .Some(m) && m.x == card.x + 49.0 && m.y == card.y + 42.0
+}
+
+test "a page that is gone has our menu as soon as the button is up" {
+    let (s, ids) = with_tabs(1)
+    let i = s.find(ids[0]) ?? 0
+    s.tabs[i].live = false
+    s.tabs[i].error = "It crashed."
+    right_press(mut s, ids[0])
+    assert s.menu is .None
+    right_click(mut s, ids[0])
+    assert s.menu is .Some(m) && m.page && told(s, ids[0], "down") is .None
 }
 
 test "the menu does what the keys do" {
@@ -1787,4 +1845,293 @@ test "what a form says goes when the page is another size" {
     assert s.said.open
     send(mut s, .Zoom { by: 1.0 })
     assert !s.said.open
+}
+
+/// The right button goes down on a page and is drawn along `legs`, each as far as it says. Where that ends.
+priv fn trace(mut s: St, id: u64, legs: Vec<(f32, f32)>, steps: u64 = 12) -> (f32, f32) {
+    let card = s.card(id)
+    let (x, y) = (card.x + card.w * 0.5, card.y + card.h * 0.4)
+    send(mut s, .Page { id, ev: point(card, .Down { button: .Right, clicks: 1 }, x, y) })
+    go_on(mut s, id, (x, y), legs, steps)
+}
+
+priv fn go_on(mut s: St, id: u64, from: (f32, f32), legs: Vec<(f32, f32)>, steps: u64 = 12) -> (f32, f32) {
+    let card = s.card(id)
+    let (x, y) = from
+    for l in legs {
+        for k in 1..steps + 1 {
+            let t = k.to_f32() / steps.to_f32()
+            send(mut s, .Page { id, ev: point(card, .Move, x + l.0 * t, y + l.1 * t) })
+        }
+        x += l.0
+        y += l.1
+    }
+    (x, y)
+}
+
+priv fn let_go(mut s: St, id: u64, at: (f32, f32)) { send(mut s, .Page { id, ev: point(s.card(id), .Up { button: .Right }, at.0, at.1) }) }
+
+priv fn stroke(mut s: St, id: u64, legs: Vec<(f32, f32)>) {
+    let at = trace(mut s, id, legs)
+    let_go(mut s, id, at)
+}
+
+/// Down, then right.
+priv fn an_l() -> Vec<(f32, f32)> { [(0.0, 140.0), (120.0, 0.0)] }
+
+test "an L drawn with the right button closes the tab" {
+    let (s, ids) = with_tabs(2)
+    stroke(mut s, ids[1], an_l())
+    assert s.find(ids[1]) is .None && s.focused() == ids[0] && s.menu is .None
+    // Its page has heard of no button.
+    for op in ["down", "up", "close"] { assert told(s, ids[1], op) is .None }
+    send(mut s, .Reopen)
+    assert s.focused_ix() is .Some(i) && s.tabs[i].url == "https://site1.com/"
+}
+
+test "a page someone has worked in is asked before an L closes it" {
+    let (s, ids) = with_tabs(1)
+    s.now = 5_000_000_000
+    type_in(mut s, ids[0], "a")
+    stroke(mut s, ids[0], an_l())
+    assert s.find(ids[0]) is .Some(_) && told(s, ids[0], "close") is .Some(_)
+    // One that hangs goes all the same.
+    s.now += LEAVE_NS
+    assert s.leave_due() && s.find(ids[0]) is .None
+}
+
+test "in a split an L closes the half it is drawn on" {
+    for on in 0..2u64 {
+        let (s, ids) = with_tabs(2)
+        send(mut s, .Split { id: ids[0] })
+        stroke(mut s, ids[on], an_l())
+        assert s.find(ids[on]) is .None && s.find(ids[1 - on]) is .Some(_)
+    }
+}
+
+test "an L puts a pinned tab to sleep, and says so" {
+    let (s, ids) = with_tabs(1)
+    let _ = trace(mut s, ids[0], an_l())
+    assert stroke_words(s) == "Close tab"
+    send(mut s, .Pin { id: ids[0] })
+    let at = trace(mut s, ids[0], an_l())
+    assert stroke_words(s) == "Put to sleep"
+    let_go(mut s, ids[0], at)
+    assert s.find(ids[0]) is .Some(_) && !s.awake(ids[0])
+}
+
+test "a line that is no L does nothing, and opens no menu" {
+    let lines: Vec<Vec<(f32, f32)>> = [
+        [(0.0, 140.0)], [(140.0, 0.0)], [(0.0, -140.0)], [(-140.0, 0.0)], [(100.0, 100.0)], [(0.0, 140.0), (-120.0, 0.0)]
+        [(120.0, 0.0), (0.0, 140.0)], [(0.0, -140.0), (120.0, 0.0)], [(0.0, 140.0), (0.0, -140.0)], [(0.0, 140.0), (120.0, 0.0), (0.0, -140.0)]
+        [(-120.0, 0.0), (0.0, -140.0)], [(0.0, 140.0), (120.0, 0.0), (-120.0, 0.0)]
+    ]
+    for legs in lines {
+        let (s, ids) = with_tabs(1)
+        stroke(mut s, ids[0], legs)
+        assert s.focused() == ids[0] && s.menu is .None && s.soon is .None && !s.stroke.open
+        for op in ["down", "up", "close"] { assert told(s, ids[0], op) is .None }
+        // Nor has anyone done something in the page.
+        send(mut s, .CloseThis)
+        assert s.find(ids[0]) is .None
+    }
+}
+
+test "what letting go will do is known while the line is drawn" {
+    let (s, ids) = with_tabs(1)
+    let id = ids[0]
+    let at = trace(mut s, id, [(0.0, 140.0)])
+    assert s.stroke.open && !s.stroke.does
+    at = go_on(mut s, id, at, [(120.0, 0.0)])
+    assert s.stroke.does && s.stroke.act == .CloseTab
+    // Whoever changes their mind goes on.
+    at = go_on(mut s, id, at, [(0.0, -90.0)])
+    assert !s.stroke.does
+    let_go(mut s, id, at)
+    assert s.find(id) is .Some(_) && !s.stroke.open
+}
+
+test "Escape gives a line up and nothing else" {
+    let (s, ids) = with_tabs(1)
+    let id = ids[0]
+    let i = s.find(id) ?? 0
+    s.tabs[i].find.open = true
+    let at = trace(mut s, id, an_l())
+    send(mut s, .Page { id, ev: key(.Escape) })
+    assert !s.stroke.open && !s.stroke.does && s.tabs[i].find.open && told(s, id, "key") is .None
+    // The pointer is the page's again.
+    at = go_on(mut s, id, at, [(0.0, 30.0), (30.0, 0.0)])
+    assert told(s, id, "move") is .Some(_)
+    let_go(mut s, id, at)
+    assert s.find(id) is .Some(_) && s.menu is .None && s.soon is .None
+    // The button coming up is not the page's either: nobody has done anything in it.
+    send(mut s, .CloseThis)
+    assert s.find(id) is .None
+}
+
+test "a click that breaks a line off is for nobody" {
+    let (s, ids) = with_tabs(1)
+    let id = ids[0]
+    let (x, y) = trace(mut s, id, an_l())
+    let card = s.card(id)
+    let left: ui.InputKind = .Down { button: .Left, clicks: 1 }
+    send(mut s, .Page { id, ev: ui.InputEvent { time_ns: 70, ..point(card, .Cancel, x, y) } })
+    assert !s.stroke.open && !s.stroke.does
+    send(mut s, .Page { id, ev: ui.InputEvent { time_ns: 70, ..point(card, left.clone(), x, y) } })
+    send(mut s, .Page { id, ev: ui.InputEvent { time_ns: 80, ..point(card, .Up { button: .Left }, x, y) } })
+    let_go(mut s, id, (x, y))
+    assert s.find(id) is .Some(_) && told(s, id, "down") is .None && told(s, id, "up") is .None
+    send(mut s, .Page { id, ev: ui.InputEvent { time_ns: 90, ..point(card, move left, x, y) } })
+    assert told(s, id, "down") is .Some(c) && c.button == 0
+}
+
+test "a line ends with whatever else is done" {
+    let (s, ids) = with_tabs(2)
+    let at = trace(mut s, ids[1], an_l())
+    // What the window does by itself is no such thing.
+    send(mut s, .Tick)
+    send(mut s, .ToastOver { n: 0 })
+    assert s.stroke.open && s.stroke.does
+    send(mut s, .Step { by: -1 })
+    assert !s.stroke.open && s.focused() == ids[0]
+    let_go(mut s, ids[0], at)
+    assert s.find(ids[0]) is .Some(_) && s.find(ids[1]) is .Some(_) && s.menu is .None
+}
+
+test "a line ends when its tab goes" {
+    let (s, ids) = with_tabs(2)
+    let at = trace(mut s, ids[1], an_l())
+    hear(mut s, ids[1], Note { op: "close" })
+    // Before the window has seen to it, and after.
+    let t = s.clone()
+    let_go(mut t, ids[0], at)
+    assert t.find(ids[0]) is .Some(_) && t.menu is .None && t.soon is .None && !t.stroke.open
+    s.settle()
+    assert !s.stroke.open
+}
+
+test "an L closes a page that keeps asking" {
+    let (s, ids) = with_tabs(1)
+    let id = ids[0]
+    s.now = 5_000_000_000
+    hear(mut s, id, asked("alert", 1))
+    assert s.asking(id)
+    right_click(mut s, id)
+    s.now += SOON_NS
+    assert s.asking(id) && !s.menu_due() && s.menu is .None && told(s, id, "down") is .None
+    stroke(mut s, id, an_l())
+    assert s.find(id) is .None
+}
+
+test "a line without end stays short, and an L of many points is one" {
+    let (s, ids) = with_tabs(1)
+    let at = trace(mut s, ids[0], [(0.0, 300.0), (260.0, 0.0)], 900)
+    assert s.stroke.line.len() > 60 && s.stroke.line.len() <= MOST_PTS && s.stroke.does
+    let round: Vec<(f32, f32)> = [(200.0, 0.0), (0.0, 200.0), (-200.0, 0.0), (0.0, -200.0)]
+    for _ in 0..8 { at = go_on(mut s, ids[0], at, round, 100); assert s.stroke.line.len() <= MOST_PTS }
+    let last = s.stroke.line[s.stroke.line.len() - 1]
+    assert last.x == at.0 && last.y == at.1
+    let_go(mut s, ids[0], at)
+    assert s.find(ids[0]) is .Some(_)
+}
+
+test "nothing says what is under the pointer while a line is drawn" {
+    let (s, ids) = with_tabs(1)
+    let id = ids[0]
+    s.now = 5_000_000_000
+    s.over = id
+    let at = trace(mut s, id, [(0.0, 140.0)])
+    hear(mut s, id, Note { op: "hover", text: "A picture", url: "https://there.org/" })
+    s.now += TIP_NS
+    assert !s.tip_up() && !s.link_up()
+    let_go(mut s, id, at)
+    assert s.tip_up() && s.link_up()
+}
+
+test "after a line the page hears where the pointer is" {
+    let (s, ids) = with_tabs(1)
+    let id = ids[0]
+    let i = s.find(id) ?? 0
+    s.tabs[i].zoom = 2.0
+    let card = s.card(id)
+    let at = trace(mut s, id, [(0.0, 140.0)])
+    assert told(s, id, "move") is .None
+    let_go(mut s, id, at)
+    assert told(s, id, "move") is .Some(c) && c.x == (at.0 - card.x) / 2.0 && c.y == (at.1 - card.y) / 2.0
+    at = trace(mut s, id, [(90.0, 0.0)])
+    send(mut s, .Page { id, ev: ui.InputEvent { rect: card, ..key(.Escape) } })
+    assert told(s, id, "move") is .Some(c) && c.x == (at.0 - card.x) / 2.0 && c.y == (at.1 - card.y) / 2.0
+    // Not while it waits for an answer.
+    hear(mut s, id, asked("alert", 1))
+    let n = s.orders.len()
+    stroke(mut s, id, [(0.0, 140.0)])
+    assert s.orders.len() == n
+}
+
+/// From 0 to 1, and always the same for the same seed.
+priv fn roll(mut seed: u32) -> f32 {
+    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+    (seed >> 8).to_f32() / 16777216.0
+}
+priv fn some(mut seed: u32, from: f32, to: f32) -> f32 { mix(from, to, roll(mut seed)) }
+
+/// `n` points on each leg of a way, none quite where it should be.
+priv fn along(turns: Vec<(f32, f32)>, n: u64, mut seed: u32, tremble: f32) -> Vec<ui.canvas.Pt> {
+    let v: Vec<ui.canvas.Pt> = [ui.canvas.Pt.new(turns[0].0, turns[0].1)]
+    for i in 1..turns.len() {
+        for k in 1..n + 1 {
+            let t = k.to_f32() / n.to_f32()
+            v.push(ui.canvas.Pt.new(mix(turns[i - 1].0, turns[i].0, t) + some(mut seed, -tremble, tremble), mix(turns[i - 1].1, turns[i].1, t) + some(mut seed, -tremble, tremble)))
+        }
+    }
+    v
+}
+
+test "an L by hand is neither straight nor upright nor sharp" {
+    let missed = ""
+    for k in 0..600u32 {
+        let seed = k * 7919 + 1
+        let (a, lean, tilt) = (some(mut seed, 40.0, 440.0), some(mut seed, -0.3, 0.3), some(mut seed, -0.3, 0.3))
+        let b = std.f32.max(a * some(mut seed, 0.3, 1.8), 36.0)
+        let c = (300.0 + a * std.f32.sin(lean), 200.0 + a * std.f32.cos(lean))
+        let end = (c.0 + b * std.f32.cos(tilt), c.1 + b * std.f32.sin(tilt))
+        let cut = some(mut seed, 0.0, 0.4)
+        let (u, w) = ((mix(c.0, 300.0, cut), mix(c.1, 200.0, cut)), (mix(c.0, end.0, cut), mix(c.1, end.1, cut)))
+        let mid = ((u.0 + c.0 * 2.0 + w.0) * 0.25, (u.1 + c.1 * 2.0 + w.1) * 0.25)
+        let line = along([(300.0, 200.0), u, mid, w, end], 2 + k.to_u64() % 14, mut seed, 2.0)
+        if ways(line) != "DR" { missed.push(" $k:${ways(line)}") }
+    }
+    assert missed == ""
+}
+
+priv fn pts(v: Vec<(f32, f32)>) -> Vec<ui.canvas.Pt> {
+    let line: Vec<ui.canvas.Pt> = []
+    for p in v { line.push(ui.canvas.Pt.new(p.0, p.1)) }
+    line
+}
+
+test "a flick is an L, and so is one with a hook at its end" {
+    assert ways(pts([(300.0, 200.0), (302.0, 260.0), (306.0, 330.0), (360.0, 338.0), (430.0, 336.0)])) == "DR"
+    assert ways(pts([(300.0, 200.0), (300.0, 300.0), (380.0, 300.0), (384.0, 288.0)])) == "DR"
+    assert ways(pts([(300.0, 200.0), (296.0, 192.0), (300.0, 300.0), (380.0, 300.0)])) == "DR"
+}
+
+test "a slide of the hand is no L" {
+    let taken: u64 = 0
+    for k in 0..2000u32 {
+        let seed = k * 104729 + 3
+        // As long as a slip and as long as a page, any way, and never quite straight.
+        let (round, long, bend) = (some(mut seed, 0.0, 6.2832), some(mut seed, 12.0, if k % 2 == 0 { 60.0 } else { 400.0 }), some(mut seed, -0.05, 0.05))
+        let (dx, dy) = (std.f32.cos(round) * long, std.f32.sin(round) * long)
+        let line = along([(500.0, 400.0), (500.0 + dx * 0.5 - dy * bend, 400.0 + dy * 0.5 + dx * bend), (500.0 + dx, 400.0 + dy)], 8, mut seed, 2.0)
+        if ways(line) == "DR" { taken += 1 }
+    }
+    assert "$taken" == "0"
+}
+
+test "a press that hardly moves says nothing" {
+    assert ways([]) == "" && ways(pts([(5.0, 5.0)])) == "" && ways(pts([(5.0, 5.0), (5.0, 5.0)])) == ""
+    assert ways(pts([(300.0, 200.0), (306.0, 208.0), (311.0, 204.0)])) == ""
+    assert ways(pts([(300.0, 200.0), (300.0, 340.0)])) == "D" && ways(pts([(300.0, 200.0), (300.0, 340.0), (300.0, 200.0)])) == "DU"
+    assert ways(pts([(300.0, 200.0), (400.0, 300.0)])) == "?"
 }

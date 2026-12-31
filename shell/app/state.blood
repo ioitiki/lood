@@ -173,6 +173,8 @@ pub struct St {
     soon: Option<Menu> = .None
     soon_at: u64 = 0
     soon_n: u32 = 0
+    /// The line drawn with the right button, or the last one while it fades.
+    stroke: Stroke = Stroke {}
     naming: Option<Naming> = .None
     /// The menu of a field in a page, or the last one while it fades.
     choice: Choice = Choice {}
@@ -631,6 +633,7 @@ fn St.settle(mut s: St) {
     s.keep_finds()
     if s.choice.open && !s.on_show(s.choice.tab) { s.shut_choice() }
     if s.said.open && !s.on_show(s.said.tab) { s.said.open = false }
+    if !s.on_show(s.stroke.tab) { s.drop_stroke() }
     // Whatever was under the pointer went with its page.
     if s.over != 0 && !s.on_show(s.over) {
         if s.find(s.over) is .Some(i) { s.tabs[i].link = ""; s.tabs[i].cursor = .Default }

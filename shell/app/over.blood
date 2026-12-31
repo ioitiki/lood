@@ -267,8 +267,7 @@ fn toast(s: St, mut v: ui.View<Msg>, pal: Pal, x: f32) {
 
 /// Where the link under the pointer leads.
 fn link_mark(s: St, mut v: ui.View<Msg>, pal: Pal, x: f32) {
-    let link = match s.find(s.over) { .Some(i) => s.tabs[i].link != "", .None => false }
-    let k = v.spring("link", if link { 100.0 } else { 0.0 }, QUICK) / 100.0
+    let k = v.spring("link", if s.link_up() { 100.0 } else { 0.0 }, QUICK) / 100.0
     if k < 0.01 { return }
     let over = v.style(ui.Style { overlay: true, blocks_input: false })
     v.col("link", ui.Box { h: .Fill, justify: .End, style: over, pad: ui.Insets { left: x + 10.0, top: 0.0, right: 0.0, bottom: PAD + 10.0 } }) { mut v =>

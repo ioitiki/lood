@@ -169,7 +169,7 @@ priv fn icons(mut s: St, mut r: ui.app.Runner<ui.app.Main, Msg>, session: str) -
 
 priv fn cursor(s: St) -> ui.PointerCursor {
     if s.resizing { return .ResizeEW }
-    if s.choice.open { return .Default }
+    if s.choice.open || s.stroke.shows() { return .Default }
     match s.find(s.over) { .Some(i) => s.tabs[i].cursor, .None => .Default }
 }
 

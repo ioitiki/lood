@@ -1,0 +1,211 @@
+/// Lines drawn over a page with the right button down. An L, down and then right, closes the tab. The page has no part
+/// in it, so it works on one that hangs as well.
+namespace lood
+
+pub struct Stroke {
+    /// The button is down. After that the line only fades.
+    open: bool = false
+    tab: u64 = 0
+    /// Its way through the window, from where the button went down.
+    line: Vec<ui.canvas.Pt> = []
+    /// What letting go does, or did last, and whether the line as it is means that.
+    act: Act = .CloseTab
+    does: bool = false
+    /// How many there were: each fades by itself.
+    n: u64 = 0
+    /// When the pointer was taken from it.
+    broke: Option<u64> = .None
+}
+
+/// What a line does, by its ways: down, up, left and right.
+priv fn meant(ways: str) -> Option<Act> { match ways { "DR" => .Some(.CloseTab), _ => .None } }
+
+/// The least there is between two points, and the most points. A canvas has no room for more.
+priv const STEP: f32 = 4.0
+const MOST_PTS: u64 = 200
+/// What strays less than this from a straight line is straight, and what is shorter than this says nothing.
+priv const SLIP: f32 = 10.0
+priv const LEG: f32 = 20.0
+
+/// The pointer, and Escape, while a line is drawn or where one begins. False: this is for the page.
+fn stroke_input(mut s: St, i: u64, e: ui.InputEvent, mut cmds: ui.Cmds<Msg>) -> bool {
+    let id = s.tabs[i].id
+    let mods = mod_bits(e.mods)
+    let at = ui.canvas.Pt.new(e.rect.x + e.x, e.rect.y + e.y)
+    if e.kind is .Down { button, .. } {
+        // This press took the pointer from the line, and that is all it was for.
+        if s.stroke.broke == .Some(e.time_ns) { return true }
+        if !(button is .Right) || mods == MOD_SHIFT || mods != 0 && s.tabs[i].link == "" { return false }
+        s.press(id)
+        s.stroke = Stroke { open: true, tab: id, line: [at], n: s.stroke.n + 1 }
+        return true
+    }
+    if s.stroke.tab != id { s.drop_stroke() }
+    if !s.stroke.open { return false }
+    let (zoom, asks) = (s.tabs[i].zoom, s.tabs[i].ask.open)
+    match e.kind {
+        .Move => { let _ = s.draw_on(at) }
+        .Up { button: .Right } => {
+            let said = s.draw_on(at)
+            s.stroke.open = false
+            if said == "" {
+                // It was a click, where the button went down.
+                let from = s.stroke.line[0]
+                if !asks { s.right_click(Menu { x: at.x, y: at.y, tab: id, link: s.tabs[i].link.clone(), page: true }, (from.x - e.rect.x) / zoom, (from.y - e.rect.y) / zoom, mods) }
+                return true
+            }
+            if s.stroke.does { cmds.send(act_msg(s.stroke.act)) }
+        }
+        .Key { key: .Escape, .. } => s.drop_stroke()
+        .Cancel => { s.drop_stroke(); s.stroke.broke = .Some(e.time_ns) }
+        _ => return false
+    }
+    // The page has missed where the pointer went.
+    if !s.stroke.open && !asks {
+        let to = s.stroke.line[s.stroke.line.len() - 1]
+        s.tell(id, Cmd { op: "move", x: (to.x - e.rect.x) / zoom, y: (to.y - e.rect.y) / zoom, buttons: s.held, mods })
+    }
+    true
+}
+
+/// The line ends, and nothing comes of it.
+fn St.drop_stroke(mut s: St) { if s.stroke.open { s.stroke.open = false; s.stroke.does = false } }
+
+/// The line goes on to `at`. What it says by then.
+priv fn St.draw_on(mut s: St, at: ui.canvas.Pt) -> str {
+    let n = s.stroke.line.len()
+    // The last point goes with the pointer until it is a step away from the one before.
+    if n > 1 && ui.canvas.Pt.dist(s.stroke.line[n - 2], s.stroke.line[n - 1]) < STEP { s.stroke.line[n - 1] = at } else { s.stroke.line.push(at) }
+    if s.stroke.line.len() == MOST_PTS {
+        let few: Vec<ui.canvas.Pt> = []
+        for i in 0..MOST_PTS { if i % 2 == 0 || i + 1 == MOST_PTS { few.push(s.stroke.line[i]) } }
+        s.stroke.line = move few
+    }
+    let said = ways(s.stroke.line)
+    let act = meant(said)
+    s.stroke.does = act is .Some(_)
+    if act is .Some(a) { s.stroke.act = a }
+    said
+}
+
+/// Which ways a line goes, one letter for each: `U`, `D`, `L` and `R`, and `?` for a slant. Nothing at all for a click.
+fn ways(line: Vec<ui.canvas.Pt>) -> str {
+    let out = ""
+    if line.len() < 2 { return out }
+    let (x0, y0, x1, y1) = (line[0].x, line[0].y, line[0].x, line[0].y)
+    for p in line { x0 = std.f32.min(x0, p.x); y0 = std.f32.min(y0, p.y); x1 = std.f32.max(x1, p.x); y1 = std.f32.max(y1, p.y) }
+    let turns: Vec<ui.canvas.Pt> = [line[0]]
+    corners(line, 0, line.len() - 1, std.f32.max(std.f32.max(x1 - x0, y1 - y0) * 0.12, SLIP), mut turns)
+    for i in 1..turns.len() {
+        let (dx, dy) = (turns[i].x - turns[i - 1].x, turns[i].y - turns[i - 1].y)
+        if std.f32.hypot(dx, dy) < LEG { continue }
+        let way = if dy.abs() > dx.abs() * 1.25 { if dy > 0.0 { "D" } else { "U" } } else if dx.abs() > dy.abs() * 1.25 { if dx > 0.0 { "R" } else { "L" } } else { "?" }
+        if !out.ends_with(way) { out.push(way) }
+    }
+    out
+}
+
+/// The points between which a line is as good as straight. It turns at the one that strays furthest.
+priv fn corners(line: Vec<ui.canvas.Pt>, from: u64, to: u64, slack: f32, mut out: Vec<ui.canvas.Pt>) {
+    let (far, at) = (slack, from)
+    for i in from + 1..to { let d = strays_by(line[i], line[from], line[to]); if d > far { far = d; at = i } }
+    if at == from { out.push(line[to]); return }
+    corners(line, from, at, slack, mut out)
+    corners(line, at, to, slack, mut out)
+}
+
+/// How far `p` is from the straight line between `a` and `b`.
+priv fn strays_by(p: ui.canvas.Pt, a: ui.canvas.Pt, b: ui.canvas.Pt) -> f32 {
+    let (dx, dy) = (b.x - a.x, b.y - a.y)
+    let len = dx * dx + dy * dy
+    let t = if len > 0.0 { ui.clamp01(((p.x - a.x) * dx + (p.y - a.y) * dy) / len) } else { 0.0 }
+    std.f32.hypot(p.x - a.x - dx * t, p.y - a.y - dy * t)
+}
+
+/// What letting go does, in words.
+fn stroke_words(s: St) -> str {
+    let pinned = match s.find(s.stroke.tab) { .Some(i) => s.tabs[i].pinned, .None => false }
+    if pinned && s.stroke.act == .CloseTab { "Put to sleep" } else { act_words(s.stroke.act) }
+}
+
+/// How far a line has come from where it began, at most.
+fn Stroke.reach(q: Stroke) -> f32 {
+    let far: f32 = 0.0
+    for p in q.line { far = std.f32.max(far, ui.canvas.Pt.dist(q.line[0], p)) }
+    far
+}
+
+/// Whether there is more to see than a click.
+fn Stroke.shows(q: Stroke) -> bool { q.open && q.reach() > SLIP }
+
+/// The line as the pen would draw it, thin where it began, and by the pointer what letting go does.
+fn stroke_over(s: St, mut v: ui.View<Msg>, pal: Pal) {
+    let q = s.stroke
+    if q.line.len() < 2 { return }
+    // Let go, one that did something is drawn in after itself, as the mark is. Any other gets thin and is gone.
+    let k = ui.clamp01(v.spring("stroke-${q.n}", if q.open { 100.0 } else { 0.0 }, if q.does { GLIDE } else { QUICK }) / 100.0)
+    let lit = v.spring("stroke-${q.n}-lit", if q.does { 100.0 } else { 0.0 }, POP) / 100.0
+    let named = v.spring("stroke-${q.n}-name", if q.open && q.does { 100.0 } else { 0.0 }, POP) / 100.0
+    if !q.open && k < 0.01 { return }
+    let gone = if q.does && !q.open { 1.0 - k } else { 0.0 }
+    let full = ui.clamp01((q.reach() - SLIP * 0.7) / LEG) * if q.does { ui.clamp01(k * 4.0) } else { k }
+    if full > 0.0 {
+        let over = v.style(ui.Style { overlay: true, blocks_input: false })
+        v.stack("stroke", ui.Box { h: .Fill, style: over }) { mut v =>
+            v.decorative()
+            let all = ui.Size { w: s.win.w, h: s.win.h }
+            let tip = mix(3.6, 5.4, lit)
+            // White around it, for a page of the same colour.
+            v.canvas("edge", all, { mut c, _ => paint_stroke(q.line, gone, 2.2 * full, (tip + 2.6) * full, white(1.0), mut c) })
+            v.canvas("ink", all, { mut c, _ => paint_stroke(q.line, gone, 1.4 * full, tip * full, pal.accent, mut c) })
+        }
+    }
+    if named > 0.01 { stroke_name(s, mut v, pal, named) }
+}
+
+/// From `tail` wide to `tip`. `gone`: how much of it isn't there any more, from where it began.
+priv fn paint_stroke(line: Vec<ui.canvas.Pt>, gone: f32, tail: f32, tip: f32, ink: ui.Color, mut c: ui.canvas.Ctx) {
+    let n = line.len()
+    let all: f32 = 0.0
+    for i in 1..n { all += ui.canvas.Pt.dist(line[i - 1], line[i]) }
+    if all <= 0.0 { return }
+    // In so many cuts that it grows without steps.
+    let cuts = std.num.max<u64>(FINE_CUTS / (n - 1), 1)
+    let (a, at) = (line[0], 0.0f32)
+    for i in 1..n {
+        // From middle to middle, bent by the point between them.
+        let b = if i + 1 < n { ui.canvas.Pt.mid(line[i], line[i + 1]) } else { line[i] }
+        let len = ui.canvas.quad_len(a, line[i], b)
+        let from = if len > 0.0 { (gone * all - at) / len } else { 0.0 }
+        for j in 0..cuts {
+            let (s0, s1) = (std.f32.max(j.to_f32() / cuts.to_f32(), from), (j + 1).to_f32() / cuts.to_f32())
+            if s0 < s1 { c.quad_bezier(a, line[i], b, ui.canvas.StrokeStyle { width: mix(tail, tip, ui.clamp01((at + len * s1) / all)), ink, s0, s1, caps: ui.CAP_ROUND }) }
+        }
+        at += len
+        a = b
+    }
+}
+priv const FINE_CUTS: u64 = 120
+
+priv const LABEL_H: f32 = 34.0
+
+/// Below the pointer, or above it where there is no room, and always within the window.
+priv fn stroke_name(s: St, mut v: ui.View<Msg>, pal: Pal, k: f32) {
+    let q = s.stroke
+    let at = q.line[q.line.len() - 1]
+    let words = stroke_words(s)
+    let w = std.f32.ceil(v.measure_text(words, font(13.0, FACE_MED)) * 1.03) + 47.0
+    let up = v.spring("stroke-${q.n}-up", if at.y + 20.0 + LABEL_H > s.win.h - PAD * 2.0 { 100.0 } else { 0.0 }, GLIDE) / 100.0
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("stroke-name", ui.Box { h: .Fill, style: over, pad: ui.Insets { left: within(at.x + 18.0, w + PAD, s.win.w), top: within(mix(at.y + 20.0, at.y - 16.0 - LABEL_H, up), LABEL_H, s.win.h), right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.decorative()
+        let st = v.style(ui.Style {
+            overlay: true, blocks_input: false, corners: .Capsule, bg: .Some(pal.sheet), border_w: 1.0, border: .Some(pal.sheet_line), pad: ui.Insets { left: 13.0, top: 0.0, right: 16.0, bottom: 0.0 }
+            shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.36, opacity: ui.clamp01(k), scale: mix(0.82, 1.0, k), anchor_x: 0.0, anchor_y: up, group_opacity: true
+        })
+        v.row("pill", ui.Box { w: fixed(w), h: fixed(LABEL_H), align: .Center, gap: 6.0, style: st }) { mut v =>
+            icon(mut v, "i", act_ico(q.act), 14.0, pal.accent, 1.8)
+            word(mut v, "t", words, 13.0, FACE_MED, pal.ink)
+        }
+    }
+}

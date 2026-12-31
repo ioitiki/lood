@@ -59,6 +59,13 @@ fn act_words(a: Act) -> str {
     ""
 }
 
+fn act_msg(a: Act) -> Msg {
+    match a {
+        .Split => .Split { id: 0 }, .Theme => .Theme, .Space => .NewSpace, .CopyUrl => .CopyUrl, .Pin => .PinThis, .Reload => .Reload
+        .CloseTab => .CloseThis, .Reopen => .Reopen, .Sidebar => .Side
+    }
+}
+
 /// Every word of `need` is somewhere in `hay`.
 priv fn matches(hay: str, need: Vec<str>) -> bool {
     let low = std.text.ascii_lower_str(hay)
@@ -141,19 +148,7 @@ fn bar_go(mut s: St, mut cmds: ui.Cmds<Msg>) {
         .Go { url } | .Past { url, .. } => bar_visit(mut s, url, edit)
         .Ask { query } => bar_visit(mut s, search_url(query), edit)
         .Open { id } => s.show(id)
-        .Act { act } => {
-            cmds.send(match act {
-                .Split => Msg.Split { id: 0 }
-                .Theme => Msg.Theme
-                .Space => Msg.NewSpace
-                .CopyUrl => Msg.CopyUrl
-                .Pin => Msg.PinThis
-                .Reload => Msg.Reload
-                .CloseTab => Msg.CloseThis
-                .Reopen => Msg.Reopen
-                .Sidebar => Msg.Side
-            })
-        }
+        .Act { act } => cmds.send(act_msg(act))
     }
     s.bar.hits = hits
     to_page(s, mut cmds)

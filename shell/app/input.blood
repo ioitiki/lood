@@ -86,10 +86,17 @@ fn page_wants(e: ui.InputEvent) -> bool {
 /// One notch of a wheel arrives as 24 points; pages expect about a hundred.
 const NOTCH: f32 = 4.4
 
-fn page_input(mut s: St, id: u64, e: ui.InputEvent) {
+fn page_input(mut s: St, id: u64, e: ui.InputEvent, mut cmds: ui.Cmds<Msg>) {
     let .Some(i) = s.find(id) else { return }
-    if s.tabs[i].ask.open && ask_input(mut s, id, e) { return }
+    let asked = s.tabs[i].ask.open
+    if stroke_input(mut s, i, e, mut cmds) || asked && ask_input(mut s, id, e) {
+        // The keyboard stays with the question.
+        if asked && e.kind is .Down { .. } { cmds.send(.AskFocus { id }) }
+        return
+    }
     if s.choosing(id) && choice_keys(mut s, id, e) { return }
+    // The press wasn't the page's, so neither is this.
+    if e.kind is .Up { button } && s.held & button_code(button).1 == 0 { return }
     // The search ends first, also from within the page.
     if s.tabs[i].find.open && e.kind is .Key { key: .Escape, .. } { s.find_shut(i); return }
     let zoom = s.tabs[i].zoom
@@ -112,25 +119,18 @@ fn page_input(mut s: St, id: u64, e: ui.InputEvent) {
             s.tell(id, Cmd { op: "leave" })
         }
         .Down { button, clicks } => {
-            let p = s.spaces[s.space]
-            s.on_beside = p.beside == id
-            s.menu = .None
-            let (b, bit) = button_code(button)
-            s.held |= bit
-            s.soon = .None
-            s.keep_name()
-            if button is .Right && (s.tabs[i].link != "" || mods == 0 || mods == MOD_SHIFT) {
-                s.held &= ~bit
-                let m = Menu { x: e.rect.x + e.x, y: e.rect.y + e.y, tab: id, link: s.tabs[i].link.clone(), page: true }
-                // With Shift it is ours, whatever the page thinks of that.
-                if mods == MOD_SHIFT || !s.tabs[i].live || s.tabs[i].error != "" { s.menu = .Some(m) } else { s.ask_menu(move m, x, y, mods) }
+            s.press(id)
+            // Without Shift it may become a line, and is a click only once the button is up.
+            if button is .Right && mods == MOD_SHIFT {
+                s.menu = .Some(Menu { x: e.rect.x + e.x, y: e.rect.y + e.y, tab: id, link: s.tabs[i].link.clone(), page: true })
                 return
             }
+            let (b, bit) = button_code(button)
+            s.held |= bit
             s.tell(id, Cmd { op: "down", x, y, button: b, buttons: s.held, count: clicks.to_i32(), mods })
         }
         .Up { button } => {
             let (b, bit) = button_code(button)
-            if s.held & bit == 0 { return }
             s.held &= ~bit
             s.tell(id, Cmd { op: "up", x, y, button: b, buttons: s.held, count: 1, mods })
         }
@@ -179,8 +179,28 @@ fn St.clip_page(mut s: St, id: u64, how: Clip) {
 /// A page that hasn't answered by then gets our menu.
 const SOON_NS: u64 = 200_000_000
 
-/// A press of the right button on a page. The page hears of it first: it may have a menu of its own, and it knows what
-/// is selected.
+/// A button goes down on a page: the keyboard comes there, and what was open over it goes.
+fn St.press(mut s: St, id: u64) {
+    s.on_beside = s.spaces[s.space].beside == id
+    s.menu = .None
+    s.soon = .None
+    s.tip = ""
+    s.hush(id)
+    s.shut_choice()
+    s.keep_name()
+}
+
+/// The right button went down and up in one place of a page, `x`, `y` for the page itself.
+fn St.right_click(mut s: St, move m: Menu, x: f32, y: f32, mods: u32) {
+    let .Some(i) = s.find(m.tab) else { return }
+    s.tabs[i].touched = s.now
+    s.tabs[i].caret_at = s.now
+    s.tabs[i].used = true
+    // With Shift it is ours, whatever the page thinks of that.
+    if mods == MOD_SHIFT || !s.tabs[i].live || s.tabs[i].error != "" { s.menu = .Some(m) } else { s.ask_menu(move m, x, y, mods) }
+}
+
+/// The page hears of a right click first: it may have a menu of its own, and it knows what is selected.
 priv fn St.ask_menu(mut s: St, move m: Menu, x: f32, y: f32, mods: u32) {
     s.soon_n = s.soon_n.wrapping_add(1)
     if s.soon_n == 0 { s.soon_n = 1 }

@@ -50,7 +50,7 @@ priv fn act(mut s: St, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     // Whatever else is done, the menu of a field isn't what it's about.
     if !small && !(msg is .ToastOver { .. } | .Win { .. }) { s.shut_choice() }
     if !small && !(msg is .ToastOver { .. } | .Win { .. } | .NameDone { .. }) || msg is .FindOpen | .FindFocus { .. } { s.keep_name() }
-    if !small && !(msg is .ToastOver { .. } | .Win { .. }) { s.soon = .None }
+    if !small && !(msg is .ToastOver { .. } | .Win { .. }) { s.soon = .None; s.drop_stroke() }
     match move msg {
         .Nothing => {}
         .Tick => {
@@ -240,7 +240,7 @@ priv fn act(mut s: St, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.say(said, mut cmds)
         }
         .ToastOver { n } => if n == s.toast_n { s.toast = "" }
-        .Page { id, ev } => page_input(mut s, id, ev)
+        .Page { id, ev } => page_input(mut s, id, ev, mut cmds)
         .Choice { ev } => choice_input(mut s, ev)
         .Answer { id, how } => { s.answer(id, how); to_page(s, mut cmds) }
         .AskKey { id, yes } => { s.ask_key(id, yes); to_page(s, mut cmds) }

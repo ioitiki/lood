@@ -32,8 +32,11 @@ fn St.take_tip(mut s: St, text: str) {
 }
 
 fn St.tip_up(s: St) -> bool {
-    s.tip != "" && !s.said.open && s.now >= s.tip_at + TIP_NS && s.on_show(s.over) && s.held == 0 && s.menu is .None && !s.bar.open && !s.choice.open && s.drag is .None
+    s.tip != "" && !s.said.open && s.now >= s.tip_at + TIP_NS && s.on_show(s.over) && s.held == 0 && !s.stroke.open && s.menu is .None && !s.bar.open && !s.choice.open && s.drag is .None
 }
+
+/// Whether the address of the link under the pointer is to be seen.
+fn St.link_up(s: St) -> bool { !s.stroke.shows() && (match s.find(s.over) { .Some(i) => s.tabs[i].link != "", .None => false }) }
 
 /// How wide and how high `text` is when no line is wider than `most`.
 priv fn words_size(mut v: ui.View<Msg>, text: str, face: ui.Font, high: f32, most: f32) -> ui.Size {
