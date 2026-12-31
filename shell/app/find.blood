@@ -78,22 +78,24 @@ priv const WITH_COUNT: f32 = 300.0
 priv const WITH_ARROWS: f32 = 224.0
 priv const WITH_GLASS: f32 = 160.0
 
-/// `at`: the tab in this half of the page's place. The last card fades when that has none.
-fn find_over(s: St, mut v: ui.View<Msg>, pal: Pal, at: Option<u64>, w: f32, was: Find) {
+/// `at`: the tab in this half of the page's place. The last card fades when that has none. `o`: how far all tabs is open. As
+/// they come the card goes, and it is back when the page is nearly home, above that.
+fn find_over(s: St, mut v: ui.View<Msg>, pal: Pal, at: Option<u64>, w: f32, was: Find, o: f32) {
     let id = match at { .Some(i) => if s.tabs[i].find.open { s.tabs[i].id } else { 0 }, .None => 0 }
-    let open = id != 0
-    let k = v.spring("finds", if open { 100.0 } else { 0.0 }, POP) / 100.0
-    if !open && (k < 0.01 || was.field.value == "") { return }
-    let f = if open { s.tabs[at ?? 0].find } else { was }
+    let open = id != 0 && !s.grid.on
+    let k = v.spring("finds", if open && o < NEARLY { 100.0 } else { 0.0 }, POP) / 100.0
+    if !open && (k < 0.01 || id == 0 && was.field.value == "") { return }
+    let f = if id != 0 { s.tabs[at ?? 0].find } else { was }
     let wide = std.f32.max(std.f32.min(FIND_W, w - 26.0), 80.0)
     let over = s.over
     // Never quite nothing: a field that can't be seen at all is refused the keyboard.
-    let a = std.f32.max(ui.clamp01(k), 0.02)
+    // Above the tiles even a little would be seen.
+    let a = std.f32.max(ui.clamp01(k), if aloft(s, o) { 0.001 } else { 0.02 })
     v.col("find", ui.Box { align: .End, pad: ui.Insets { left: 12.0, top: std.f32.max(12.0 - 8.0 * (1.0 - k), 0.0), right: 14.0, bottom: 0.0 } }) { mut v =>
         if !open { v.decorative() }
         let st = v.style(ui.Style {
             // A page that fades is drawn above the rest, and would cover it.
-            overlay: !open, blocks_input: false
+            overlay: !open || aloft(s, o), blocks_input: false
             radius: 13.0, bg: .Some(pal.sheet), border_w: 1.0, border: .Some(pal.sheet_line), pad: ui.Insets { left: 14.0, top: 0.0, right: 7.0, bottom: 0.0 }
             shadow_blur: 34.0, shadow_dy: 12.0, shadow_alpha: mix(0.20, 0.50, pal.dark)
             scale: mix(0.92, 1.0, k), anchor_x: 1.0, anchor_y: 0.0, opacity: a, group_opacity: true

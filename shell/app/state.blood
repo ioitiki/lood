@@ -99,8 +99,9 @@ pub struct Space {
     /// What its list goes by in the window. The heir of a removed space has that one's, so that the one list becomes the
     /// other. 0: its own number.
     list: u64 = 0
-    /// How far its tiles were scrolled when the window went to another space.
+    /// How far its tiles were scrolled when the window went to another space, and which one was picked.
     tiles_top: f32 = 0.0
+    tiles_pick: u64 = 0
 }
 
 fn Space.key(p: Space) -> u64 { if p.list != 0 { p.list } else { p.id } }
@@ -477,8 +478,9 @@ fn St.lands(s: St, id: u64, x: f32) -> bool {
 /// Put a tab on show, in the place that has the keyboard.
 fn St.show(mut s: St, id: u64) {
     let .Some(i) = s.find(id) else { return }
-    s.grid.on = false
-    if s.tabs[i].space != s.here() {
+    let moves = s.tabs[i].space != s.here()
+    if moves {
+        s.leave_tiles()
         s.resizing = false
         for k in 0..s.spaces.len() { if s.spaces[k].id == s.tabs[i].space { s.space = k } }
         s.on_beside = false
@@ -493,6 +495,9 @@ fn St.show(mut s: St, id: u64) {
     let (one, two) = (s.spaces[k].at, s.spaces[k].beside)
     if one != 0 { s.wake(one) }
     if two != 0 { s.wake(two) }
+    // It comes out of its tile, so that has to be in view.
+    if moves { s.grid_start() }
+    s.grid.on = false
 }
 
 /// The tabs of a space that aren't pinned, in the order the sidebar has them.
@@ -563,7 +568,8 @@ fn St.close(mut s: St, id: u64) {
     let order = s.walk_of(s.tabs[i].space)
     if s.drag is .Some(d) && d.id == id { s.drag = .None }
     if s.menu is .Some(m) && m.tab == id { s.menu = .None }
-    if s.grid.pick == id { s.grid.pick = neighbour(order, id, s) }
+    let picked = s.grid.pick == id
+    if picked { s.grid.pick = neighbour(order, id, s) }
     for k in 0..s.spaces.len() {
         // The keyboard is in the space on show; splits elsewhere don't move it.
         if s.spaces[k].beside == id {
@@ -592,6 +598,7 @@ fn St.close(mut s: St, id: u64) {
     }
     let now = s.spaces[s.space].at
     if now != 0 { s.wake(now) }
+    if picked { s.grid_bring() }
 }
 
 /// The tab to go to when `id` closes: the one below, else the one above. Sleeping pins don't count.

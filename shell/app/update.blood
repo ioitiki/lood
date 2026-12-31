@@ -29,7 +29,7 @@ fn to_page(s: St, mut cmds: ui.Cmds<Msg>) {
 
 priv fn to_space(mut s: St, at: u64) {
     if at >= s.spaces.len() || at == s.space { return }
-    s.spaces[s.space].tiles_top = s.grid.top
+    s.leave_tiles()
     s.space = at
     s.on_beside = false
     s.drag = .None

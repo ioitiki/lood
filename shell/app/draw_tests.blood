@@ -520,6 +520,12 @@ priv fn Desk.air(d: Desk, id: ui.Id) -> f32 {
     0.0
 }
 
+/// The ground a thing was given.
+priv fn Desk.fill(d: Desk, id: ui.Id) -> ui.Color {
+    for i in 0..d.scene.slab.shown.exiting_from.to_u64() { if d.scene.slab.shown.id[i] == id { return d.scene.slab.shown.style[i].bg ?? ui.Color.clear() } }
+    ui.Color.clear()
+}
+
 test "a sidebar on its way out turns round where it is and stays" {
     let turned: u64 = 0
     for n in 1..41u64 {
@@ -583,7 +589,7 @@ test "a sidebar that slid out because the pointer left the window unfolds from t
 test "the start page goes with its card" {
     let s = first_state()
     let d = desk(mut s, 1200.0, 800.0)
-    let pen = s.page_key().child("pen").child("mark")
+    let pen = s.page_key().child("all").child("pen").child("mark")
     for _k in 0..2u64 {
         let last = d.scene.rect_of(pen) ?? ui.Rect.zero()
         assert last.h == MARK
@@ -774,7 +780,7 @@ test "however many rows there are, each icon flies by itself and none takes long
 }
 
 priv fn grid_key() -> ui.Id { ui.key("root").child("grid") }
-priv fn grid_tile(id: u64) -> ui.Id { grid_key().child("tile").index(id).child("at") }
+priv fn grid_tile(id: u64) -> ui.Id { grid_key().child("tile").index(id).child("clip").child("at") }
 priv fn Desk.tile(d: Desk, id: u64) -> ui.Rect { d.scene.rect_of(grid_tile(id)) ?? ui.Rect.zero() }
 
 priv fn Desk.send_in(mut d: Desk, mut s: St, e: ui.Input) {
@@ -979,12 +985,13 @@ test "the sidebar's previews don't come meanwhile" {
     assert s.hint == rows[1]
 }
 
-test "the page fades as the tiles come and is still in the tree" {
+test "under all tabs there is nothing to be seen of the card, but it is there and has the keyboard" {
     let (s, d, _rows) = spread()
-    assert d.scene.rect_of(s.page_key()) == .Some(s.area()) && d.air(s.page_key()) > 0.0 && d.air(s.page_key()) < 0.0001
+    let all = s.page_key().child("all")
+    assert d.scene.rect_of(s.page_key()) == .Some(s.area()) && d.air(s.page_key()) == 1.0 && d.air(all) == 0.0
     d.key(mut s, .Escape)
     d.tick(mut s, 1000)
-    assert d.air(s.page_key()) > 0.99 && d.scene.rect_of(grid_key()) is .None
+    assert d.air(all) == 1.0 && d.scene.rect_of(grid_key()) is .None
 }
 
 test "all tabs leaves nothing behind, but a tile that closes fades" {
@@ -1088,4 +1095,204 @@ test "all tabs comes to rest" {
     d.tick(mut s, 2000)
     d.tick(mut s, 16)
     assert !d.scene.wants_frame()
+}
+
+/// Five rows that have loaded, the third on show, and the page has the keyboard.
+priv fn five() -> (St, Desk, Vec<u64>) {
+    let s = first_state()
+    for i in 0..5u64 { s.open_url("https://row$i.com/", false) }
+    for i in 0..s.tabs.len() { s.tabs[i].loading = false }
+    let rows = s.row_ids(s.here())
+    s.show(rows[2])
+    let d = desk(mut s, 1200.0, 800.0)
+    d.scene.input_with(mut s, .Focus { id: s.page_key() }, draw, { mut s, move m, move c => update(mut s, move m, mut c); c })
+    s.orders.clear()
+    (s, d, rows)
+}
+priv fn grid_tiles(ids: Vec<u64>) -> Vec<ui.Id> {
+    let v: Vec<ui.Id> = []
+    for id in ids { v.push(grid_tile(id)) }
+    v
+}
+/// The cell of the `k`th tile in the window, once everything is at rest.
+priv fn cell_of(s: St, k: u64) -> ui.Rect { let a = s.area(); s.lay().cell(k).offset(a.x, a.y - s.grid.top) }
+priv fn off_by(a: ui.Rect, b: ui.Rect) -> f32 { way_between(.Some(a), .Some(b)) }
+
+test "the page goes into its tile" {
+    let (s, d, rows) = five()
+    d.tell(mut s, .Grid)
+    assert off_by(d.tile(rows[2]), s.area()) < 0.5
+    let most = d.watch(mut s, grid_tiles([rows[2]]), 90)
+    assert most > 10.0 && most < 110.0
+    assert off_by(d.tile(rows[2]), cell_of(s, 2)) < 0.01
+}
+
+test "and the picked one grows out of its own" {
+    let (s, d, rows) = five()
+    d.tell(mut s, .Grid)
+    d.tick(mut s, 2000)
+    d.tell(mut s, .Pick { id: rows[0] })
+    let home = cell_of(s, 0)
+    assert off_by(d.tile(rows[0]), home) < 0.01
+    let last = home
+    let most: f32 = 0.0
+    let frames: u64 = 0
+    while d.scene.rect_of(grid_tile(rows[0])) is .Some(r) {
+        most = std.f32.max(most, off_by(last, r))
+        last = r
+        frames += 1
+        assert frames < 90
+        d.tick(mut s, 16)
+    }
+    // The last picture of it is the page's own.
+    assert most > 10.0 && most < 110.0 && off_by(last, s.area()) < 0.5
+    assert d.scene.rect_of(grid_key()) is .None && d.scene.rect_of(s.page_key()) == .Some(s.area())
+}
+
+test "picking while it still opens" {
+    let (s, d, rows) = five()
+    d.tell(mut s, .Grid)
+    for _i in 0..6u64 { d.tick(mut s, 16) }
+    let (one, two) = (d.tile(rows[2]), d.tile(rows[4]))
+    d.send_in(mut s, .Tick { now_ns: d.at })
+    d.tell(mut s, .Pick { id: rows[4] })
+    assert off_by(one, d.tile(rows[2])) < 0.5 && off_by(two, d.tile(rows[4])) < 0.5
+    let last = [d.tile(rows[2]), d.tile(rows[4])]
+    let most: f32 = 0.0
+    for _i in 0..90u64 {
+        d.tick(mut s, 16)
+        if d.scene.rect_of(grid_key()) is .None { break }
+        for k in 0..2u64 {
+            let r = d.tile(rows[2 + k * 2])
+            most = std.f32.max(most, off_by(last[k], r))
+            last[k] = r
+        }
+    }
+    assert most > 10.0 && most < 110.0 && off_by(last[1], s.area()) < 0.5
+    assert d.scene.rect_of(grid_key()) is .None && s.focused() == rows[4]
+    d.scene.input_with(mut s, .Focus { id: s.page_key() }, draw, { mut s, move m, move c => update(mut s, move m, mut c); c })
+    s.orders.clear()
+    d.send_in(mut s, .Commit { text: "x" })
+    assert keys_told(s) == 1
+}
+
+test "both halves of a split fly" {
+    let (s, d, rows) = five()
+    d.tell(mut s, .Split { id: rows[3] })
+    d.tick(mut s, 2000)
+    let halves = [d.scene.rect_of(ui.key("root").child("area").child(s.half(false)).child("page")) ?? ui.Rect.zero(), d.scene.rect_of(ui.key("root").child("area").child(s.half(true)).child("page")) ?? ui.Rect.zero()]
+    assert halves[0].right() < halves[1].x
+    d.tell(mut s, .Grid)
+    for k in 0..2u64 { assert off_by(d.tile(rows[2 + k]), halves[k]) < 0.5 }
+    assert d.watch(mut s, grid_tiles([rows[2], rows[3]]), 90) < 110.0
+    for k in 0..2u64 { assert off_by(d.tile(rows[2 + k]), cell_of(s, 2 + k)) < 0.01 }
+    d.tell(mut s, .Pick { id: rows[2] })
+    let last = halves
+    for _i in 0..90u64 {
+        d.tick(mut s, 16)
+        if d.scene.rect_of(grid_key()) is .None { break }
+        for k in 0..2u64 { last[k] = d.tile(rows[2 + k]) }
+    }
+    assert d.scene.rect_of(grid_key()) is .None && s.focused() == rows[2]
+    for k in 0..2u64 { assert off_by(last[k], halves[k]) < 0.5 }
+}
+
+test "a tile that closes makes room" {
+    let (s, d, rows) = five()
+    d.tell(mut s, .Grid)
+    d.tick(mut s, 2000)
+    let was = d.tile(rows[1])
+    d.tell(mut s, .Close { id: rows[0] })
+    assert off_by(d.tile(rows[1]), was) < 0.5
+    let rest: Vec<u64> = [rows[1], rows[2], rows[3], rows[4], 0]
+    let most = d.watch(mut s, grid_tiles(rest), 90)
+    assert most > 10.0 && most < 110.0
+    for k in 0..5u64 { assert off_by(d.tile(rest[k]), cell_of(s, k)) < 0.01 }
+}
+
+test "hiding the sidebar meanwhile" {
+    let (s, d, rows) = five()
+    d.tell(mut s, .Grid)
+    d.tick(mut s, 2000)
+    rows.push(0)
+    for _k in 0..2u64 {
+        d.tell(mut s, .Side)
+        let ids = grid_tiles(rows)
+        assert d.watch(mut s, ids, 60) < 110.0
+        // Nor is there a step at the end, where all of it comes to stand on whole points.
+        assert d.watch(mut s, ids, 60) < 0.5
+        for k in 0..6u64 { assert off_by(d.tile(rows[k]), cell_of(s, k)) < 0.01 }
+    }
+}
+
+test "the page the keyboard is in never leaves the tree" {
+    let (s, d, rows) = five()
+    let gone: u64 = 0
+    for m in [Msg.Grid, Msg.GridShut, Msg.Grid, Msg.Pick { id: rows[0] }] {
+        d.tell(mut s, m.clone())
+        for _i in 0..60u64 {
+            if d.scene.rect_of(s.page_key()) != .Some(s.area()) { gone += 1 }
+            d.tick(mut s, 16)
+        }
+    }
+    assert gone == 0
+}
+
+test "it comes to rest" {
+    let (s, d, rows) = five()
+    // A text cursor blinks for a while, but not under all tabs.
+    let i = s.find(rows[2]) ?? 0
+    s.win.focused = true
+    s.tabs[i].caret = .Some(ui.Rect.new(20.0, 20.0, 1.0, 18.0))
+    s.tabs[i].caret_at = d.at
+    d.tell(mut s, .Nothing)
+    assert s.blink_due() != 0
+    d.tell(mut s, .Grid)
+    assert s.blink_due() == 0
+    d.tick(mut s, 2000)
+    d.tick(mut s, 16)
+    assert !d.scene.wants_frame()
+    d.tell(mut s, .GridShut)
+    assert s.blink_due() != 0
+    s.tabs[i].caret = .None
+    d.tick(mut s, 2000)
+    d.tick(mut s, 16)
+    assert !d.scene.wants_frame()
+}
+
+test "the ring goes from tile to tile" {
+    let (s, d, _rows) = five()
+    d.tell(mut s, .Grid)
+    d.tick(mut s, 2000)
+    let ring = grid_key().child("ring").index(0).child("clip").child("at")
+    for step in [(1i64, 0i64, 3u64), (0, -1, 0)] {
+        d.tell(mut s, .GridStep { dx: step.0, dy: step.1 })
+        let most = d.watch(mut s, [ring], 90)
+        let (r, c) = (d.scene.rect_of(ring) ?? ui.Rect.zero(), cell_of(s, step.2))
+        assert most > 10.0 && most < 110.0 && off_by(r, ui.Rect.new(c.x - 1.0, c.y - 1.0, c.w + 2.0, c.h + 2.0)) < 0.01
+    }
+}
+
+test "the + keeps its ground when all tabs closes with the pointer on its name" {
+    let (s, d, _rows) = five()
+    d.tell(mut s, .Grid)
+    d.tick(mut s, 2000)
+    let r = d.tile(0)
+    d.point(mut s, r.x + r.w * 0.5, r.bottom() + 16.0)
+    d.tick(mut s, 1000)
+    let ground = grid_tile(0).child("ground")
+    let was = d.fill(ground)
+    d.key(mut s, .Escape)
+    assert was.a > 0.0 && d.fill(ground) == was
+}
+
+test "a page that failed flies with its button where that was" {
+    let (s, d, rows) = five()
+    s.tabs[s.find(rows[2]) ?? 0].error = "no"
+    d.tell(mut s, .Nothing)
+    d.tick(mut s, 2000)
+    let real = d.scene.rect_of(s.page_key().child("all").index(rows[2]).child("trouble").child("again")) ?? ui.Rect.zero()
+    d.tell(mut s, .Grid)
+    let flying = d.scene.rect_of(grid_tile(rows[2]).child("marks").child("trouble").child("again")) ?? ui.Rect.zero()
+    assert real.w > 0.0 && off_by(real, flying) < 0.5
 }

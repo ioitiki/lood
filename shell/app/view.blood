@@ -27,9 +27,10 @@ fn draw(s: St, mut v: ui.View<Msg>) {
         }
         // The upper edge is quicker than the left one: the page is out of the way of what flies into the pill.
         let top = v.spring("top", s.card_top(), CLEAR)
-        let o = v.spring("grid", if s.grid.on { 100.0 } else { 0.0 }, GLIDE) / 100.0
-        area(s, mut v, pal, x, top, std.f32.max(1.0 - o, UNSEEN))
-        grid(s, mut v, pal, all, x, top, o)
+        let o = v.spring("grid", if s.grid.on { 100.0 } else { 0.0 }, FLY) / 100.0
+        let h = halves(s, mut v, x, o)
+        area(s, mut v, pal, h, top, o)
+        grid(s, mut v, pal, all, h, x, top, o)
         if s.side_on { divider(mut v, pal, "edge", s.side_w - PAD, PAD, { ev => .Some(Msg.SideDrag { ev }) }) }
         if out { pill(s, mut v, pal, all, tides, f, k) }
         look_in(s, mut v, pal, all, tides, k, 1.0 - open)

@@ -122,21 +122,26 @@ priv const ASK_PAD: f32 = 22.0
 /// Around the answers, for the ring that marks one.
 priv const ASK_RING: f32 = 3.0
 
-/// `parted`: the tab of a half that is closed. Its question goes with it.
-fn ask_over(s: St, mut v: ui.View<Msg>, pal: Pal, at: Option<u64>, parted: Option<Tab>, w: f32) {
-    let open = match at { .Some(i) => s.tabs[i].ask.open, .None => false }
-    let k = v.spring("asks", if open { 100.0 } else { 0.0 }, POP) / 100.0
-    if at is .Some(i) { ask_sheet(s, mut v, pal, s.tabs[i], open, k, w) }
-    else if parted is .Some(t) { ask_sheet(s, mut v, pal, t, false, k, w) }
+/// `parted`: the tab of a half that is closed. Its question goes with it. `k`: how far it is up. Under all tabs none
+/// is, and while pages are `up` in the air it is above them.
+fn ask_over(s: St, mut v: ui.View<Msg>, pal: Pal, at: Option<u64>, parted: Option<Tab>, w: f32, k: f32, up: bool) {
+    if at is .Some(i) { ask_sheet(s, mut v, pal, s.tabs[i], s.tabs[i].ask.open && !s.grid.on, k, w, up) }
+    else if parted is .Some(t) { ask_sheet(s, mut v, pal, t, false, k, w, up) }
 }
 
-priv fn ask_sheet(s: St, mut v: ui.View<Msg>, pal: Pal, t: Tab, open: bool, k: f32, w: f32) {
+/// What dims a page while it asks.
+fn ask_veil(mut v: ui.View<Msg>, pal: Pal, k: f32) {
+    v.rect("veil", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(black(mix(0.16, 0.34, pal.dark) * std.f32.max(ui.clamp01(k), 0.02))) }) })
+}
+
+priv fn ask_sheet(s: St, mut v: ui.View<Msg>, pal: Pal, t: Tab, open: bool, k: f32, w: f32, up: bool) {
     if !open && (k < 0.01 || t.ask.kind == "") { return }
-    let a = std.f32.max(ui.clamp01(k), 0.02)
+    // Never quite nothing, or it couldn't have the keyboard. Above the tiles even a little would be seen.
+    let a = std.f32.max(ui.clamp01(k), if up { 0.001 } else { 0.02 })
     let h = s.win.h - s.card_top() - PAD
     v.stack("ask", ui.Box { h: .Fill }) { mut v =>
-        let veil = v.style(ui.Style { bg: .Some(black(mix(0.16, 0.34, pal.dark) * a)) })
-        v.rect("veil", ui.Box { h: .Fill, style: veil })
+        // The one that flies has its own.
+        if !up { ask_veil(mut v, pal, k) }
         // The page under it gets nothing, and a click beside the sheet doesn't answer it. A line may still begin there.
         if open {
             let id = t.id
@@ -146,7 +151,7 @@ priv fn ask_sheet(s: St, mut v: ui.View<Msg>, pal: Pal, t: Tab, open: bool, k: f
             let st = v.style(ui.Style {
                 radius: 18.0, bg: .Some(pal.sheet), border_w: 1.0, border: .Some(pal.sheet_line), pad: ui.Insets { left: ASK_PAD - ASK_RING, top: ASK_PAD, right: ASK_PAD - ASK_RING, bottom: ASK_PAD - ASK_RING }
                 shadow_blur: 60.0, shadow_dy: 22.0, shadow_alpha: mix(0.26, 0.55, pal.dark)
-                scale: mix(0.94, 1.0, k), anchor_y: 0.3, opacity: a, group_opacity: true
+                scale: mix(0.94, 1.0, k), anchor_y: 0.3, opacity: a, group_opacity: true, overlay: up, blocks_input: false
             })
             let wide = std.f32.min(ASK_W, w - 32.0)
             v.col("sheet", ui.Box { w: fixed(wide), style: st }) { mut v =>

@@ -2343,3 +2343,30 @@ test "the page is left alone" {
     s.settle()
     assert !s.said.open
 }
+
+test "a space that is left for a tab of another keeps its tiles where they were" {
+    let (s, _ids) = gridded(60)
+    let there = s.add_tab("https://work.com/", "", s.spaces[1].id, false)
+    send(mut s, .GridStep { dx: -1, dy: 0 })
+    let (top, pick) = (s.grid.top, s.grid.pick)
+    assert top > 0.0
+    send(mut s, .Pick { id: there })
+    assert s.space == 1 && s.spaces[0].tiles_top == top && s.spaces[0].tiles_pick == pick
+}
+
+test "when the picked tab closes, the ring goes where it can be seen" {
+    let (s, ids) = gridded(60)
+    s.grid.pick = ids[0]
+    send(mut s, .GridRoll { dy: 100000.0, how: .Finger })
+    assert !picked_in_view(s)
+    send(mut s, .Close { id: ids[0] })
+    assert s.grid.pick == ids[1] && picked_in_view(s)
+    // And when a pin stops by itself.
+    let pin = s.pin_ids(1)[0]
+    s.wake(pin)
+    s.grid.pick = pin
+    s.grid.top = 0.0
+    s.tabs[s.find(pin) ?? 0].live = false
+    s.settle()
+    assert s.grid.pick == s.focused() && picked_in_view(s)
+}

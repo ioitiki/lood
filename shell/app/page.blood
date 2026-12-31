@@ -3,32 +3,73 @@ namespace lood
 
 const ROUND: f32 = 12.0
 
-/// One page, or two side by side. `x` is where the first starts; both slide when the sidebar or the
-/// split changes, over pictures that already have their final size. `a`: how far it can be seen. Under all tabs that is next
-/// to nothing, but it is there, and has the keyboard.
-fn area(s: St, mut v: ui.View<Msg>, pal: Pal, x: f32, top: f32, a: f32) {
+/// Half of the page's place as it is drawn now: its tab, 0 for one that is closed, its left edge and width, how far it has the
+/// ring of the keyboard, and how far what its page asks is up.
+@derive(Copy)
+struct Half { id: u64, part: Part, x: f32, w: f32, ring: f32, asks: f32 }
+
+/// `pair`: there are two.
+struct Halves { one: Half, two: Half, pair: bool }
+
+/// `x` is where the first starts. Both slide when the sidebar or the split changes. `o`: how far all tabs is open.
+fn halves(s: St, mut v: ui.View<Msg>, x: f32, o: f32) -> Halves {
     let sp = s.spaces[s.space]
     let split = v.spring("split", if sp.beside != 0 { 100.0 } else { 0.0 }, GLIDE) / 100.0
-    v.stack("area", ui.Box { style: v.style(ui.Style { opacity: a }), ..ui.Box.fill() }) { mut v =>
-        let full = std.f32.max(s.win.w - x - PAD, 80.0)
-        let left = left_share(full, sp.share)
-        let wl = mix(full, left, split)
-        let (one, two) = (s.half(false), s.half(true))
-        let parted = sp.beside == 0 && s.parted is .Some(_)
-        if parted && s.parted_left && split > 0.004 {
-            // The page on the right is the one that stays: it grows over the other.
-            let by = (left + PAD) * split
-            pane(s, mut v, pal, two, .Parted, 0, x, top, left, false)
-            pane(s, mut v, pal, one, .Main, sp.at, x + by, top, full - by, false)
-            return
-        }
-        pane(s, mut v, pal, one, .Main, sp.at, x, top, wl, !s.on_beside && sp.beside != 0)
+    let full = std.f32.max(s.win.w - x - PAD, 80.0)
+    let left = left_share(full, sp.share)
+    let wl = mix(full, left, split)
+    let parted = sp.beside == 0 && s.parted is .Some(_)
+    let part: Part = if sp.beside != 0 { .Beside } else if parted { .Parted } else { .Leaves }
+    let two = match part { .Beside => sp.beside, .Parted => 0, _ => s.beside_was }
+    let (r1, a1) = half_moves(s, mut v, false, sp.at, o)
+    let (r2, a2) = half_moves(s, mut v, true, two, o)
+    let h = Halves {
+        one: Half { id: sp.at, part: .Main, x, w: wl, ring: r1, asks: a1 }, two: Half { id: two, part, x: x + wl + PAD, w: full - left - PAD, ring: r2, asks: a2 }
         // From the first moment, or the keyboard would be sent to a page that isn't there yet.
-        if sp.beside != 0 || split > 0.004 {
-            let part: Part = if sp.beside != 0 { .Beside } else if parted { .Parted } else { .Leaves }
-            pane(s, mut v, pal, two, part, if sp.beside != 0 { sp.beside } else { s.beside_was }, x + wl + PAD, top, full - left - PAD, s.on_beside)
-            if sp.beside != 0 { divider(mut v, pal, "share", x + wl, top, { ev => .Some(Msg.ShareDrag { ev }) }) }
-        }
+        pair: sp.beside != 0 || split > 0.004
+    }
+    if parted && s.parted_left && h.pair {
+        // The page on the right is the one that stays: it grows over the other.
+        let by = (left + PAD) * split
+        h.one = Half { x: x + by, w: full - by, ..h.one }
+        h.two = Half { x, w: left, ..h.two }
+    }
+    h
+}
+
+priv fn half_moves(s: St, mut v: ui.View<Msg>, beside: bool, id: u64, o: f32) -> (f32, f32) {
+    let key = s.half(beside)
+    let lead = s.spaces[s.space].beside != 0 && s.on_beside == beside
+    let asks = match s.find(id) { .Some(i) => s.tabs[i].ask.open && !s.grid.on && o < NEARLY, .None => false }
+    (v.spring("$key-ring", if lead { 100.0 } else { 0.0 }, QUICK) / 100.0, v.spring("$key-asks", if asks { 100.0 } else { 0.0 }, POP) / 100.0)
+}
+
+/// Where the page of a tab is, or was until another took its place.
+fn Halves.of(h: Halves, s: St, id: u64) -> Half {
+    if h.pair && id != h.one.id && (id == h.two.id || s.on_beside) { h.two } else { h.one }
+}
+
+/// Whether pages are on their way to or from their tiles, or are there. Then what is in the page's place can't be seen: all
+/// that lies on it flies. But it stays in the tree, where it has the keyboard, and at rest, where it takes the pointer.
+fn aloft(s: St, o: f32) -> bool { s.grid.on || o != 0.0 }
+
+/// A page that comes back is so near its place that what stands there can come in over it.
+const NEARLY: f32 = 0.4
+
+/// One page, or two side by side, over pictures that already have their final size. `o`: how far all tabs is open.
+fn area(s: St, mut v: ui.View<Msg>, pal: Pal, h: Halves, top: f32, o: f32) {
+    let lone = v.spring("lone", if s.focused_ix() is .None { 100.0 } else { 0.0 }, QUICK) / 100.0
+    v.stack("area", ui.Box.fill()) { mut v =>
+        let up = aloft(s, o)
+        // What has no tile to go to fades: the start page, and a half that is just going.
+        let left = if up { 1.0 - smooth(0.0, 0.35, o) } else { 1.0 }
+        let a = if up { left * ui.clamp01(lone) } else { 1.0 }
+        let b = if h.two.part == .Beside && up { 0.0 } else { left }
+        let first = h.two.part == .Parted && s.parted_left && h.pair
+        if first { pane(s, mut v, pal, s.half(true), h.two, top, b, o) }
+        pane(s, mut v, pal, s.half(false), h.one, top, a, o)
+        if h.pair && !first { pane(s, mut v, pal, s.half(true), h.two, top, b, o) }
+        if h.two.part == .Beside { divider(mut v, pal, "share", h.two.x - PAD, top, { ev => .Some(Msg.ShareDrag { ev }) }) }
     }
 }
 
@@ -51,56 +92,55 @@ fn divider(mut v: ui.View<Msg>, pal: Pal, key: str, x: f32, top: f32, send: ui.D
 /// What a half of the page's place shows: the page, the one beside it, one that is pushed out and still open, or one that
 /// was closed.
 @derive(Copy, Eq)
-priv enum Part { Main, Beside, Leaves, Parted }
+enum Part { Main, Beside, Leaves, Parted }
 
-priv fn pane(s: St, mut v: ui.View<Msg>, pal: Pal, key: str, part: Part, id: u64, x: f32, top: f32, w: f32, lead: bool) {
-    card(s, mut v, pal, key, part, id, x, top, w)
-    let ring = v.spring("$key-ring", if lead { 100.0 } else { 0.0 }, QUICK) / 100.0
-    if ring <= 0.01 { return }
-    // A little larger than the card, whose soft edge would else shine out from under it.
-    v.col("$key-edge", ui.Box { w: fixed(x + w + 1.0), h: .Fill, pad: ui.Insets { left: std.f32.max(x - 1.0, 0.0), top: std.f32.max(top - 1.0, 0.0), right: 0.0, bottom: PAD - 1.0 } }) { mut v =>
-        v.decorative()
-        let st = v.style(ui.Style { radius: ROUND + 1.0, border_w: 3.0, border: .Some(pal.accent.with_alpha(ui.clamp01(ring))) })
-        v.rect("ring", ui.Box { h: .Fill, style: st })
-    }
+/// `a`: how far it can be seen.
+priv fn pane(s: St, mut v: ui.View<Msg>, pal: Pal, key: str, h: Half, top: f32, a: f32, o: f32) {
+    card(s, mut v, pal, key, h, top, a, o)
+    if aloft(s, o) || h.ring <= 0.01 { return }
+    v.col("$key-edge", stand(edge_of(ui.Rect.new(h.x, top, h.w, s.win.h - top - PAD)))) { mut v => edge(mut v, pal, h.w, s.win.h - top - PAD, ROUND, h.ring) }
 }
 
-priv fn card(s: St, mut v: ui.View<Msg>, pal: Pal, key: str, part: Part, id: u64, x: f32, top: f32, w: f32) {
+/// The ring around a page or a tile: a little larger than that, whose soft edge would else shine out from under it.
+fn edge_of(r: ui.Rect) -> ui.Rect { ui.Rect.new(r.x - 1.0, r.y - 1.0, r.w + 2.0, r.h + 2.0) }
+fn edge(mut v: ui.View<Msg>, pal: Pal, w: f32, h: f32, radius: f32, a: f32, scale: f32 = 1.0) {
+    v.decorative()
+    let st = v.style(ui.Style { radius: radius + 1.0, border_w: 3.0, border: .Some(pal.accent.with_alpha(ui.clamp01(a))), scale })
+    v.rect("at", ui.Box { w: fixed(w + 2.0), h: fixed(h + 2.0), style: st })
+}
+
+priv fn card(s: St, mut v: ui.View<Msg>, pal: Pal, key: str, h: Half, top: f32, a: f32, o: f32) {
+    let (part, id, x, w) = (h.part, h.id, h.x, h.w)
     v.col(key, ui.Box { w: fixed(x + w), h: .Fill, pad: ui.Insets { left: x, top, right: 0.0, bottom: PAD } }) { mut v =>
-        let main = part == .Main
+        let (main, up) = (part == .Main, aloft(s, o))
         let at: Option<u64> = if part == .Parted { .None } else { s.find(id) }
-        let card = v.style(ui.Style {
-            radius: ROUND, clip_children: true
-            // Here and not on what lies in it: whatever fades away is drawn above the rest and would cover the mark.
-            gradient: .Some(ui.Gradient { from: pal.blank, to: pal.blank_low, vertical: true })
-            shadow_blur: 26.0, shadow_dy: 7.0, shadow_alpha: mix(0.16, 0.42, pal.dark)
-            transition: .Snap
-        })
+        // Here and not on what lies in it: whatever fades away is drawn above the rest and would cover the mark.
+        let card = v.style(ui.Style { transition: .Snap, ..card_style(pal, ROUND, a) })
         v.stack("page", ui.Box { w: fixed(w), h: .Fill, style: card }) { mut v =>
-            // One for all tabs, so that between two white pages nothing dark shows through.
-            let (bare, ground) = if at is .Some(i) { (bare(s.tabs[i]), paper(s.tabs[i])) }
-                else if part == .Parted && s.parted is .Some(t) { (bare(t), paper(t)) }
-                else { (true, ui.Color.clear()) }
-            let under = v.style(ui.Style { bg: .Some(ground), transition: .Curve(if bare { QUICK.enter } else { GLIDE.enter }) })
-            v.rect("ground", ui.Box { h: .Fill, style: under })
-            // Where a page goes and none comes there is the start page, and one of the two is gone before the other is
-            // written in its place.
-            let go = if main { v.spring("go", if at is .Some(_) { 100.0 } else { 0.0 }, GLIDE) / 100.0 } else { 1.0 }
-            if at is .Some(i) { sheet(s, mut v, pal, s.tabs[i], w, top, ui.clamp01(go * 2.0 - 1.0), (main || part == .Beside) && !s.grid.on) }
-            else if part == .Parted && s.parted is .Some(t) { sheet(s, mut v, pal, t, w, top, 1.0, false) }
-            if main {
-                let p = v.spring("space-${s.counted}", s.space.to_f32() * 100.0, GLIDE) / 100.0
-                for k in 0..s.spaces.len() {
-                    let off = k.to_f32() - p
-                    let a = 1.0 - std.f32.max(go * 5.0, off.abs() * 2.0)
-                    if a > 0.004 { start(s, mut v, pal, w, top, k, off, ui.clamp01(a)) }
+            v.stack("all", ui.Box { h: .Fill, style: v.style(ui.Style { opacity: ui.clamp01(a) }) }) { mut v =>
+                // One for all tabs, so that between two white pages nothing dark shows through.
+                let (bare, ground) = if at is .Some(i) { (bare(s.tabs[i]), paper(s.tabs[i])) }
+                    else if part == .Parted && s.parted is .Some(t) { (bare(t), paper(t)) }
+                    else { (true, ui.Color.clear()) }
+                let under = v.style(ui.Style { bg: .Some(ground), transition: .Curve(if bare { QUICK.enter } else { GLIDE.enter }) })
+                v.rect("ground", ui.Box { h: .Fill, style: under })
+                // Where a page goes and none comes there is the start page, and one of the two is gone before the other is
+                // written in its place.
+                let go = if main { v.spring("go", if at is .Some(_) { 100.0 } else { 0.0 }, GLIDE) / 100.0 } else { 1.0 }
+                if at is .Some(i) { sheet(s, mut v, pal, s.tabs[i], w, top, ui.clamp01(go * 2.0 - 1.0), (main || part == .Beside) && !up) }
+                else if part == .Parted && s.parted is .Some(t) { sheet(s, mut v, pal, t, w, top, 1.0, false) }
+                if main {
+                    let p = v.spring("space-${s.counted}", s.space.to_f32() * 100.0, GLIDE) / 100.0
+                    for k in 0..s.spaces.len() {
+                        let off = k.to_f32() - p
+                        let there = 1.0 - std.f32.max(go * 5.0, off.abs() * 2.0)
+                        if there > 0.004 { start(s, mut v, pal, w, top, k, off, ui.clamp01(there)) }
+                    }
                 }
+                written(s, mut v, top, match at { .Some(i) => s.tabs[i].awaited(), .None => main })
             }
-            let awaited = match at { .Some(i) => s.tabs[i].awaited(), .None => main }
-            let ink = ui.clamp01(v.spring("ink", if awaited { 100.0 } else { 0.0 }, if awaited { GLIDE } else { QUICK }) / 100.0)
-            if ink > 0.01 { pen(s, mut v, top, ink) }
-            find_over(s, mut v, pal, at, w, s.finds[if key == "two" { 1 } else { 0 }])
-            ask_over(s, mut v, pal, at, if part == .Parted { s.parted } else { .None }, w)
+            find_over(s, mut v, pal, at, w, s.finds[if key == "two" { 1 } else { 0 }], o)
+            ask_over(s, mut v, pal, at, if part == .Parted { s.parted } else { .None }, w, h.asks, up)
         }
         if at is .Some(_) {
             // A long question scrolls by itself.
@@ -110,10 +150,24 @@ priv fn card(s: St, mut v: ui.View<Msg>, pal: Pal, key: str, part: Part, id: u64
     }
 }
 
+/// What a page's card and its tile have in common. `a`: how far it can be seen.
+fn card_style(pal: Pal, radius: f32, a: f32 = 1.0) -> ui.Style {
+    ui.Style {
+        radius, clip_children: true, gradient: .Some(ui.Gradient { from: pal.blank.scale_alpha(a), to: pal.blank_low.scale_alpha(a), vertical: true })
+        shadow_blur: 26.0, shadow_dy: 7.0, shadow_alpha: mix(0.16, 0.42, pal.dark) * a
+    }
+}
+
 /// Where the mark stands in a card that begins at `top`. The same place on the start page and while a page is awaited, so
 /// that it stays put from one to the other and only the rest changes.
 priv fn mark_top(s: St, top: f32) -> f32 { std.f32.max((s.win.h - top - PAD) * 0.5 - 175.0, 16.0) }
 priv fn below_mark(s: St, top: f32) -> ui.Insets { ui.Insets { left: 0.0, top: mark_top(s, top) + MARK + 10.0, right: 0.0, bottom: 0.0 } }
+
+/// The mark, while a page is `awaited` or there is none.
+priv fn written(s: St, mut v: ui.View<Msg>, top: f32, awaited: bool) {
+    let ink = ui.clamp01(v.spring("ink", if awaited { 100.0 } else { 0.0 }, if awaited { GLIDE } else { QUICK }) / 100.0)
+    if ink > 0.01 { pen(s, mut v, top, ink) }
+}
 
 /// The mark has a layer of its own: a picture in something that fades away would be gone at once.
 priv fn pen(s: St, mut v: ui.View<Msg>, top: f32, a: f32) {
@@ -126,34 +180,59 @@ priv fn pen(s: St, mut v: ui.View<Msg>, top: f32, a: f32) {
 
 /// What is under a page's picture: its own background once it has one, the card's until then, so that
 /// a dark window never flashes white.
-priv fn paper(t: Tab) -> ui.Color { if bare(t) { ui.Color.clear() } else { ui.Color.from_rgb(t.bg, 1.0) } }
+fn paper(t: Tab) -> ui.Color { if bare(t) { ui.Color.clear() } else { ui.Color.from_rgb(t.bg, 1.0) } }
 priv fn bare(t: Tab) -> bool { t.img.is_none() || t.error != "" }
 
 /// A page's picture and what the window draws over it. `a`: how far the start page has made room for it.
 /// `fades`: another may take its place. One that is pushed out would fade over what pushes it.
 priv fn sheet(s: St, mut v: ui.View<Msg>, pal: Pal, t: Tab, w: f32, top: f32, a: f32, fades: bool) {
-    let h = s.win.h - s.card_top() - PAD
     let turn = v.style(ui.Style { fade_enter: true, fade_exit: fades })
     v.stack_ix(t.id, ui.Box { h: .Fill, style: turn }) { mut v =>
-        let seen = v.spring("seen", if t.img.is_none() { 0.0 } else { 100.0 }, GLIDE) / 100.0
-        let failed = t.error != "" && !t.loading
-        let fail = v.spring("fail", if failed { 100.0 } else { 0.0 }, GLIDE) / 100.0
-        // What was here goes first, and then comes the news. A picture left under it would shine through at the corners.
-        let still = std.f32.min(1.0 - fail * 2.0, a)
-        let pic = ui.clamp01(std.f32.min(seen, still))
-        let off = t.lean(w, s.win.scale)
+        let p = stands(mut v, t, a)
+        let pic = ui.clamp01(std.f32.min(p.seen, p.still))
         if !t.img.is_none() && pic > 0.004 {
             let size = ui.Size { w: t.iw / s.win.scale, h: t.ih / s.win.scale }
-            shifted(mut v, "at", size.w, off) { mut v => v.image_styled("pic", size, t.img, v.style(ui.Style { opacity: pic })) }
+            shifted(mut v, "at", size.w, t.lean(w, s.win.scale)) { mut v => v.image_styled("pic", size, t.img, v.style(ui.Style { opacity: pic })) }
         }
-        let wait = std.f32.min(1.0 - seen * 3.0, still)
-        if wait > 0.004 { waiting(s, mut v, pal, t, top, ui.clamp01(wait)) }
-        if t.caret is .Some(c) && t.id == s.focused() { caret(s, mut v, c, t, off) }
-        scroll_mark(s, mut v, t, h)
-        if fail > 0.502 { trouble(mut v, pal, t, failed, ui.clamp01(fail * 2.0 - 1.0)) }
+        over_picture(s, mut v, pal, t, w, top, p, true)
     }
-    let busy = v.spring("busy", if t.loading { 100.0 } else { 0.0 }, GLIDE) / 100.0
-    if busy > 0.01 { pulse(mut v, pal, w, ui.clamp01(busy)) }
+    busy(mut v, pal, t, w)
+}
+
+/// How a page stands: how far its picture is there, how far the sign that it failed, and how far there is still room for
+/// the picture or what stands for it.
+@derive(Copy)
+priv struct Stand { seen: f32, fail: f32, still: f32 }
+
+priv fn stands(mut v: ui.View<Msg>, t: Tab, a: f32) -> Stand {
+    let seen = v.spring("seen", if t.img.is_none() { 0.0 } else { 100.0 }, GLIDE) / 100.0
+    let fail = v.spring("fail", if t.failed() { 100.0 } else { 0.0 }, GLIDE) / 100.0
+    // What was here goes first, and then comes the news. A picture left under it would shine through at the corners.
+    Stand { seen, fail, still: std.f32.min(1.0 - fail * 2.0, a) }
+}
+
+fn Tab.failed(t: Tab) -> bool { t.error != "" && !t.loading }
+
+/// `live`: it answers the pointer.
+priv fn over_picture(s: St, mut v: ui.View<Msg>, pal: Pal, t: Tab, w: f32, top: f32, p: Stand, live: bool) {
+    let wait = std.f32.min(1.0 - p.seen * 3.0, p.still)
+    if wait > 0.004 { waiting(s, mut v, pal, t, top, ui.clamp01(wait)) }
+    if t.caret is .Some(c) && t.id == s.focused() { caret(s, mut v, c, t, t.lean(w, s.win.scale)) }
+    scroll_mark(s, mut v, t, s.win.h - s.card_top() - PAD)
+    if p.fail > 0.502 { trouble(mut v, pal, t, live, ui.clamp01(p.fail * 2.0 - 1.0)) }
+}
+
+priv fn busy(mut v: ui.View<Msg>, pal: Pal, t: Tab, w: f32) {
+    let a = v.spring("busy", if t.loading { 100.0 } else { 0.0 }, GLIDE) / 100.0
+    if a > 0.01 { pulse(mut v, pal, w, ui.clamp01(a)) }
+}
+
+/// All that the window draws on a card `w` wide besides the picture, for one that flies.
+fn page_marks(s: St, mut v: ui.View<Msg>, pal: Pal, t: Tab, w: f32, top: f32) {
+    let p = stands(mut v, t, 1.0)
+    over_picture(s, mut v, pal, t, w, top, p, false)
+    busy(mut v, pal, t, w)
+    written(s, mut v, top, t.awaited())
 }
 
 /// A light that runs along the card's upper edge while the page is on its way.
@@ -192,7 +271,8 @@ priv const BLINKS: u64 = 20
 fn St.blinks(s: St, now: u64) -> u64 {
     let .Some(i) = s.focused_ix() else { return 0 }
     let t = s.tabs[i]
-    if t.caret is .None || !s.win.focused { return 0 }
+    // Under all tabs nobody sees it.
+    if t.caret is .None || !s.win.focused || s.grid.on { return 0 }
     std.num.min<u64>((now - std.num.min<u64>(t.caret_at, now)) / BLINK_NS, BLINKS)
 }
 
@@ -201,7 +281,7 @@ fn St.blink_due(s: St) -> u64 {
     let .Some(i) = s.focused_ix() else { return 0 }
     let t = s.tabs[i]
     let n = s.blinks(s.now)
-    if t.caret is .None || !s.win.focused || n >= BLINKS { 0 } else { t.caret_at + (n + 1) * BLINK_NS }
+    if t.caret is .None || !s.win.focused || s.grid.on || n >= BLINKS { 0 } else { t.caret_at + (n + 1) * BLINK_NS }
 }
 
 /// The page tells where its text cursor is; the window blinks it.
@@ -237,7 +317,7 @@ priv fn scroll_mark(s: St, mut v: ui.View<Msg>, t: Tab, h: f32) {
     }
 }
 
-priv fn trouble(mut v: ui.View<Msg>, pal: Pal, t: Tab, failed: bool, a: f32) {
+priv fn trouble(mut v: ui.View<Msg>, pal: Pal, t: Tab, live: bool, a: f32) {
     let st = v.style(ui.Style { gradient: .Some(ui.Gradient { from: pal.blank, to: pal.blank_low, vertical: true }), opacity: a })
     v.col("trouble", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0, style: st }) { mut v =>
         icon(mut v, "i", .Warn, 40.0, pal.accent, 1.1)
@@ -250,7 +330,11 @@ priv fn trouble(mut v: ui.View<Msg>, pal: Pal, t: Tab, failed: bool, a: f32) {
             font: font(13.0, FACE_SEMI), radius: 10.0, pad: ui.Insets.xy(18.0, 9.0), color: .Some(pal.on_accent)
             bg: .Some(pal.accent), hover_bg: .Some(ui.Color.mix_srgb(pal.accent, white(1.0), 0.10)), pressed_bg: .Some(ui.Color.mix_srgb(pal.accent, black(1.0), 0.12))
         })
-        v.button_styled("again", "Try again", b, if failed { Msg.Retry { id: t.id } } else { Msg.Nothing })
+        if live { v.button_styled("again", "Try again", b, if t.failed() { Msg.Retry { id: t.id } } else { Msg.Nothing }) }
+        else {
+            let ground = v.style(ui.Style { radius: 10.0, bg: .Some(pal.accent) })
+            v.row("again", ui.Box { w: .Hug, pad: ui.Insets.xy(18.0, 9.0), style: ground }) { mut v => word(mut v, "t", "Try again", 13.0, FACE_SEMI, pal.on_accent) }
+        }
     }
 }
 
