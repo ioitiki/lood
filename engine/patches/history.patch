@@ -135,16 +135,19 @@
  }
 --- a/engine/web/page_cache.blood
 +++ b/engine/web/page_cache.blood
-@@ -87,6 +87,8 @@
+@@ -87,7 +87,11 @@
      fresh.font.enabled = p.host.o.visuals
      let how = p.host.view.arrival
      let from = p.host.doc.url.clone()
 +    // It may be loaded again from there, once something else has taken its place here.
 +    journal_scroll(mut p.host)
      mark_cached(mut p.host, loader)
++    // Nobody sees it for now, and nothing is painted that would let its copies of photos grow old.
++    p.host.paint_cache.rest()
      switch_host(mut p.host, mut fresh)
      p.host.journals = fresh.journals.clone()
-@@ -98,10 +100,12 @@
+     journal_reset(mut p.host, 0, 0)
+@@ -98,10 +102,12 @@
      true
  }
  
@@ -159,15 +162,18 @@
      let old: view PageOptions = p.frozen[0].host.o
      let o: view PageOptions = p.host.o
      old.width == o.width && old.height == o.height && old.scale == o.scale && old.dark == o.dark && old.scripts == o.scripts &&
-@@ -112,6 +116,7 @@
+@@ -112,8 +118,9 @@
  pub fn Page.restore_history(mut p: Page, leaving: str, save: bool) -> bool {
      let .Ok(old) = move (try p.frozen.pop_linear()) else { return false }
      let Frozen { host, heaps, since, .. } = move old
 +    journal_scroll(mut p.host)
      if !save { reset_page(mut p) }
-     if save { mark_cached(mut p.host, leaving) }
+-    if save { mark_cached(mut p.host, leaving) }
++    if save { mark_cached(mut p.host, leaving); p.host.paint_cache.rest() }
      resume_journal(mut p.host, mut host, save)
-@@ -135,7 +140,10 @@
+     frame_exchange(mut heaps, mut p.runtimes)
+     switch_host(mut p.host, mut host)
+@@ -135,7 +142,10 @@
          if frame_view(p.host,doc).retired || frame_view(p.host,doc).scripts.realm == NO_SLOT { continue }
          if p.open_heap(doc) is .Some(h) {
              p.runtimes[h.ix].set_deadline(deadline_in(1000))

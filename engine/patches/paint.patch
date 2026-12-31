@@ -1875,7 +1875,7 @@
 +}
 --- a/paint/lood_reduced_tests.blood
 +++ b/paint/lood_reduced_tests.blood
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,219 @@
 +/// Copies of photos that were made smaller go when the photo does.
 +namespace paint
 +
@@ -2066,6 +2066,34 @@
 +    cache.round += 1
 +    cache.make_room(0)
 +    assert !cache.decoded.contains(0) && cache.reduced.size() == 0
++}
++
++test "a repeated background is drawn from copies, and looks as if it weren't" {
++    let photo = speckles(144, 136, 1)
++    let im = Images.new()
++    let _ = im.add("https://a.test/tile.png", .Encoded(as_png(photo)))
++    let d = dom.Document.new()
++    let html = d.create_element("html")
++    d.append(d.root, html)
++    let look = "display:block;height:180px;background:url(https://a.test/tile.png) 0 0/90px 85px"
++    d.set_attr(html, base.atom.STYLE, look)
++    let size = base.Size { w: 200.0, h: 180.0 }
++    let e = css.Engine.new(css.Media { width: size.w, height: size.h })
++    let st = e.style_all(mut d)
++    let db = fonts.FontDb.new()
++    let t = layout.run(d, st, mut db, Map.new(), layout.Options { viewport: size })
++    let o = Options { clip: rect(0.0, 0.0, size.w, size.h) }
++    let anew = raster.Canvas.new(200, 180)
++    let none = base.Size { w: 0.0, h: 0.0 }
++    anew.tile(photo, o.clip, rect(0.0, 0.0, 90.0, 85.0), none, .Smooth, 1.0, .SrcOver)
++    let plain = anew.finish()
++    let cache = Cache.new()
++    let sizes: Vec<u64> = []
++    for _ in 0..4 {
++        assert same(render_with(mut cache, t, d, st, mut db, im, o), plain)
++        sizes.push(cache.copies())
++    }
++    assert sizes[0] > 0 && sizes[1] > sizes[0] && sizes[3] == sizes[1]
 +}
 --- a/paint/look.blood
 +++ b/paint/look.blood
@@ -4059,7 +4087,7 @@
 +}
 --- a/paint/room.blood
 +++ b/paint/room.blood
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,62 @@
 +/// How much room decoded pictures get. The file stays, so one that went can be decoded again. Added by lood.
 +namespace paint
 +
@@ -4073,6 +4101,9 @@
 +
 +/// Nobody looks at the page for now: let go of what is quickly made again.
 +pub fn Cache.rest(mut c: Cache) { c.reduced = raster.Reduced.new() }
++
++/// How much is kept of pictures that were made smaller.
++pub fn Cache.copies(c: Cache) -> u64 { c.reduced.size() }
 +
 +/// Draw on `canvas` with the copies that are kept of picture `ix`.
 +priv fn with_copies(mut p: Painter, ix: u32, draw: (mut raster.Canvas, raster.Bitmap) -> ()) {

@@ -44,3 +44,36 @@
      false
  }
  priv fn form_valid(mut rt: js.Runtime, form: base.NodeId, report: bool) -> bool {
+--- a/engine/web/lood_parked_copies_tests.blood
++++ b/engine/web/lood_parked_copies_tests.blood
+@@ -0,0 +1,30 @@
++/// A page that is kept for the way back has no copies of photos that were made smaller.
++namespace web
++
++/// Shows a photo at less than its size until its rows are kept too.
++priv fn show_photo(mut h: Host, url: str) {
++    h.set_content("<!doctype html><style>body{margin:0}img{width:200px;height:190px}</style><img src=photo.png>", url)
++    let made = raster.Bitmap.new(300, 280)
++    for i in 0..made.px.len() { made.px[i] = if i % 4 == 3 { 255 } else { (i * 7 % 251).to_u8() } }
++    let ix = h.want_image("https://a.test/photo.png")
++    image_arrived(mut h, ix, .Some(png_of(move made)), "image/png")
++    h.ensure_layout()
++    for _ in 0..3 { let _ = h.paint(base.Rect { x: 0.0, y: 0.0, w: 300.0, h: 300.0 }, base.WHITE) }
++}
++
++priv fn png_of(move b: raster.Bitmap) -> Vec<u8> { paint.png_encode(move b) ?? [] }
++
++test "a page that is parked keeps no copies of its photos, on the way there and on the way back" {
++    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: true })
++    defer p.close()
++    show_photo(mut p.host, "https://a.test/one")
++    assert p.host.paint_cache.copies() > 0
++    assert p.park_history("one", "https://a.test/two")
++    assert p.frozen[0].host.paint_cache.copies() == 0
++    show_photo(mut p.host, "https://a.test/two")
++    assert p.host.paint_cache.copies() > 0
++    // Back to the first, and now the second is parked.
++    assert p.restore_history("two", true)
++    assert p.host.doc.url == "https://a.test/one"
++    assert p.frozen[0].loader == "two" && p.frozen[0].host.paint_cache.copies() == 0
++}

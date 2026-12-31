@@ -397,7 +397,55 @@
  }
  
  fn Canvas.need_line(mut c: Canvas, w: u32) {
-@@ -372,19 +397,21 @@
+@@ -359,32 +384,65 @@
+     if c.line.len() < n { c.line = Vec.filled(n, 0) }
+ }
+ 
++priv fn snap_box(b: Box) -> Box { Box { x0: snap(b.x0), y0: snap(b.y0), x1: snap(b.x1), y1: snap(b.y1) } }
++
++/// The pixels of a device box that the clip leaves.
++priv fn Canvas.window_of(c: Canvas, b: Box) -> Clip {
++    Clip {
++        x0: imax(c.clip.x0, to_px(b.x0.floor())), y0: imax(c.clip.y0, to_px(b.y0.floor()))
++        x1: imin(c.clip.x1, to_px(b.x1.ceil())), y1: imin(c.clip.y1, to_px(b.y1.ceil()))
++    }
++}
++
++/// Whether every run that filling `p` would paint is among the rows that are kept. Only looked into for boxes.
++priv fn Canvas.all_kept(mut c: Canvas, p: Path) -> bool {
++    if c.wanted.0 == 0 || c.clip.is_empty() { return false }
++    let .Some(r) = path_box(p) else { return false }
++    let .Some(raw) = upright(c.m, r) else { return false }
++    let b = snap_box(raw)
++    let at = c.window_of(b)
++    if at.is_empty() { return false }
++    let (w, h) = ((at.x1 - at.x0).to_u32(), (at.y1 - at.y0).to_u32())
++    let i = c.reduced.find(c.source, place_key(c.wanted, at.x0, at.y0, w, h))
++    if i == NOT_KEPT { return false }
++    c.scan.begin(at.x0, at.y0, w, h)
++    c.scan.need_row()
++    for row in 0..h {
++        let y = at.y0 + row.to_i32()
++        c.scan.runs.clear()
++        rect_runs(mut c.scan.runs, b.x0, b.y0, b.x1, b.y1, at.x0, w, y)
++        clip_runs(mut c.scan, c.clip, c.masks, y)
++        for run in c.scan.runs { if !c.reduced.has_run(i, row, run.x0, run.x1) { return false } }
++    }
++    true
++}
++
+ /// Paints a device box with coverage at its edges.
+ fn Canvas.box_ink(mut c: Canvas, b: Box, ink: Ink, img: Bitmap) {
+     if ink.sh.kind is .Nothing || c.clip.is_empty() { return }
+-    let b = Box { x0: snap(b.x0), y0: snap(b.y0), x1: snap(b.x1), y1: snap(b.y1) }
+-    let x0 = imax(c.clip.x0, to_px(b.x0.floor()))
+-    let y0 = imax(c.clip.y0, to_px(b.y0.floor()))
+-    let x1 = imin(c.clip.x1, to_px(b.x1.ceil()))
+-    let y1 = imin(c.clip.y1, to_px(b.y1.ceil()))
++    let b = snap_box(b)
++    let Clip { x0, y0, x1, y1, .. } = c.window_of(b)
+     if x1 <= x0 || y1 <= y0 || !c.afford((x1 - x0).to_u32(), (y1 - y0).to_u32(), if ink.sh.kind is .Image { 100 } else { 1 }) { return }
+     c.touch(x0, y0, x1, y1)
      c.scan.begin(x0, y0, (x1 - x0).to_u32(), (y1 - y0).to_u32())
      c.scan.need_row()
      c.need_line(c.scan.w)
@@ -417,65 +465,125 @@
  
  /// Paints the scan's runs on device row `y`.
 -fn paint_runs(mut bm: Bitmap, mut half: [f16], ox: i32, oy: i32, s: Scan, y: i32, ink: Ink, img: Bitmap, mut line: Vec<u8>) {
-+fn paint_runs(mut bm: Bitmap, mut half: [f16], ox: i32, oy: i32, s: Scan, y: i32, ink: Ink, img: Bitmap, mut line: Vec<u8>, mut kept: Small) {
++fn paint_runs(mut bm: Bitmap, mut half: [f16], ox: i32, oy: i32, s: Scan, y: i32, ink: Ink, img: Bitmap,
++    mut line: Vec<u8>, mut kept: Small) {
      for r in s.runs {
          let x0 = s.x + r.x0.to_i32()
          let x1 = s.x + r.x1.to_i32()
-@@ -403,7 +430,7 @@
+@@ -403,7 +461,10 @@
          }
          match ink.sh.kind {
              .Solid => fill_span(mut line[0..n * 4], ink.sh.solid)
 -            .Image => image_row(ink.sh, ink.tex, img, ink.mip, ink.fraction, x0, y, n, mut line)
-+            .Image => if !kept.runs.is_empty() { kept_row(mut kept, s, r.x0, r.x1, y, ink, img, mut line) } else { image_row(ink.sh, ink.tex, img, ink.mip, ink.fraction, x0, y, n, mut line) }
++            .Image => {
++                if kept.runs.is_empty() { image_row(ink.sh, ink.tex, img, ink.mip, ink.fraction, x0, y, n, mut line) }
++                else { kept_row(mut kept, s, r.x0, r.x1, y, ink, img, mut line) }
++            }
              _ => shade_row(ink.sh, x0, y, n, mut line)
          }
          if !half.is_empty() {
-@@ -467,14 +494,13 @@
+@@ -467,39 +528,45 @@
  }
  
  /// `step_*` are in bitmap pixels, 0 for no repeating.
 -fn Canvas.fill_texture(mut c: Canvas, p: Path, rule: FillRule, img: Bitmap, m: base.Affine, src: base.Rect, step_x: f32, step_y: f32, clamp: bool, q: Sampling, alpha: f32, blend: Blend) {
-+fn Canvas.fill_texture(mut c: Canvas, p: Path, rule: FillRule, img: Bitmap, m: base.Affine, src: base.Rect, step_x: f32, step_y: f32, clamp: bool, q: Sampling, alpha: f32, blend: Blend, cut: u64 = 0) {
++fn Canvas.fill_texture(mut c: Canvas, p: Path, rule: FillRule, img: Bitmap, m: base.Affine, src: base.Rect,
++    step_x: f32, step_y: f32, clamp: bool, q: Sampling, alpha: f32, blend: Blend) {
      let a = alpha_byte(alpha)
      if (a == 0 && blend is .SrcOver) || c.clip.is_empty() { return }
      let whole = c.m.mul(m)
-     let lod = if q is .Smooth | .Cubic { mip_level(whole, src.w.ceil().to_u32(), src.h.ceil().to_u32()) } else { 0.0 }
-     let level = lod.to_u32()
-     let fraction = ((lod - level.to_f32()) * 256.0 + 0.5).to_u32()
+-    let lod = if q is .Smooth | .Cubic { mip_level(whole, src.w.ceil().to_u32(), src.h.ceil().to_u32()) } else { 0.0 }
+-    let level = lod.to_u32()
+-    let fraction = ((lod - level.to_f32()) * 256.0 + 0.5).to_u32()
 -    let smaller = no_image()
++    let lod = texture_lod(whole, src, q)
++    let all = Excerpt { x: 0, y: 0, w: img.w, h: img.h }
      // Crop before building mip levels: no bleeding across a sprite sheet.
      if lod > 0.0 && (src.x > 0.0 || src.y > 0.0 || src.w < img.w.to_f32() || src.h < img.h.to_f32()) {
          let x = src.x.floor().to_u32()
-@@ -490,11 +516,12 @@
-         }
+         let y = src.y.floor().to_u32()
+         let w = std.num.min(img.w, src.right().ceil().to_u32()) - x
+         let h = std.num.min(img.h, src.bottom().ceil().to_u32()) - y
+-        let cropped = Bitmap.new(w, h)
+-        if cropped.w == 0 { return }
+-        let n = w.to_u64() * 4
+-        for j in 0..h.to_u64() {
+-            let at = ((j + y.to_u64()) * img.w.to_u64() + x.to_u64()) * 4
+-            let _ = std.slice.copy_from(mut cropped.px[j * n..j * n + n], img.px[at..at + n])
+-        }
++        if !fits(w, h) { return }
          let shift = base.Affine { e: x.to_f32(), f: y.to_f32(), ..base.IDENTITY }
-         let all = base.Rect { x: 0.0, y: 0.0, w: w.to_f32(), h: h.to_f32() }
+-        let all = base.Rect { x: 0.0, y: 0.0, w: w.to_f32(), h: h.to_f32() }
 -        c.fill_texture(p, rule, cropped, m.mul(shift), all, step_x, step_y, clamp, q, alpha, blend)
-+        c.fill_texture(p, rule, cropped, m.mul(shift), all, step_x, step_y, clamp, q, alpha, blend, part_key(x, y, w, h))
++        let cut = base.Rect { x: 0.0, y: 0.0, w: w.to_f32(), h: h.to_f32() }
++        c.fill_part(p, rule, img, Excerpt { x, y, w, h }, m.mul(shift), cut, step_x, step_y, clamp, q, a, blend)
          return
      }
 -    for i in 0..level { smaller = if i == 0 { halve(img) } else { halve(smaller) } }
 -    let mip = if fraction == 0 { no_image() } else if level == 0 { halve(img) } else { halve(smaller) }
-+    let of = c.source
-+    let smaller = if level == 0 { no_image() } else { c.reduced.halved(of, img, level, cut) }
-+    let mip = if fraction == 0 { no_image() } else if level == 0 { c.reduced.halved(of, img, 1, cut) } else { c.reduced.halved_again(of, smaller, level + 1, cut) }
-     let bw = if level == 0 { img.w } else { smaller.w }
-     let bh = if level == 0 { img.h } else { smaller.h }
+-    let bw = if level == 0 { img.w } else { smaller.w }
+-    let bh = if level == 0 { img.h } else { smaller.h }
++    c.fill_part(p, rule, img, all, m, src, step_x, step_y, clamp, q, a, blend)
++}
++
++priv fn texture_lod(whole: base.Affine, src: base.Rect, q: Sampling) -> f32 {
++    if q is .Smooth | .Cubic { mip_level(whole, src.w.ceil().to_u32(), src.h.ceil().to_u32()) } else { 0.0 }
++}
++
++/// Draws `part` of a bitmap as if it were all of it. `m` and `src` go by the pixels of the part.
++priv fn Canvas.fill_part(mut c: Canvas, p: Path, rule: FillRule, img: Bitmap, part: Excerpt, m: base.Affine,
++    src: base.Rect, step_x: f32, step_y: f32, clamp: bool, q: Sampling, a: u32, blend: Blend) {
++    let whole = c.m.mul(m)
++    let lod = texture_lod(whole, src, q)
++    let level = lod.to_u32()
++    let fraction = ((lod - level.to_f32()) * 256.0 + 0.5).to_u32()
++    // The size of the smaller copy, which needn't be there yet.
++    let bw = halved_side(part.w, level)
++    let bh = halved_side(part.h, level)
      // Bitmap pixels to pixels of the smaller copy.
-@@ -514,7 +541,12 @@
+-    let kx = bw.to_f32() / img.w.to_f32()
+-    let ky = bh.to_f32() / img.h.to_f32()
++    let kx = bw.to_f32() / part.w.to_f32()
++    let ky = bh.to_f32() / part.h.to_f32()
+     let unscale = base.Affine { a: 1.0 / kx, b: 0.0, c: 0.0, d: 1.0 / ky, e: 0.0, f: 0.0 }
+     let .Some(inv) = invert(whole.mul(unscale)) else { return }
+     let q = if (q is .Cubic && lod > 0.0) || (q is .Linear && (inv.b != 0.0 || inv.c != 0.0)) {
+@@ -513,8 +580,33 @@
+         q, clamp, step_x: step_x * kx, step_y: step_y * ky
      }
      if t.x1 <= t.x0 || t.y1 <= t.y0 { return }
-     let ink = Ink { sh: Shader { kind: .Image, inv }, tex: t, alpha: a, blend, mip: move mip, fraction }
-+    if of != 0 { c.wanted = rows_key(cut, level, fraction, inv, ink.tex) }
-     if level == 0 { c.fill_ink(p, c.m, rule, ink, img) } else { c.fill_ink(p, c.m, rule, ink, smaller) }
+-    let ink = Ink { sh: Shader { kind: .Image, inv }, tex: t, alpha: a, blend, mip: move mip, fraction }
++    let ink = Ink { sh: Shader { kind: .Image, inv }, tex: t, alpha: a, blend, fraction }
++    let is_part = part.w != img.w || part.h != img.h
++    let cut = if is_part { part_key(part) } else { 0 }
++    if c.source != 0 { c.wanted = rows_key(cut, level, fraction, inv, t) }
++    if c.all_kept(p) {
++        // Nothing is read from the picture then, so neither the part nor halved copies have to be made.
++        c.fill_ink(p, c.m, rule, ink, no_image())
++    } else if is_part {
++        c.fill_halved(p, rule, crop(img, part), move ink, level, cut)
++    } else {
++        c.fill_halved(p, rule, img, move ink, level, cut)
++    }
 +    c.wanted = (0, 0)
++}
++
++/// Fills with a bitmap halved `level` times, and once more for what is between two levels.
++priv fn Canvas.fill_halved(mut c: Canvas, p: Path, rule: FillRule, img: Bitmap, move ink: Ink, level: u32, cut: u64) {
++    let of = c.source
++    let smaller = if level == 0 { no_image() } else { c.reduced.halved(of, img, level, cut) }
++    if ink.fraction != 0 {
++        ink.mip = if level == 0 { c.reduced.halved(of, img, 1, cut) }
++            else { c.reduced.halved_again(of, smaller, level + 1, cut) }
++    }
+     if level == 0 { c.fill_ink(p, c.m, rule, ink, img) } else { c.fill_ink(p, c.m, rule, ink, smaller) }
 +    let Ink { mip, .. } = move ink
 +    c.reduced.put_half(of, level, cut, move smaller)
 +    c.reduced.put_half(of, level + 1, cut, move mip)
  }
  
  /// Draws coverage in one colour at device pixel (`x`, `y`) plus the mask's own offset.
-@@ -557,7 +589,7 @@
+@@ -557,7 +649,7 @@
          if table < 264 { text_row(mut c.scan.cov, m.a[at..at + n], table) }
          else { let _ = std.slice.copy_from(mut c.scan.cov[0..n], m.a[at..at + n]) }
          clip_runs(mut c.scan, c.clip, c.masks, dy)
@@ -484,7 +592,7 @@
      }
  }
  
-@@ -672,12 +704,23 @@
+@@ -672,12 +764,23 @@
              }
          }
      }
@@ -794,7 +902,7 @@
 +priv fn stir(h: u64, a: u64, b: u64) -> u64 { (h ^ b).wrapping_add(a).wrapping_mul(0xE703_7ED1_A0B4_28DB).rotate_left(31) }
 --- a/raster/lood_reduced_tests.blood
 +++ b/raster/lood_reduced_tests.blood
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,202 @@
 +/// What is drawn from copies that were kept is the same as what is drawn anew.
 +namespace raster
 +
@@ -849,9 +957,12 @@
 +test "a part of a picture, a repeated one and a mirrored one are the same from kept copies" {
 +    let b = speckled(333, 287, 9)
 +    let to = base.Rect { x: 4.0, y: 2.0, w: 80.0, h: 77.0 }
-+    assert same_each_time({ mut c => c.image(b, base.Rect { x: 31.0, y: 17.5, w: 201.0, h: 190.0 }, to, .Smooth, 1.0, .SrcOver) })
++    let middle = base.Rect { x: 31.0, y: 17.5, w: 201.0, h: 190.0 }
++    assert same_each_time({ mut c => c.image(b, middle, to, .Smooth, 1.0, .SrcOver) })
 +    let gap = base.Size { w: 3.0, h: 0.0 }
-+    assert same_each_time({ mut c => c.tile(b, base.Rect { x: 0.0, y: 0.0, w: 120.0, h: 110.0 }, base.Rect { x: -9.0, y: 4.0, w: 47.0, h: 39.0 }, gap, .Smooth, 1.0, .SrcOver) })
++    let area = base.Rect { x: 0.0, y: 0.0, w: 120.0, h: 110.0 }
++    let tile = base.Rect { x: -9.0, y: 4.0, w: 47.0, h: 39.0 }
++    assert same_each_time({ mut c => c.tile(b, area, tile, gap, .Smooth, 1.0, .SrcOver) })
 +    assert same_each_time({ mut c =>
 +        c.concat(base.Affine { a: -1.0, b: 0.0, c: 0.0, d: 1.0, e: 110.0, f: 0.0 })
 +        c.image(b, all_of(b), to, .Smooth, 1.0, .SrcOver)
@@ -865,7 +976,8 @@
 +/// The square of 200 at `x`, drawn at `at` in a window of always the same size that begins at `cut`.
 +priv fn piece(mut c: Canvas, b: Bitmap, x: f32, at: f32, cut: f32) {
 +    c.clip_rect(base.Rect { x: cut, y: cut, w: 80.0, h: 80.0 })
-+    c.image(b, base.Rect { x, y: 10.0, w: 200.0, h: 190.0 }, base.Rect { x: at, y: at, w: 99.0, h: 95.0 }, .Smooth, 1.0, .SrcOver)
++    let src = base.Rect { x, y: 10.0, w: 200.0, h: 190.0 }
++    c.image(b, src, base.Rect { x: at, y: at, w: 99.0, h: 95.0 }, .Smooth, 1.0, .SrcOver)
 +}
 +
 +test "parts of one picture, and other places and clips, don't get each other's copies" {
@@ -876,14 +988,18 @@
 +            for at in [-1.0f32, -0.7, 0.0] {
 +                for cut in [0.0f32, 12.0] {
 +                    let none = Reduced.new()
-+                    assert drawn(mut kept, 7, { mut c => piece(mut c, b, x, at, cut) }).px == drawn(mut none, 0, { mut c => piece(mut c, b, x, at, cut) }).px
++                    let anew = drawn(mut none, 0, { mut c => piece(mut c, b, x, at, cut) })
++                    assert drawn(mut kept, 7, { mut c => piece(mut c, b, x, at, cut) }).px == anew.px
 +                }
 +            }
 +        }
 +    }
 +}
 +
-+priv fn square(mut c: Canvas, b: Bitmap) { c.image(b, all_of(b), base.Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }, .Smooth, 1.0, .SrcOver) }
++priv fn square(mut c: Canvas, b: Bitmap) { sized(mut c, b, 100.0) }
++priv fn sized(mut c: Canvas, b: Bitmap, w: f32) {
++    c.image(b, all_of(b), base.Rect { x: 0.0, y: 0.0, w, h: w }, .Smooth, 1.0, .SrcOver)
++}
 +
 +test "copies are kept by the number of the pixels, and go with it" {
 +    let (a, b) = (speckled(170, 170, 1), speckled(170, 170, 2))
@@ -905,11 +1021,13 @@
 +    let b = speckled(640, 600, 4)
 +    let kept = Reduced.new()
 +    for w in [100.0f32, 90.0, 80.0] {
-+        let _ = drawn(mut kept, 3, { mut c => c.image(b, all_of(b), base.Rect { x: 0.0, y: 0.0, w, h: w }, .Smooth, 1.0, .SrcOver) })
++        let _ = drawn(mut kept, 3, { mut c => sized(mut c, b, w) })
 +    }
 +    // 320, 160 and 80 wide, each once.
 +    assert kept.items.len() == 3 && kept.items.all({ s => s.runs.is_empty() })
 +}
++
++priv fn has(r: Reduced, of: u64) -> bool { r.items.any({ s => s.of == of }) }
 +
 +test "no more than 64 MB are kept, and what wasn't used for longest goes first" {
 +    let kept = Reduced.new()
@@ -924,19 +1042,74 @@
 +    kept.next()
 +    kept.put_half(9, 1, 0, Bitmap.new(2000, 1000))
 +    assert kept.size() == 8 * size && kept.size() <= REDUCED_BYTES
-+    assert !kept.items.any({ s => s.of == 2 }) && kept.items.any({ s => s.of == 1 }) && kept.items.any({ s => s.of == 9 })
++    assert !has(kept, 2) && has(kept, 1) && has(kept, 9)
 +    // One painting that needs more than there is room for keeps what it has.
 +    kept.next()
 +    for n in 20u64..40 { kept.put_half(n, 1, 0, Bitmap.new(2000, 1000)) }
-+    assert kept.size() == 8 * size && kept.items.any({ s => s.of == 20 }) && !kept.items.any({ s => s.of == 39 })
++    assert kept.size() == 8 * size && has(kept, 20) && !has(kept, 39)
 +    for _ in 0..=REDUCED_TURNS { kept.next() }
 +    assert kept.size() == 0
 +}
++
++test "nothing goes for a copy that there is no room for after all" {
++    let kept = Reduced.new()
++    kept.next()
++    kept.put_half(1, 1, 0, Bitmap.new(500, 500))
++    kept.next()
++    // 60 MB that this painting needs, and one more of 8 MB: the million bytes that may go don't make up for it.
++    for n in 2u64..5 { kept.put_half(n, 1, 0, Bitmap.new(2500, 2000)) }
++    kept.put_half(9, 1, 0, Bitmap.new(2000, 1000))
++    assert has(kept, 1) && has(kept, 4) && !has(kept, 9)
++}
++
++/// The square with round corners of `r`: always the same box, with other runs in its rows.
++priv fn rounded(mut c: Canvas, b: Bitmap, r: f32) {
++    let p = Path.new()
++    p.move_to(r, 0.0)
++    p.line_to(100.0 - r, 0.0)
++    p.quad_to(100.0, 0.0, 100.0, r)
++    p.line_to(100.0, 100.0 - r)
++    p.quad_to(100.0, 100.0, 100.0 - r, 100.0)
++    p.line_to(r, 100.0)
++    p.quad_to(0.0, 100.0, 0.0, 100.0 - r)
++    p.line_to(0.0, r)
++    p.quad_to(0.0, 0.0, r, 0.0)
++    p.close()
++    c.clip_path(p, .NonZero)
++    square(mut c, b)
++}
++
++test "one box is drawn right through clips that change" {
++    // Shrunk by a number that isn't round, so that it matters where a run begins.
++    let b = speckled(173, 169, 6)
++    let kept = Reduced.new()
++    for r in [10.0f32, 10.0, 10.0, 30.0, 4.0, 45.0, 10.0, 0.5, 30.0, 10.0] {
++        let none = Reduced.new()
++        let anew = drawn(mut none, 0, { mut c => rounded(mut c, b, r) })
++        assert drawn(mut kept, 7, { mut c => rounded(mut c, b, r) }).px == anew.px
++    }
++    // All of it was for one box.
++    assert kept.items.count({ s => !s.runs.is_empty() }) == 1
++}
++
++test "when all rows are there the picture isn't made smaller again" {
++    let b = speckled(333, 287, 8)
++    let to = base.Rect { x: 2.0, y: 3.0, w: 90.0, h: 80.0 }
++    let middle = base.Rect { x: 31.0, y: 17.0, w: 250.0, h: 240.0 }
++    let kept = Reduced.new()
++    for _ in 0..2 { let _ = drawn(mut kept, 7, { mut c => c.image(b, middle, to, .Smooth, 1.0, .SrcOver) }) }
++    kept.items.retain({ s => !s.runs.is_empty() })
++    kept.bytes = weight(kept.items[0])
++    let none = Reduced.new()
++    let anew = drawn(mut none, 0, { mut c => c.image(b, middle, to, .Smooth, 1.0, .SrcOver) })
++    assert drawn(mut kept, 7, { mut c => c.image(b, middle, to, .Smooth, 1.0, .SrcOver) }).px == anew.px
++    assert kept.items.len() == 1
++}
 --- a/raster/reduced.blood
 +++ b/raster/reduced.blood
-@@ -0,0 +1,172 @@
-+/// Pictures that were made smaller to be drawn, by the number `paint` gives their pixels. Added by lood: what moves over
-+/// a photo has it painted again and again, and making it smaller costs many times what copying it does.
+@@ -0,0 +1,223 @@
++/// Pictures that were made smaller to be drawn, by the number `paint` gives their pixels. Added by lood: what moves
++/// over a photo has it painted again and again, and making it smaller costs many times what copying it does.
 +///
 +/// Two things are kept. Halved copies don't depend on where or how large a picture is drawn. The rows that were worked
 +/// out for one place are only right for that place, and are kept from the second time on.
@@ -954,7 +1127,19 @@
 +
 +/// A halved copy, or when `runs` isn't empty, rows as they were drawn. Each has the pixels of one run in it, from the
 +/// upper half of its number to the lower: where a run begins decides how the places in the picture are rounded.
-+struct Small { of: u64 = 0, key: (u64, u64) = no_key(), turn: u64 = 0, bm: Bitmap = Bitmap { w: 0, h: 0, px: [] }, runs: Vec<u64> = [] }
++struct Small {
++    of: u64 = 0
++    key: (u64, u64) = no_key()
++    turn: u64 = 0
++    bm: Bitmap = Bitmap { w: 0, h: 0, px: [] }
++    runs: Vec<u64> = []
++}
++
++/// A part of a picture, in its pixels.
++@derive(Copy)
++struct Excerpt { x: u32, y: u32, w: u32, h: u32 }
++
++const NOT_KEPT: u64 = 0xFFFF_FFFF_FFFF_FFFF
 +
 +priv const REDUCED_BYTES: u64 = 67_108_864
 +/// After so many paintings without it a copy goes.
@@ -982,7 +1167,7 @@
 +    while i < r.items.len() { if r.items[i].of == of { r.drop_at(i) } else { i += 1 } }
 +}
 +
-+priv fn weight(s: Small) -> u64 { s.bm.px.len() + s.runs.len() * 8 }
++fn weight(s: Small) -> u64 { s.bm.px.len() + s.runs.len() * 8 }
 +
 +priv fn Reduced.drop_at(mut r: Reduced, i: u64) {
 +    r.bytes -= weight(r.items[i])
@@ -991,27 +1176,37 @@
 +
 +/// The copy with this key, to be given back with `put`. One without pixels: there is none.
 +fn Reduced.take(mut r: Reduced, of: u64, key: (u64, u64)) -> Small {
-+    if of == 0 { return Small {} }
-+    for i in 0..r.items.len() {
-+        if r.items[i].of == of && r.items[i].key == key {
-+            r.bytes -= weight(r.items[i])
-+            let s = std.mem.replace(mut r.items[i], Small {})
-+            // It has no pixels now.
-+            r.drop_at(i)
-+            return move s
-+        }
-+    }
-+    Small {}
++    let i = r.find(of, key)
++    if i == NOT_KEPT { return Small {} }
++    r.bytes -= weight(r.items[i])
++    let s = std.mem.replace(mut r.items[i], Small {})
++    // It has no pixels now.
++    r.drop_at(i)
++    move s
++}
++
++/// Which of the copies has this key, or `NOT_KEPT`.
++fn Reduced.find(r: Reduced, of: u64, key: (u64, u64)) -> u64 {
++    if of == 0 { return NOT_KEPT }
++    for i in 0..r.items.len() { if r.items[i].of == of && r.items[i].key == key { return i } }
++    NOT_KEPT
++}
++
++/// Whether copy `i` has the pixels of this run.
++fn Reduced.has_run(r: Reduced, i: u64, row: u32, x0: u32, x1: u32) -> bool {
++    r.items[i].runs[row.to_u64()] == run_key(x0, x1)
 +}
 +
 +/// Make room for `need` bytes. What this painting has used stays: when all of it doesn't fit, throwing out one for the
-+/// other would only add to the work.
++/// other would only add to the work. Nothing goes when that wouldn't be enough.
 +priv fn Reduced.room(mut r: Reduced, need: u64) -> bool {
 +    if need > REDUCED_BYTES / 2 { return false }
++    let left: u64 = 0
++    for s in r.items { if s.turn >= r.turn { left += weight(s) } }
++    if left + need > REDUCED_BYTES { return false }
 +    while r.bytes + need > REDUCED_BYTES {
 +        let old: u64 = 0
 +        for i in 1..r.items.len() { if r.items[i].turn < r.items[old].turn { old = i } }
-+        if r.items[old].turn >= r.turn { return false }
 +        r.drop_at(old)
 +    }
 +    true
@@ -1049,9 +1244,27 @@
 +    halve(larger)
 +}
 +
++/// What `halve` leaves of a side when it is done `level` times.
++fn halved_side(side: u32, level: u32) -> u32 {
++    let n = side
++    for _ in 0..level { n = if n > 1 { n / 2 } else { 1 } }
++    n
++}
++
++/// The part as a picture of its own.
++fn crop(img: Bitmap, part: Excerpt) -> Bitmap {
++    let out = Bitmap.new(part.w, part.h)
++    let n = part.w.to_u64() * 4
++    for j in 0..out.h.to_u64() {
++        let at = ((j + part.y.to_u64()) * img.w.to_u64() + part.x.to_u64()) * 4
++        let _ = std.slice.copy_from(mut out.px[j * n..j * n + n], img.px[at..at + n])
++    }
++    out
++}
++
 +/// A number for a part of a picture. 0 is all of it.
-+fn part_key(x: u32, y: u32, w: u32, h: u32) -> u64 {
-+    stir(stir(1, 1, x.to_u64() << 32 | y.to_u64()), 2, w.to_u64() << 32 | h.to_u64()) | 1
++fn part_key(p: Excerpt) -> u64 {
++    stir(stir(1, 1, p.x.to_u64() << 32 | p.y.to_u64()), 2, p.w.to_u64() << 32 | p.h.to_u64()) | 1
 +}
 +
 +/// A number for how a picture is drawn, or (0, 0) when that is hardly more than copying it.
@@ -1059,7 +1272,8 @@
 +    let same = inv.a == 1.0 && inv.b == 0.0 && inv.c == 0.0 && inv.d == 1.0 && fraction == 0
 +    if t.q is .Nearest || same { return (0, 0) }
 +    let how: u64 = if t.q is .Smooth { 1 } else if t.q is .Linear { 2 } else { 3 }
-+    let (p, q) = (stir(cut, 1, level.to_u64() << 32 | fraction.to_u64()), stir(~cut, 2, how << 1 | if t.clamp { 1 } else { 0 }))
++    let p = stir(cut, 1, level.to_u64() << 32 | fraction.to_u64())
++    let q = stir(~cut, 2, how << 1 | if t.clamp { 1 } else { 0 })
 +    for v in [two(inv.a, inv.b), two(inv.c, inv.d), two(inv.e, inv.f), two(t.step_x, t.step_y),
 +        t.x0.to_u32().to_u64() << 32 | t.x1.to_u32().to_u64(), t.y0.to_u32().to_u64() << 32 | t.y1.to_u32().to_u64()] {
 +        p = stir(p, 3, v)
@@ -1069,18 +1283,24 @@
 +    (p | 1 << 63, q)
 +}
 +
++/// The key of the rows in this box of the device, from that of how the picture is drawn.
++fn place_key(key: (u64, u64), x: i32, y: i32, w: u32, h: u32) -> (u64, u64) {
++    let at = two(x.to_f32(), y.to_f32())
++    let size = w.to_u64() << 32 | h.to_u64()
++    (stir(stir(key.0, 5, at), 6, size) | 1 << 63, stir(stir(key.1, 7, size), 8, at))
++}
++
 +/// The rows drawn before in this box of the device, or room for them. Without `runs` when they aren't to be kept.
 +fn Reduced.rows(mut r: Reduced, of: u64, key: (u64, u64), x: i32, y: i32, w: u32, h: u32) -> Small {
 +    let pixels = w.to_u64() * h.to_u64()
 +    if of == 0 || key.0 == 0 || pixels < ROWS_PIXELS { return Small {} }
-+    let at = two(x.to_f32(), y.to_f32())
-+    let size = w.to_u64() << 32 | h.to_u64()
-+    let mine = (stir(stir(key.0, 5, at), 6, size) | 1 << 63, stir(stir(key.1, 7, size), 8, at))
++    let mine = place_key(key, x, y, w, h)
 +    let had = r.take(of, mine)
 +    if had.bm.w != 0 { return move had }
 +    let once = (stir(mine.0, 9, of), mine.1)
 +    if !r.seen.contains(once) {
-+        // Most places never come again: a page that scrolls has new ones in every picture.
++        // Most places never come again: a page that scrolls has new ones in every picture. One that has more than 256
++        // each time gets no rows, since a place is forgotten before it comes again. It costs what it does without them.
 +        if r.seen.len() >= 256 { r.seen.clear() }
 +        r.seen.push(once)
 +        return Small {}
@@ -1089,12 +1309,16 @@
 +    Small { of, key: mine, bm: Bitmap.new(w, h), runs: Vec.filled(h.to_u64(), 0) }
 +}
 +
++/// A run as `Small.runs` has it.
++@inline
++priv fn run_key(x0: u32, x1: u32) -> u64 { x0.to_u64() << 32 | x1.to_u64() }
++
 +/// Like `image_row`, for the run `x0..x1` of the box `s` is about, out of `kept` when it is there.
 +fn kept_row(mut kept: Small, s: Scan, x0: u32, x1: u32, y: i32, ink: Ink, img: Bitmap, mut out: [u8]) {
 +    let row = (y - s.y).to_u32().to_u64()
 +    let n = (x1 - x0).to_u64()
 +    let from = (row * kept.bm.w.to_u64() + x0.to_u64()) * 4
-+    let run = x0.to_u64() << 32 | x1.to_u64()
++    let run = run_key(x0, x1)
 +    if kept.runs[row] == run {
 +        let _ = std.slice.copy_from(mut out[0..n * 4], kept.bm.px[from..from + n * 4])
 +        return
