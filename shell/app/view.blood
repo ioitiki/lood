@@ -131,7 +131,9 @@ priv fn shortcuts(mut v: ui.View<Msg>) {
     v.key(.Char { ch: 'g' }, ctrl_shift(), .FindStep { by: -1 })
     v.key(.F { n: 3 }, ui.Mods {}, .FindStep { by: 1 })
     v.key(.F { n: 3 }, ui.Mods { shift: true }, .FindStep { by: -1 })
+    // A key goes by what it types without Shift, so + is = with Shift on many keyboards.
     v.key(.Char { ch: '=' }, ctrl(), .Zoom { by: 1.0 })
+    v.key(.Char { ch: '=' }, ctrl_shift(), .Zoom { by: 1.0 })
     // On the number pad, and where + needs no Shift.
     v.key(.Char { ch: '+' }, ctrl(), .Zoom { by: 1.0 })
     v.key(.Char { ch: '+' }, ctrl_shift(), .Zoom { by: 1.0 })

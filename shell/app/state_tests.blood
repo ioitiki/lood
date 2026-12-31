@@ -193,6 +193,31 @@ test "zoom makes the page smaller in its own points and denser" {
     assert s.orders[0] is .Say { cmd, .. } && (cmd.w - s.area().w / 1.5).abs() < 0.01 && (cmd.scale - 1.5).abs() < 0.001
 }
 
+/// Presses keys on the whole window, one after the other, as the system names them: the character without Shift, and Shift.
+priv fn press(mut s: St, keys: Vec<(ui.KeyIn, ui.Mods)>) {
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.new<Msg>(1200.0, 800.0)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    for k in keys {
+        w.input_with(mut s, .Key { key: k.0, mods: k.1 }, draw, { mut s, move m, move cmds => update(mut s, move m, mut cmds); cmds })
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+}
+
+test "Ctrl and + zooms in with Shift and without" {
+    let (ctrl, shifted) = (ui.Mods { cmd: true }, ui.Mods { cmd: true, shift: true })
+    // Where + is Shift and =, where it has a key of its own, and on the number pad.
+    let ways = [(ui.KeyIn.Char { ch: '=' }, ctrl), (ui.KeyIn.Char { ch: '=' }, shifted), (ui.KeyIn.Char { ch: '+' }, ctrl), (ui.KeyIn.Char { ch: '+' }, shifted)]
+    for i in 0..ways.len() {
+        let (s, ids) = with_tabs(1)
+        let at = s.find(ids[0]) ?? 0
+        press(mut s, [ways[i]])
+        assert "$i: ${s.tabs[at].zoom}" == "$i: 1.1"
+        press(mut s, [(ui.KeyIn.Char { ch: '0' }, ctrl)])
+        assert s.tabs[at].zoom == 1.0
+    }
+}
+
 test "the command bar offers the plain reading first, unless a tab's name starts so" {
     let (s, ids) = with_tabs(2)
     send(mut s, .BarOpen { edit: false })

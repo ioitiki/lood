@@ -129,7 +129,7 @@ and forward are <kbd>⌘[</kbd> and <kbd>⌘]</kbd>.
 | <kbd>Enter</kbd> / <kbd>Shift</kbd> <kbd>Enter</kbd> / <kbd>Esc</kbd> | while finding: the next match, the one before, done |
 | <kbd>Ctrl</kbd> <kbd>G</kbd> / <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>G</kbd>, <kbd>F3</kbd> / <kbd>Shift</kbd> <kbd>F3</kbd> | the same from anywhere in the page |
 | <kbd>Alt</kbd> <kbd>←</kbd> <kbd>→</kbd>, <kbd>Ctrl</kbd> <kbd>R</kbd> | back, forward, reload |
-| <kbd>Ctrl</kbd> <kbd>=</kbd> <kbd>-</kbd> <kbd>0</kbd> | zoom in, out, back to 100% |
+| <kbd>Ctrl</kbd> <kbd>+</kbd> <kbd>-</kbd> <kbd>0</kbd> | zoom in, out, back to 100% |
 | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>C</kbd> | copy the address |
 | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>L</kbd> | light or dark |
 
