@@ -15,6 +15,7 @@ root=$PWD; known=$root/engine/tests.known; upstream=$root/.cache/upstream
 quick=(engine/js layout netio print extract css paint fonts raster net image tls12 webgl avif
     html dom webcrypto unorm base vp8)
 at_once=3 # Each run uses several cores by itself, and up to 3 GB.
+limit=120 # Seconds for one test. The compiler gives 30, and a test that takes 15 alone went past that on a busy machine.
 
 [ -d engine/vendor ] || { echo "There is no engine/vendor/ yet: tools/vendor.sh engine makes it." >&2; exit 2; }
 for u in engine blood; do
@@ -120,7 +121,7 @@ finish_one() {
 for p in "$@"; do
     if [ $running = $at_once ]; then finish_one; fi
     n=$((n + 1)); workspace "$p" "$tmp/$n"
-    (cd "$tmp/$n" && exec blood-engine test "vendor/$p" --json) > "$tmp/$n.json" 2> "$tmp/$n.log" &
+    (cd "$tmp/$n" && exec blood-engine test "vendor/$p" --timeout "$limit" --json) > "$tmp/$n.json" 2> "$tmp/$n.log" &
     package_of[$!]="$n $p"; running=$((running + 1))
 done
 while [ $running -gt 0 ]; do finish_one; done
