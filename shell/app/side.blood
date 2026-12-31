@@ -1,13 +1,14 @@
 /// The sidebar: where you are, what is pinned, what is open.
 namespace lood
 
+/// The room for the window's own buttons on a Mac.
 priv const LIGHTS_W: f32 = 66.0
 
 /// `w` wide. The same thing whether it stands beside the page or looks in over it.
-fn side(s: St, mut v: ui.View<Msg>, pal: Pal, w: f32, shelves: Vec<Shelf>) {
+fn side(s: St, mut v: ui.View<Msg>, pal: Pal, w: f32, shelves: Vec<Shelf>, tides: [Wash; 2]) {
     v.col("tools", ui.Box { pad: ui.Insets { left: 8.0, top: side_pad(), right: 8.0, bottom: 0.0 }, gap: 8.0 }) { mut v =>
         tools(s, mut v, pal)
-        address(s, mut v, pal)
+        address(s, mut v, pal, tides)
     }
     v.spacer("air", .Fill, fixed(8.0))
     let clip = v.style(ui.Style { clip_children: true })
@@ -33,36 +34,54 @@ priv fn tools(s: St, mut v: ui.View<Msg>, pal: Pal) {
     v.row("bar", ui.Box { align: .Center, gap: 2.0, pad: ui.Insets { left: if on_mac() { LIGHTS_W } else { 0.0 }, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
         tool(mut v, "side", "Hide sidebar", .Side, TOOL, pal, pal.soft, .Side)
         v.space()
-        tool(mut v, "back", "Back", .Back, 30.0, pal, if back { pal.ink } else { pal.faint.with_alpha(0.45) }, .Back)
-        tool(mut v, "forward", "Forward", .Forward, 30.0, pal, if forward { pal.ink } else { pal.faint.with_alpha(0.45) }, .Forward)
+        tool(mut v, "back", "Back", .Back, 30.0, pal, if back { pal.ink } else { dim(pal) }, .Back)
+        tool(mut v, "forward", "Forward", .Forward, 30.0, pal, if forward { pal.ink } else { dim(pal) }, .Forward)
         tool(mut v, "again", if busy { "Stop" } else { "Reload" }, if busy { .Stop } else { .Reload }, 30.0, pal,
-            if t is .None { pal.faint.with_alpha(0.45) } else { pal.ink }, if busy { Msg.Stop } else { Msg.Reload })
+            if t is .None { dim(pal) } else { pal.ink }, if busy { Msg.Stop } else { Msg.Reload })
     }
 }
 
 /// A tide only rises.
 priv const RISE: motion.Token = motion.Token { enter: TIDE.enter, exit: motion.Spring { duration: 0.001, bounce: 0.0 } }
 
+/// A tide as it is now: how far it can be seen, and how far it has risen.
+@derive(Copy)
+pub struct Wash { show: f32 = 0.0, level: f32 = 0.0 }
+
+/// The tide of the load on show, and the last one, which ebbs while the next one rises. Asked for at the root, by whoever
+/// draws them: so they go on wherever the address is.
+fn tides(s: St, mut v: ui.View<Msg>) -> [Wash; 2] {
+    let all = [Wash {}, Wash {}]
+    for k in 0..2u64 {
+        let tide = if k == s.tide_at { s.tide } else { s.ebb }
+        let show = v.spring("tide-on-$k", if tide.on { 100.0 } else { 0.0 }, GLIDE) / 100.0
+        // Back to nothing only once it can't be seen.
+        let level = v.spring("tide-$k", if tide.on || show > 0.004 { tide.level * 100.0 } else { 0.0 }, RISE) / 100.0
+        all[k] = Wash { show, level }
+    }
+    all
+}
+
+/// The tides in something `w` wide that cuts them off at its edge.
+fn tide_in(mut v: ui.View<Msg>, pal: Pal, tides: [Wash; 2], w: f32) {
+    for k in 0..2u64 {
+        if tides[k].show <= 0.004 { continue }
+        let wash = v.style(ui.Style {
+            gradient: .Some(ui.Gradient { from: pal.accent.with_alpha(0.10), to: pal.accent.with_alpha(0.55) }), opacity: ui.clamp01(tides[k].show)
+        })
+        v.stack_at("tide", k, ui.Box { h: .Fill }) { mut v =>
+            v.rect("wash", ui.Box { w: fixed(std.f32.max(tides[k].level * w, 0.0)), h: .Fill, style: wash })
+            v.decorative()
+        }
+    }
+}
+
 /// The address. A tide of the accent rises in it while the page loads.
-priv fn address(s: St, mut v: ui.View<Msg>, pal: Pal) {
+priv fn address(s: St, mut v: ui.View<Msg>, pal: Pal, tides: [Wash; 2]) {
     let body = v.style(ui.Style { radius: 10.0, clip_children: true, bg: .Some(pal.well) })
     v.stack("address", ui.Box { h: fixed(FIELD_H), style: body }) { mut v =>
         let here = s.focused_ix()
-        // The last tide ebbs while the next one rises.
-        for k in 0..2u64 {
-            let tide = if k == s.tide_at { s.tide } else { s.ebb }
-            let show = v.spring("tide-on-$k", if tide.on { 100.0 } else { 0.0 }, GLIDE) / 100.0
-            // Back to nothing only once it can't be seen.
-            let level = v.spring("tide-$k", if tide.on || show > 0.004 { tide.level * 100.0 } else { 0.0 }, RISE) / 100.0
-            if show <= 0.004 { continue }
-            let wash = v.style(ui.Style {
-                gradient: .Some(ui.Gradient { from: pal.accent.with_alpha(0.10), to: pal.accent.with_alpha(0.55) }), opacity: ui.clamp01(show)
-            })
-            v.stack_at("tide", k, ui.Box { h: .Fill }) { mut v =>
-                v.rect("wash", ui.Box { w: fixed(std.f32.max(level * (s.side_w - 16.0), 0.0)), h: .Fill, style: wash })
-                v.decorative()
-            }
-        }
+        tide_in(mut v, pal, tides, s.side_w - 16.0)
         let st = v.style(ui.Style {
             font: font(0.0, 0), radius: 10.0, pad: ui.Insets.zero()
             bg: .Some(ui.Color.clear()), hover_bg: .Some(pal.well), pressed_bg: .Some(pal.hover)

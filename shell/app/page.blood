@@ -27,14 +27,14 @@ fn area(s: St, mut v: ui.View<Msg>, pal: Pal, x: f32) {
         if sp.beside != 0 || split > 0.004 {
             let part: Part = if sp.beside != 0 { .Beside } else if parted { .Parted } else { .Leaves }
             pane(s, mut v, pal, two, part, if sp.beside != 0 { sp.beside } else { s.beside_was }, x + wl + PAD, top, full - left - PAD, s.on_beside)
-            if sp.beside != 0 { divider(mut v, pal, "share", x + wl, { ev => .Some(Msg.ShareDrag { ev }) }) }
+            if sp.beside != 0 { divider(mut v, pal, "share", x + wl, top, { ev => .Some(Msg.ShareDrag { ev }) }) }
         }
     }
 }
 
 /// A strip to drag, `PAD` wide, with a grip that shows under the pointer.
-fn divider(mut v: ui.View<Msg>, pal: Pal, key: str, x: f32, send: ui.DragEvent -> Option<Msg>) {
-    v.row(key, ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: x, top: PAD, right: 0.0, bottom: PAD } }) { mut v =>
+fn divider(mut v: ui.View<Msg>, pal: Pal, key: str, x: f32, top: f32, send: ui.DragEvent -> Option<Msg>) {
+    v.row(key, ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: x, top, right: 0.0, bottom: PAD } }) { mut v =>
         let st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
         v.stack("strip", ui.Box { w: fixed(PAD), h: .Fill, style: st }) { mut v =>
             v.on_drag(send)

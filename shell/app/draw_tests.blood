@@ -1,0 +1,295 @@
+/// The window drawn without a screen: where things are, what a click does, and how they get from one place to another.
+namespace lood
+
+priv struct Desk { scene: ui.Scene<Msg>, shell: ui.FakeShell, at: u64 }
+
+priv fn desk(mut s: St, w: f32, h: f32) -> Desk {
+    s.win = ui.WindowInfo { w, h }
+    let d = Desk { scene: ui.Scene.open<Msg>(1024, w, h), shell: ui.FakeShell {}, at: 1_000_000_000 }
+    d.tick(mut s, 0)
+    d
+}
+
+/// Time goes on by `ms`, and a frame is drawn.
+priv fn Desk.tick(mut d: Desk, mut s: St, ms: u64) {
+    d.at += ms * 1_000_000
+    s.now = d.at
+    d.scene.input_with(mut s, .Tick { now_ns: d.at }, draw, { mut s, move m, move c => update(mut s, move m, mut c); c })
+    let _ = d.scene.step_with(s, mut d.shell, ui.OutlineText {}, draw)
+}
+
+priv fn Desk.tell(mut d: Desk, mut s: St, move m: Msg) {
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, move m, mut cmds)
+    d.scene.invalidate()
+    d.tick(mut s, 0)
+}
+
+priv fn Desk.click(mut d: Desk, mut s: St, x: f32, y: f32) {
+    for e in [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }] {
+        d.scene.input_with(mut s, e, draw, { mut s, move m, move c => update(mut s, move m, mut c); c })
+        let _ = d.scene.step_with(s, mut d.shell, ui.OutlineText {}, draw)
+    }
+}
+
+/// The right button is 1, the middle one 2.
+priv fn Desk.press(mut d: Desk, mut s: St, x: f32, y: f32, button: u32) {
+    for kind in [ui.engine.EV_DOWN, ui.engine.EV_UP] {
+        let ev = ui.engine.HostEvent { kind, mods: button << ui.engine.BUTTON_SHIFT, a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns: d.at }
+        let _ = ui.engine.dispatch_host_event_with(ev, mut d.scene, mut s, draw, { mut s, move m, move c => update(mut s, move m, mut c); c })
+        let _ = d.scene.step_with(s, mut d.shell, ui.OutlineText {}, draw)
+    }
+}
+
+priv fn Desk.click_in(mut d: Desk, mut s: St, r: ui.Rect) { d.click(mut s, r.x + r.w * 0.5, r.y + r.h * 0.5) }
+
+priv fn pill_key() -> ui.Id { ui.key("root").child("pill") }
+/// Where the thing `name` of the pill was drawn, if it was.
+priv fn Desk.in_pill(d: Desk, name: str) -> Option<ui.Rect> { d.scene.rect_of(pill_key().child(name).child("at")) }
+priv fn Desk.pin_in_pill(d: Desk, id: u64) -> Option<ui.Rect> { d.scene.rect_of(pill_key().child("pin").index(id).child("at")) }
+
+/// Four pins and a row that has loaded, without the sidebar, and where everything has its place in the pill.
+priv fn folded() -> (St, Pill) {
+    let s = first_state()
+    s.open_url("https://a.com/", false)
+    let i = s.focused_ix() ?? 0
+    s.tabs[i].loading = false
+    s.side_on = false
+    s.orders.clear()
+    (s, pill_at(1200.0, pins_wide(4), on_mac()))
+}
+
+/// What the page was told last.
+priv fn last_op(s: St) -> str {
+    if s.orders.is_empty() { return "" }
+    match s.orders[s.orders.len() - 1] { .Say { cmd, .. } => cmd.op.clone(), _ => "" }
+}
+
+test "the page is drawn where the state says it is" {
+    let s = first_state()
+    s.open_url("https://a.com/", false)
+    let d = desk(mut s, 1200.0, 800.0)
+    assert d.scene.rect_of(s.page_key()) == .Some(s.area())
+}
+
+test "hiding the sidebar moves the page without a jump" {
+    let s = first_state()
+    s.open_url("https://a.com/", false)
+    let d = desk(mut s, 1200.0, 800.0)
+    d.tell(mut s, .Side)
+    let last = d.scene.rect_of(s.page_key()) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    let most: f32 = 0.0
+    let frames: u64 = 0
+    for i in 0..60u64 {
+        d.tick(mut s, 16)
+        let r = d.scene.rect_of(s.page_key()) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        most = std.f32.max(most, (r.x - last.x).abs())
+        if r.x != last.x { frames += 1 }
+        last = r
+    }
+    assert last == s.area()
+    assert frames > 10 && most > 5.0 && most < 40.0
+}
+
+test "a click on the button hides the sidebar" {
+    let s = first_state()
+    let d = desk(mut s, 1200.0, 800.0)
+    d.click(mut s, 23.0, 23.0)
+    assert !s.side_on
+}
+
+test "everything has its place in the pill" {
+    let p = pill_at(1200.0, pins_wide(4), false)
+    assert p.body == ui.Rect.new(8.0, 6.0, 504.0, 28.0)
+    assert p.side == ui.Rect.new(13.0, 8.0, 26.0, 24.0) && p.back.x == 41.0 && p.again.x == 69.0
+    assert p.pin(0) == ui.Rect.new(107.0, 8.0, 26.0, 24.0) && p.pin(3).x == 191.0
+    assert p.face == ui.Rect.new(227.0, 8.0, 197.0, 24.0) && p.host.x == 252.0 && p.host.w == 168.0
+    assert p.plus.x == 434.0 && p.count == ui.Rect.new(464.0, 9.0, 44.0, 22.0)
+    assert p.marks == [101.0, 223.0, 428.0]
+    assert pill_at(1200.0, pins_wide(0), false).body.w == 382.0
+}
+
+test "in a small window the host gives way first, then the last pins" {
+    assert pins_shown(4, 1200.0, false) == 4 && pins_shown(9, 640.0, false) == 9 && pins_shown(9, 640.0, true) == 7
+    let p = pill_at(640.0, pins_wide(7), true)
+    assert p.body == ui.Rect.new(74.0, 2.0, 558.0, 28.0) && p.host.w == 138.0
+}
+
+test "without the sidebar the page begins below the pill" {
+    let (s, p) = folded()
+    let d = desk(mut s, 1200.0, 800.0)
+    assert s.card_top() == pill_y(on_mac()) * 2.0 + PILL_H
+    assert s.area() == ui.Rect.new(PAD, s.card_top(), 1184.0, 800.0 - s.card_top() - PAD)
+    assert d.scene.rect_of(s.page_key()) == .Some(s.area())
+    assert d.in_pill("body") == .Some(p.body) && d.in_pill("count") == .Some(p.count) && d.in_pill("face") == .Some(p.face)
+    let pins = s.pin_ids(s.here())
+    for k in 0..4u64 { assert d.pin_in_pill(pins[k]) == .Some(p.pin(k)) }
+}
+
+test "the pill does what the sidebar does" {
+    let (s, p) = folded()
+    let i = s.focused_ix() ?? 0
+    s.tabs[i].can_back = true
+    // A page without a picture is asked for anew instead.
+    if ui.ExternalSlot.new(1) is .Some(x) { s.tabs[i].img = ui.ImageId.external(x) }
+    let d = desk(mut s, 1200.0, 800.0)
+    d.click_in(mut s, p.back)
+    assert last_op(s) == "back"
+    d.click_in(mut s, p.again)
+    assert last_op(s) == "reload"
+    s.tabs[i].loading = true
+    d.tell(mut s, .Nothing)
+    d.click_in(mut s, p.again)
+    assert last_op(s) == "stop"
+    let pins = s.pin_ids(s.here())
+    d.click_in(mut s, p.pin(1))
+    assert s.focused() == pins[1]
+    d.click_in(mut s, p.side)
+    assert s.side_on
+}
+
+test "the pill opens the command bar" {
+    for k in 0..3u64 {
+        let (s, p) = folded()
+        let d = desk(mut s, 1200.0, 800.0)
+        d.click_in(mut s, if k == 0 { p.face } else if k == 1 { p.plus } else { p.count })
+        assert s.bar.open && s.bar.edit == (if k == 0 { s.focused() } else { 0 })
+    }
+}
+
+test "a pin in the pill has a tab's menu, and the middle button puts it to sleep" {
+    let (s, p) = folded()
+    let pin = s.pin_ids(s.here())[1]
+    s.show(pin)
+    let d = desk(mut s, 1200.0, 800.0)
+    let r = p.pin(1)
+    d.press(mut s, r.x + 9.0, r.y + 9.0, 1)
+    assert s.menu is .Some(m) && m.tab == pin && m.x == r.x + 9.0 && m.y == r.y + 9.0
+    d.tell(mut s, .MenuShut)
+    d.tick(mut s, 1000)
+    assert s.awake(pin)
+    d.press(mut s, r.x + 9.0, r.y + 9.0, 2)
+    assert !s.awake(pin)
+}
+
+test "beside the sidebar there is no pill" {
+    let s = first_state()
+    s.open_url("https://a.com/", false)
+    let d = desk(mut s, 1200.0, 800.0)
+    assert d.scene.rect_of(pill_key()) is .None
+    d.tell(mut s, .Side)
+    d.tick(mut s, 1000)
+    assert d.scene.rect_of(pill_key()) is .Some(_)
+    d.scene.input_with(mut s, .Move { x: 2.0, y: 300.0 }, draw, { mut s, move m, move c => update(mut s, move m, mut c); c })
+    assert s.peek
+    d.tick(mut s, 0)
+    d.tick(mut s, 1000)
+    assert d.scene.rect_of(pill_key()) is .None
+}
+
+test "the counter counts what is open" {
+    let (s, _p) = folded()
+    assert s.count(s.here()) == 1
+    s.show(s.pin_ids(s.here())[0])
+    assert s.count(s.here()) == 2
+    assert s.count(s.spaces[1].id) == 0
+}
+
+test "the counter in the sidebar opens the bar, and leaves the space's name alone" {
+    let s = first_state()
+    s.open_url("https://a.com/", false)
+    let d = desk(mut s, 1200.0, 800.0)
+    let head = ui.key("root").child("side").child("body").child("deck").child("space").index(s.spaces[0].key()).child("slide").child("body").child("shelf").child("head")
+    let r = d.scene.rect_of(head.child("name").child("count")) ?? ui.Rect.zero()
+    assert r.w == 44.0 && r.h == 22.0 && r.x + r.w == s.side_w - 14.0
+    d.click_in(mut s, r)
+    assert s.bar.open && s.naming is .None
+    d.tell(mut s, .BarShut)
+    d.click_in(mut s, r)
+    assert s.bar.open && s.naming is .None
+}
+
+test "a page that asks shows in the pill" {
+    let (s, _p) = folded()
+    s.open_url("https://b.com/", false)
+    let rows = s.row_ids(s.here())
+    let (old, new) = (s.find(rows[0]) ?? 0, s.find(rows[1]) ?? 0)
+    assert !s.calls(s.here())
+    s.tabs[new].ask.open = true
+    assert !s.calls(s.here())
+    s.tabs[old].ask.open = true
+    assert s.calls(s.here())
+    s.tabs[old].ask.open = false
+    s.tabs[s.find(s.pin_ids(s.here())[0]) ?? 0].ask.open = true
+    assert !s.calls(s.here())
+}
+
+test "nothing leaves the pill" {
+    let (s, _p) = folded()
+    for i in 0..5u64 { let _ = s.add_tab("https://pin$i.com/", "", s.here(), true) }
+    let long = "https://"
+    for _i in 0..300u64 { long.push("w") }
+    let d = desk(mut s, 640.0, 420.0)
+    for url in ["data:text/html,x", "about:blank", long] {
+        let i = s.focused_ix() ?? 0
+        s.tabs[i].url = url.clone()
+        d.tell(mut s, .Nothing)
+        let body = d.in_pill("body") ?? ui.Rect.zero()
+        assert body.x == pill_x(on_mac()) && body.right() <= 640.0 - PAD
+        let all: Vec<ui.Rect> = []
+        for name in ["side", "back", "again"] { all.push(d.in_pill(name) ?? ui.Rect.zero()) }
+        for id in s.pin_ids(s.here()) { if d.pin_in_pill(id) is .Some(r) { all.push(r) } }
+        assert all.len() == 3 + pins_shown(9, 640.0, on_mac())
+        for name in ["face", "plus", "count"] { all.push(d.in_pill(name) ?? ui.Rect.zero()) }
+        let end = body.x
+        for r in all {
+            assert r.w > 0.0 && r.x >= end && r.y >= body.y && r.right() <= body.right() && r.bottom() <= body.bottom()
+            end = r.right()
+        }
+        let face = d.in_pill("face") ?? ui.Rect.zero()
+        let host = d.scene.rect_of(pill_key().child("face").child("at").child("face").child("host")) ?? ui.Rect.zero()
+        assert host.w > 0.0 && host.x > face.x && host.right() <= face.right()
+    }
+}
+
+test "a thing is put where it belongs, also beyond the edge" {
+    for r in [ui.Rect.new(30.0, 20.0, 50.0, 40.0), ui.Rect.new(-20.0, 20.0, 50.0, 40.0), ui.Rect.new(30.0, -12.0, 50.0, 40.0), ui.Rect.new(-20.0, -12.0, 50.0, 40.0)] {
+        let w = ui.Scene.new<Msg>(300.0, 200.0)
+        let _ = w.step_with(r, mut ui.FakeShell {}, ui.OutlineText {}, { r, mut v => v.stack("root", ui.Box { h: .Fill }) { mut v => placed(mut v, "x", r) { mut v => v.rect("b", ui.Box { h: .Fill }) } } })
+        assert w.rect_of(ui.key("root").child("x").child("at")) == .Some(r)
+        assert w.rect_of(ui.key("root").child("x").child("at").child("b")) == .Some(r)
+    }
+}
+
+test "the pins give way to those of the next space" {
+    let (s, p) = folded()
+    let _ = s.add_tab("https://work.com/", "", s.spaces[1].id, true)
+    let mine = s.pin_ids(s.here())
+    let d = desk(mut s, 1200.0, 800.0)
+    d.tell(mut s, .ToSpace { at: 1 })
+    d.tick(mut s, 60)
+    // On its way to the left, and the pill grows narrower without a jump.
+    assert (d.pin_in_pill(mine[0]) ?? p.pin(0)).x < p.pin(0).x
+    let w = (d.in_pill("body") ?? ui.Rect.zero()).w
+    assert w < p.body.w && w > pill_at(1200.0, pins_wide(1), on_mac()).body.w
+    d.tick(mut s, 1000)
+    assert d.pin_in_pill(mine[0]) is .None && d.pin_in_pill(s.pin_ids(s.here())[0]) == .Some(p.pin(0))
+    assert d.in_pill("body") == .Some(pill_at(1200.0, pins_wide(1), on_mac()).body)
+}
+
+test "the tide goes on where it was when the sidebar goes and comes" {
+    let (s, p) = folded()
+    let i = s.focused_ix() ?? 0
+    s.tabs[i].loading = true
+    s.tabs[i].progress = 0.5
+    let d = desk(mut s, 1200.0, 800.0)
+    d.tell(mut s, .Nothing)
+    d.tick(mut s, 2000)
+    let wash = d.scene.rect_of(pill_key().child("body").child("at").child("cap").child("tide").index(s.tide_at).child("wash")) ?? ui.Rect.zero()
+    assert (wash.w - p.body.w * 0.5).abs() < 2.0
+    d.tell(mut s, .Side)
+    d.tick(mut s, 16)
+    let side = ui.key("root").child("side").child("body").child("tools").child("address")
+    let there = d.scene.rect_of(side.child("tide").index(s.tide_at).child("wash")) ?? ui.Rect.zero()
+    assert (there.w - (s.side_w - 16.0) * 0.5).abs() < 2.0
+}

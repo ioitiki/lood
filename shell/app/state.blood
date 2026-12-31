@@ -323,8 +323,6 @@ pub enum Msg {
 }
 
 const PAD: f32 = 8.0
-/// How high the row with the window's own buttons is on a Mac.
-priv const LIGHTS_H: f32 = 32.0
 const SIDE_MIN: f32 = 200.0
 const SIDE_MAX: f32 = 400.0
 const FRAME: u64 = 8_000_000
@@ -373,8 +371,8 @@ fn St.area(s: St) -> ui.Rect {
     ui.Rect.new(x, y, std.f32.max(s.win.w - x - PAD, 80.0), std.f32.max(s.win.h - y - PAD, 80.0))
 }
 
-/// Where the page begins. The window's own buttons are over the sidebar on a Mac, and need a strip without it.
-fn St.card_top(s: St) -> f32 { if on_mac() && !s.side_on { LIGHTS_H } else { PAD } }
+/// Where the page begins: without the sidebar below the pill, with as much air as there is above it.
+fn St.card_top(s: St) -> f32 { if s.side_on { PAD } else { pill_y(on_mac()) * 2.0 + PILL_H } }
 
 /// How wide the left page is when two share `w`.
 fn left_share(w: f32, share: f32) -> f32 { std.f32.floor((w - PAD) * share) }

@@ -1,0 +1,170 @@
+/// The pill: what the sidebar has at hand, in a capsule above the page while the sidebar is hidden.
+namespace lood
+
+const PILL_H: f32 = 28.0
+priv const HOST_W: f32 = 168.0
+priv const HOST_MIN: f32 = 120.0
+/// How wide the pill is without pins and host.
+priv const BARE_W: f32 = 214.0
+priv const PIN_STEP: f32 = 28.0
+/// Before the first pin and after the last.
+priv const PIN_AIR: f32 = 10.0
+
+fn pill_x(mac: bool) -> f32 { if mac { 74.0 } else { PAD } }
+fn pill_y(mac: bool) -> f32 { if mac { 2.0 } else { 6.0 } }
+
+/// How much room `n` pins take with what is around them.
+fn pins_wide(n: u64) -> f32 { if n == 0 { 0.0 } else { PIN_AIR + PIN_STEP * n.to_f32() } }
+
+/// How many of `n` pins find room in a window `w` wide, once the host has given what it can.
+fn pins_shown(n: u64, w: f32, mac: bool) -> u64 {
+    let room = w - PAD - pill_x(mac) - BARE_W - HOST_MIN - PIN_AIR
+    std.num.min<u64>(n, std.f32.floor(std.f32.max(room, 0.0) / PIN_STEP).to_u64())
+}
+
+/// Where everything in the pill is, in the window. `marks`: the lines between the groups.
+@derive(Copy)
+pub struct Pill { body: ui.Rect, side: ui.Rect, back: ui.Rect, again: ui.Rect, face: ui.Rect, host: ui.Rect, plus: ui.Rect, count: ui.Rect, marks: [f32; 3] }
+
+/// `group`: how wide the pins are, which is somewhere between two numbers of them while that changes.
+fn pill_at(w: f32, group: f32, mac: bool) -> Pill {
+    let (x, y) = (pill_x(mac), pill_y(mac))
+    let host = std.f32.clamp(w - PAD - x - BARE_W - group, HOST_MIN, HOST_W)
+    let b = x + 93.0 + group
+    let end = b + host
+    let knob = ui.Rect.new(x, y + 2.0, 26.0, 24.0)
+    Pill {
+        body: ui.Rect.new(x, y, BARE_W + group + host, PILL_H)
+        side: knob.offset(5.0, 0.0), back: knob.offset(33.0, 0.0), again: knob.offset(61.0, 0.0)
+        face: ui.Rect.new(b + 4.0, y + 2.0, 29.0 + host, 24.0), host: ui.Rect.new(b + 29.0, y, host, PILL_H)
+        plus: ui.Rect.new(end + 43.0, y + 2.0, 26.0, 24.0), count: ui.Rect.new(end + 73.0, y + 3.0, 44.0, 22.0)
+        marks: [x + 93.0, b, end + 37.0]
+    }
+}
+
+fn Pill.pin(p: Pill, k: u64) -> ui.Rect { p.side.offset(94.0 + PIN_STEP * k.to_f32(), 0.0) }
+
+/// How many tabs of a space are open: its rows, and the pins that are awake.
+fn St.count(s: St, space: u64) -> u64 {
+    let n: u64 = 0
+    for id in s.walk_of(space) { if s.awake(id) { n += 1 } }
+    n
+}
+
+/// Whether a row that is not on show asks something.
+fn St.calls(s: St, space: u64) -> bool {
+    for id in s.row_ids(space) { if s.asking(id) && !s.on_show(id) { return true } }
+    false
+}
+
+/// `a`: how far it can be seen.
+fn pill(s: St, mut v: ui.View<Msg>, pal: Pal, all: Vec<Shelf>, a: f32) {
+    if a <= 0.004 { return }
+    let tides = tides(s, mut v)
+    let pins = pins_shown(s.pin_ids(s.here()).len(), s.win.w, on_mac())
+    let group = v.spring("pins", pins_wide(pins), GLIDE)
+    let p = pill_at(s.win.w, group, on_mac())
+    v.stack("pill", ui.Box { h: .Fill, style: v.style(ui.Style { opacity: ui.clamp01(a) }) }) { mut v =>
+        placed(mut v, "body", p.body) { mut v =>
+            let cap = v.style(ui.Style { corners: .Capsule, clip_children: true, bg: .Some(pal.well) })
+            v.stack("cap", ui.Box { h: .Fill, style: cap }) { mut v => tide_in(mut v, pal, tides, p.body.w) }
+        }
+        let here = s.focused_ix()
+        let back = match here { .Some(i) => s.tabs[i].can_back, .None => false }
+        let busy = match here { .Some(i) => s.tabs[i].loading, .None => false }
+        knob(mut v, "side", p.side, "Show sidebar", .Side, pal, pal.soft, .Side)
+        knob(mut v, "back", p.back, "Back", .Back, pal, if back { pal.ink } else { dim(pal) }, .Back)
+        knob(mut v, "again", p.again, if busy { "Stop" } else { "Reload" }, if busy { .Stop } else { .Reload }, pal,
+            if here is .None { dim(pal) } else { pal.ink }, if busy { Msg.Stop } else { Msg.Reload })
+        for h in all { pill_pins(s, mut v, pal, p, h, group) }
+        placed(mut v, "face", p.face) { mut v => pill_face(s, mut v, pal, here) }
+        knob(mut v, "plus", p.plus, "New tab", .Plus, pal, pal.soft, .BarOpen { edit: false })
+        placed(mut v, "count", p.count) { mut v =>
+            counter(s, mut v, pal, s.here(), 1.0)
+            if s.calls(s.here()) { v.row("note", ui.Box { justify: .End }) { mut v => v.decorative(); ask_dot(mut v, pal) } }
+        }
+        for k in 0..3u64 {
+            // The second one is there only with pins.
+            let seen = if k == 1 { ui.clamp01(group / pins_wide(1)) } else { 1.0 }
+            let ink = v.style(ui.Style { bg: .Some(pal.soft.with_alpha(0.25 * seen)) })
+            v.col_at("mark", k, stand(ui.Rect.new(p.marks[k], p.body.y + 7.0, 1.0, 14.0))) { mut v =>
+                v.decorative()
+                v.rect("at", ui.Box { w: fixed(1.0), h: fixed(14.0), style: ink })
+            }
+        }
+    }
+}
+
+priv fn knob(mut v: ui.View<Msg>, key: str, r: ui.Rect, name: str, ico: Ico, pal: Pal, ink: ui.Color, msg: Msg) {
+    placed(mut v, key, r) { mut v => tool_in(mut v, name, ico, 8.0, 16.0, pal, ink, msg.clone()) }
+}
+
+/// The pins of one space, which pass to the side as its shelf does.
+priv fn pill_pins(s: St, mut v: ui.View<Msg>, pal: Pal, p: Pill, h: Shelf, group: f32) {
+    let sp = s.spaces[h.at]
+    let ids = s.pin_ids(sp.id)
+    for k in 0..pins_shown(ids.len(), s.win.w, on_mac()) {
+        let .Some(i) = s.find(ids[k]) else { continue }
+        let t = s.tabs[i]
+        let x = v.spring("pin-${t.id}", PIN_STEP * k.to_f32(), PILL)
+        // One that has lost its room is gone before the line and the address come over it. It stays in the tree unseen: what
+        // leaves that fades out where it was.
+        let a = std.f32.min(1.0 - h.off.abs() * 2.0, 1.0 - (pins_wide(1) + x - group) / 16.0)
+        let r = p.pin(0).offset(x + h.off * 24.0, 0.0)
+        let st = v.style(ui.Style { opacity: ui.clamp01(a), fade_exit: h.fades })
+        v.col_at("pin", t.id, ui.Box { style: st, ..stand(r) }) { mut v =>
+            v.stack("at", ui.Box { w: fixed(r.w), h: fixed(r.h) }) { mut v =>
+                let lit = sp.at == t.id || sp.beside == t.id
+                let hit = v.style(ui.Style {
+                    font: font(0.0, 0), radius: 8.0, pad: ui.Insets.zero()
+                    bg: .Some(if lit { pal.lit } else { ui.Color.clear() }), hover_bg: .Some(if lit { pal.lit } else { pal.hover }), pressed_bg: .Some(pal.lit)
+                })
+                v.button_box("hit", t.name(), .Fill, .Fill, hit, .Pick { id: t.id })
+                v.row("face", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.decorative(); badge(mut v, "b", t, 16.0, pal) }
+                if t.ask.open && !s.on_show(t.id) { v.row("note", ui.Box { justify: .End }) { mut v => v.decorative(); ask_dot(mut v, pal) } }
+            }
+            tab_presses(s, mut v, t)
+        }
+    }
+}
+
+/// Lock and host, or what to do where no tab is on show.
+priv fn pill_face(s: St, mut v: ui.View<Msg>, pal: Pal, here: Option<u64>) {
+    let st = v.style(ui.Style {
+        font: font(0.0, 0), radius: 8.0, pad: ui.Insets.zero()
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(pal.hover), pressed_bg: .Some(pal.lit)
+    })
+    v.button_box("hit", "Address", .Fill, .Fill, st, .BarOpen { edit: true })
+    v.row("face", ui.Box { h: .Fill, align: .Center, gap: 5.5, pad: ui.Insets { left: 6.5, top: 0.0, right: 4.0, bottom: 0.0 } }) { mut v =>
+        v.decorative()
+        match here {
+            .Some(i) => {
+                icon(mut v, "lock", if s.tabs[i].secure { .Lock } else { .Globe }, 13.0, pal.soft)
+                line(mut v, "host", host_of(s.tabs[i].url), 13.0, FACE_MED, pal.ink)
+            }
+            .None => {
+                icon(mut v, "lens", .Search, 13.0, pal.soft)
+                line(mut v, "hint", "Search or address", 13.0, FACE, pal.soft)
+            }
+        }
+    }
+}
+
+/// How many tabs are open, and the way to all of them. `lit`: 1 as in the pill, 0 where it keeps quiet.
+fn counter(s: St, mut v: ui.View<Msg>, pal: Pal, space: u64, lit: f32) {
+    v.stack("count", ui.Box { w: fixed(44.0), h: fixed(22.0) }) { mut v =>
+        let n = s.count(space)
+        let touched = ui.Color.mix_srgb(pal.lit, pal.ink, 0.10)
+        let st = v.style(ui.Style {
+            font: font(0.0, 0), corners: .Capsule, pad: ui.Insets.zero()
+            bg: .Some(pal.lit.with_alpha(pal.lit.a * lit)), hover_bg: .Some(ui.Color.mix_srgb(pal.hover, touched, lit)), pressed_bg: .Some(touched)
+        })
+        v.button_box("hit", if n == 1 { "1 tab" } else { "$n tabs" }, .Fill, .Fill, st, .BarOpen { edit: false })
+        v.row("face", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 5.0 }) { mut v =>
+            v.decorative()
+            let ink = ui.Color.mix_srgb(pal.faint, pal.ink, lit)
+            icon(mut v, "i", .Tabs, 13.0, ink)
+            word(mut v, "n", "$n", 12.0, FACE_SEMI, ink)
+        }
+    }
+}

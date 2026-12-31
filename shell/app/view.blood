@@ -16,14 +16,17 @@ fn draw(s: St, mut v: ui.View<Msg>) {
         v.decorative()
         let open = v.spring("side", if s.side_on { 100.0 } else { 0.0 }, GLIDE) / 100.0
         let all = shelves(s, mut v, !s.docks)
+        let tides = tides(s, mut v)
         let x = PAD + (s.side_w - PAD) * open
         let k = peeks(s, mut v)
         if k < 0.004 && open > 0.002 {
-            shifted(mut v, "side", s.side_w, (open - 1.0) * s.side_w) { mut v => side(s, mut v, pal, s.side_w, all) }
+            shifted(mut v, "side", s.side_w, (open - 1.0) * s.side_w) { mut v => side(s, mut v, pal, s.side_w, all, tides) }
         }
         area(s, mut v, pal, x)
-        if s.side_on { divider(mut v, pal, "edge", s.side_w - PAD, { ev => .Some(Msg.SideDrag { ev }) }) }
-        look_in(s, mut v, pal, all, k, 1.0 - open)
+        if s.side_on { divider(mut v, pal, "edge", s.side_w - PAD, PAD, { ev => .Some(Msg.SideDrag { ev }) }) }
+        // A sidebar that looks in has all of this itself.
+        pill(s, mut v, pal, all, (1.0 - open) * (1.0 - smooth(0.0, 0.5, k)))
+        look_in(s, mut v, pal, all, tides, k, 1.0 - open)
         link_mark(s, mut v, pal, x)
         choice(s, mut v, pal, x)
         say_over(s, mut v, pal, x)
@@ -53,7 +56,7 @@ priv fn peeks(s: St, mut v: ui.View<Msg>) -> f32 {
 
 /// While the sidebar is hidden, the pointer at the window's edge calls it in over the page. `k`: how far it is in,
 /// `loose`: how far it is from its place beside the page.
-priv fn look_in(s: St, mut v: ui.View<Msg>, pal: Pal, all: Vec<Shelf>, k: f32, loose: f32) {
+priv fn look_in(s: St, mut v: ui.View<Msg>, pal: Pal, all: Vec<Shelf>, tides: [Wash; 2], k: f32, loose: f32) {
     if !s.side_on {
         let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
         v.stack("brink", ui.Box { w: fixed(6.0), h: .Fill, style: clear }) { mut v => v.rect("r", ui.Box { h: .Fill, style: clear }) }
@@ -85,7 +88,7 @@ priv fn look_in(s: St, mut v: ui.View<Msg>, pal: Pal, all: Vec<Shelf>, k: f32, l
                     v.decorative()
                     v.rect("hold", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
                     v.on_click(.Nothing)
-                    v.col("side", ui.Box { h: .Fill }) { mut v => side(s, mut v, pal, w, all) }
+                    v.col("side", ui.Box { h: .Fill }) { mut v => side(s, mut v, pal, w, all, tides) }
                 }
                 // On its way out it lies over the edge that would call it back.
                 v.on_input_masked(ui.InputMask.of(.Move)) { move e => match e.kind { .Move => if s.peek || s.side_on { .Pass } else { .Send(Msg.Peek { on: true }) }, _ => .Pass } }

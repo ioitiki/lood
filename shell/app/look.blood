@@ -44,6 +44,12 @@ fn lab_of(rgb: u32) -> Lab {
 
 fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
 
+/// 0 up to `a`, 1 from `b` on, and between them without a corner.
+fn smooth(a: f32, b: f32, x: f32) -> f32 {
+    let t = ui.clamp01((x - a) / (b - a))
+    t * t * (3.0 - 2.0 * t)
+}
+
 /// The hue of `deg` at strength `c`, as `(a, b)`.
 fn hue(deg: f32, c: f32) -> (f32, f32) {
     let r = deg * 0.017453292

@@ -236,6 +236,7 @@ fn shelf(s: St, mut v: ui.View<Msg>, pal: Pal, h: Shelf, w: f32) {
     v.col("head", ui.Box { pad: ui.Insets { left: 8.0, top: std.f32.max(h.low, 0.0), right: 8.0, bottom: 0.0 } }) { mut v =>
         v.row("name", ui.Box { h: fixed(NAME_H), align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
             space_name(s, mut v, pal, sp)
+            counter(s, mut v, pal, sp.id, 0.0)
         }
         space_catch(mut v, sp.id, true)
         new_row(mut v, pal)
@@ -337,7 +338,12 @@ priv fn tab(s: St, mut v: ui.View<Msg>, pal: Pal, sp: Space, t: Tab, q: Seat, r:
         v.on_drag({ ev => .Some(Msg.TabDrag { id: t.id, ev }) })
         tab_face(mut v, pal, t, q.tile, r, on || beside, if on || beside { 1.0 } else { 0.0 }, hot)
     }
-    // A right click opens the menu where it fell; a middle click closes.
+    tab_presses(s, mut v, t)
+}
+
+/// What the pointer does to a tab besides picking it: a right click opens the menu where it fell, a middle click closes,
+/// and resting on a row calls its preview.
+fn tab_presses(s: St, mut v: ui.View<Msg>, t: Tab) {
     v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Leave)) { move e =>
         match e.kind {
             .Down { button: .Right, .. } => .Send(Msg.Menu { x: e.rect.x + e.x, y: e.rect.y + e.y, tab: t.id })
