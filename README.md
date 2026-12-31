@@ -205,3 +205,7 @@ The pages in the pictures belong to their makers: the [National Park Service](ht
 [ESA/Hubble](https://esahubble.org) and [ESA/Webb](https://esawebb.org) (images under CC BY 4.0),
 [NixOS](https://nixos.org), [React](https://react.dev), [Vite](https://vite.dev), [Blood](https://blood-lang.org) and
 [Context.dev](https://bloodbrowser.context.dev).
+
+## License
+
+[MIT](LICENSE). The engine, Blood and Figtree keep their own licenses, and the pages in the pictures aren't covered by it.
