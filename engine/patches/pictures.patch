@@ -1105,6 +1105,87 @@
 +    assert drawn(mut kept, 7, { mut c => c.image(b, middle, to, .Smooth, 1.0, .SrcOver) }).px == anew.px
 +    assert kept.items.len() == 1
 +}
+--- a/raster/lood_shadow_tests.blood
++++ b/raster/lood_shadow_tests.blood
+@@ -0,0 +1,78 @@
++/// What a shadow may cost and how exact its corners are. Upstream's tests of this want its own way to work out a corner.
++namespace raster
++
++priv fn shade_at(c: Canvas, x: u32, y: u32) -> u8 {
++    let b = c.pixels()
++    b.px[(y.to_u64() * b.w.to_u64() + x.to_u64()) * 4 + 3]
++}
++priv fn square_path(x: f32, y: f32, side: f32) -> Path {
++    let p = Path.new()
++    p.rect(base.Rect { x, y, w: side, h: side })
++    p
++}
++priv fn round_path(x: f32, y: f32, side: f32, by: f32) -> Path {
++    let p = Path.new()
++    let q = base.Size { w: by, h: by }
++    p.round_rect(base.Rect { x, y, w: side, h: side }, Radii { tl: q, tr: q, br: q, bl: q })
++    p
++}
++
++test "a very wide shadow is as strong as the widest one there is, also when the canvas is scaled" {
++    let wide = Canvas.new(200, 200)
++    wide.shadow(square_path(0.0, 0.0, 160.0), 128.0, base.BLACK)
++    let edge = shade_at(wide, 160, 80)
++    assert edge > 40
++    let huge = Canvas.new(200, 200)
++    huge.shadow(square_path(0.0, 0.0, 160.0), 2048.0, base.BLACK)
++    assert shade_at(huge, 160, 80) == edge
++    let half = Canvas.new(200, 200)
++    half.concat(base.Affine { a: 0.5, d: 0.5, ..base.IDENTITY })
++    half.shadow(square_path(0.0, 0.0, 320.0), 256.0, base.BLACK)
++    assert shade_at(half, 160, 80) == edge
++}
++
++test "a wide corner worked out every few columns is the one worked out at each" {
++    let cut_somewhere = false
++    for sigma in [16.0f32, 20.5, 32.0, 64.0, 128.0] {
++        let k = kernel(sigma)
++        let stride = corner_stride(k)
++        assert stride > 1
++        for rad in [3.0f32, 40.0, 300.0] {
++            for from in [-200i32, 13] {
++                // The first takes each column, the second every few.
++                let both: Vec<Corner> = []
++                for by in [1i32, stride] {
++                    if corner(k, from, -90, from + 701, 161, 20.25, 4.5, rad, rad, by) is .Some(q) { both.push(move q) }
++                }
++                assert both.len() == 2
++                for y in [-90i32, -7, 0, 25, 160] {
++                    let rows: Vec<Vec<f32>> = []
++                    for q in mut both {
++                        let row: Vec<f32> = Vec.filled(701, 0.0)
++                        cut_corner(mut q, k, mut row, from, y)
++                        rows.push(move row)
++                    }
++                    for i in 0..701 {
++                        assert (rows[0][i] - rows[1][i]).abs() < 0.25
++                        if rows[0][i] < -1.0 { cut_somewhere = true }
++                    }
++                }
++            }
++        }
++    }
++    assert cut_somewhere
++}
++
++test "the corners of a shadow count as work, and past the limit nothing is painted" {
++    let plain = Canvas.new(300, 300)
++    plain.shadow(square_path(50.0, 50.0, 200.0), 8.0, base.BLACK)
++    let round = Canvas.new(300, 300)
++    round.shadow(round_path(50.0, 50.0, 200.0, 100.0), 8.0, base.BLACK)
++    assert round.work > plain.work * 10
++    assert shade_at(round, 150, 150) > 0
++    // What is over the limit leaves the picture as it was.
++    let full = Canvas.new(300, 300)
++    full.most = plain.work
++    full.shadow(round_path(50.0, 50.0, 200.0, 100.0), 8.0, base.BLACK)
++    assert shade_at(full, 150, 150) == 0
++}
 --- a/raster/reduced.blood
 +++ b/raster/reduced.blood
 @@ -0,0 +1,223 @@
@@ -1440,7 +1521,7 @@
 +priv fn add_row(mut sum: [f32], cols: [f32], by: f32) { for i in 0..std.num.min(sum.len(), cols.len()) { sum[i] += by * cols[i] } }
 +
 +/// Take it from row `y`, which begins at `origin`.
-+priv fn Corner.cut(mut q: Corner, k: Kernel, mut row: [f32], origin: i32, y: i32) {
++priv fn cut_corner(mut q: Corner, k: Kernel, mut row: [f32], origin: i32, y: i32) {
 +    let fy = y.to_f32()
 +    let reach = k.r.to_f32()
 +    if q.top + q.high <= fy - reach || q.top >= fy + reach + 1.0 { return }
@@ -1497,7 +1578,7 @@
 -        wedge(k, mut row, x0, y, z.x, a.y, -m.a, m.d, rs.tr, stride)
 -        wedge(k, mut row, x0, y, a.x, z.y, m.a, -m.d, rs.bl, stride)
 -        wedge(k, mut row, x0, y, z.x, z.y, -m.a, -m.d, rs.br, stride)
-+        for q in mut rounded { q.cut(k, mut row, x0, y) }
++        for q in mut rounded { cut_corner(mut q, k, mut row, x0, y) }
          for i in 0..n { c.scan.cov[i] = (row[i] + 0.5).to_u8() }
          c.scan.runs.clear()
          c.scan.runs.push(Run { x0: 0, x1: n.to_u32(), v: FROM_COV })

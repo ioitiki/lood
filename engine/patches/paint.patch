@@ -1873,6 +1873,63 @@
 +    let m = primary_metrics(mut db,ts)
 +    (max2(ts.size*1.2,m.ascent.round()+m.descent.round())+1.0)*ts.zoom
 +}
+--- a/paint/lood_fields_tests.blood
++++ b/paint/lood_fields_tests.blood
+@@ -0,0 +1,54 @@
++/// Text in fields: where rows end and what labels say. Upstream's tests of this want its own way to break rows.
++namespace paint
++
++priv fn field_style() -> css.TextStyle {
++    css.TextStyle {
++        color: base.BLACK, families: ["Arial"], size: 16.0, weight: 400, slant: .Normal, stretch: 100.0
++        line_height: .Normal, letter_spacing: 0.0, word_spacing: 0.0, align: .Start, align_last: .Start
++        indent: .Px(0.0), transform: .None, white_space: .Normal, word_break: .Normal, overflow_wrap: .Normal
++        hyphens_auto: false, tab_size: 8.0, tab_size_px: false, direction: .Ltr, writing_mode: .HorizontalTb
++        visibility: .Visible, list_type: .Disc, list_image: .None, list_inside: false, border_collapse: .Separate
++        border_spacing: base.Size { w: 0.0, h: 0.0 }, caption_bottom: false, empty_cells_hide: false
++        small_caps: false, kerning: true, ligatures: true, features: [], shadows: [], fill: .None
++        lang: "", pointer_events: true, cursor: ""
++    }
++}
++
++test "rows of a field end where a line may break, or inside of a word that is too long" {
++    let db = fonts.FontDb.new()
++    let ts = field_style()
++    let line = "one two"
++    let w = shape_line(mut db, ts, "one ").width
++    assert row_ends(mut db, ts, line, w + 1.0) == [4, line.len()]
++    assert row_ends(mut db, ts, line, w * 10.0) == [line.len()]
++    // Bytes, and never in the middle of a letter.
++    assert row_ends(mut db, ts, "aéé", 1.0) == [1, 3, 5]
++}
++
++test "labels of dates and times, also for what isn't one" {
++    assert date_label("time", "00:37") == .Some("12:37 AM")
++    assert date_label("datetime-local", "2000-09-10T12:15") == .Some("09/10/2000, 12:15 PM")
++    assert date_label("date", "") == .Some("mm/dd/yyyy")
++    assert date_label("month", "2022-10") == .Some("October 2022")
++    assert date_label("week", "a世-abc") == .Some("Week --, ----")
++    assert date_label("week", "2024-W17") == .Some("Week 17, 2024")
++}
++
++test "the parts of a date have room around what is between them" {
++    let db = fonts.FontDb.new()
++    let label = "03/06/2023, 10:45 AM"
++    let run = shape_line(mut db, field_style(), label)
++    let w = run.width
++    space_segments(mut run, label)
++    assert run.width == w + 10.0
++}
++
++test "a file name that is too long keeps its end, and its letters keep their accents" {
++    let db = fonts.FontDb.new()
++    let ts = field_style()
++    let name = "e\u{0301}0123456789.pdf"
++    let width = shape_line(mut db, ts, "e\u{0301}012… .pdf").width
++    let shown = file_label(mut db, ts, name, width)
++    assert shown.starts_with("e\u{0301}") && shown.ends_with("pdf") && shown.contains("…")
++    assert shape_line(mut db, ts, shown).width <= width
++}
 --- a/paint/lood_reduced_tests.blood
 +++ b/paint/lood_reduced_tests.blood
 @@ -0,0 +1,219 @@
@@ -2094,6 +2151,67 @@
 +        sizes.push(cache.copies())
 +    }
 +    assert sizes[0] > 0 && sizes[1] > sizes[0] && sizes[3] == sizes[1]
++}
+--- a/paint/lood_scene_tests.blood
++++ b/paint/lood_scene_tests.blood
+@@ -0,0 +1,58 @@
++/// When what was drawn of a page can be taken again.
++namespace paint
++
++test "a scene is made anew when the window, a scrolled box or what is awake changes, and while something moves" {
++    let d = dom.Document.new()
++    let root = d.create_element("html")
++    d.append(d.root, root)
++    let block = d.create_element("div")
++    d.set_attr(block, base.atom.STYLE, "width:20px;height:20px;background:red")
++    d.append(root, block)
++    let engine = css.Engine.new(css.Media {})
++    let styles = engine.style_all(mut d)
++    let db = fonts.FontDb.new()
++    let sizes: Map<u32, layout.Replaced> = Map.new()
++    let tree = layout.run(d, styles, mut db, sizes, layout.Options { viewport: base.Size { w: 80.0, h: 60.0 } })
++    let first = scene_cache_key(tree, d, styles, false)
++    assert first != 0 && scene_cache_key(tree, d, styles, false) == first
++    tree.viewport = base.Size { w: 100.0, h: 60.0 }
++    let wider = scene_cache_key(tree, d, styles, false)
++    assert wider != 0 && wider != first
++    tree.boxes[tree.boxes.len() - 1].scroll_y = 12.0
++    let scrolled = scene_cache_key(tree, d, styles, false)
++    assert scrolled != 0 && scrolled != wider
++    tree.all_awake = !tree.all_awake
++    let awake = scene_cache_key(tree, d, styles, false)
++    assert awake != 0 && awake != scrolled
++    // What moves has layers of its own when the page is calm, and leaves the scene as it is.
++    styles.motion = 1
++    assert scene_cache_key(tree, d, styles, false) == 0
++    assert scene_cache_key(tree, d, styles, true) == awake
++    styles.motion = 0
++    // A document that doesn't count its changes is never kept.
++    d.version = 0
++    assert scene_cache_key(tree, d, styles, false) == 0
++}
++
++test "a page painted from the scene that was kept looks the same" {
++    let d = dom.Document.new()
++    let root = d.create_element("html")
++    d.append(d.root, root)
++    let block = d.create_element("div")
++    d.set_attr(block, base.atom.STYLE, "width:20px;height:20px;background:red")
++    d.append(root, block)
++    let engine = css.Engine.new(css.Media {})
++    let styles = engine.style_all(mut d)
++    let db = fonts.FontDb.new()
++    let sizes: Map<u32, layout.Replaced> = Map.new()
++    let tree = layout.run(d, styles, mut db, sizes, layout.Options { viewport: base.Size { w: 80.0, h: 60.0 } })
++    let images = Images.new()
++    let o = Options { clip: base.Rect { x: 0.0, y: 0.0, w: 40.0, h: 40.0 }, scale: 1.0, backdrop: base.WHITE }
++    let cache = Cache.new()
++    cache.scene_for(0, 1)
++    let first = render_with(mut cache, tree, d, styles, mut db, images, o)
++    assert cache.cached_scene.is_some()
++    let second = render_with(mut cache, tree, d, styles, mut db, images, o)
++    assert second.px == first.px
++    assert first.px.any({ v => v != 255 })
 +}
 --- a/paint/look.blood
 +++ b/paint/look.blood

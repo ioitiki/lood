@@ -44,6 +44,79 @@
      false
  }
  priv fn form_valid(mut rt: js.Runtime, form: base.NodeId, report: bool) -> bool {
+--- a/engine/web/lood_audio_tests.blood
++++ b/engine/web/lood_audio_tests.blood
+@@ -0,0 +1,37 @@
++/// Sounds that are worked out ahead. Upstream's test of this walks over an arena in a way that ours doesn't have.
++namespace web
++
++test "a sound with a channel that was given away is silent, and a source in a closed context takes none" {
++    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
++    defer p.close()
++    p.set_content("""
++        <script>
++        const ctx = new OfflineAudioContext(1, 2, 8000);
++        let result;
++        const b = ctx.createBuffer(2, 2, 8000);
++        b.getChannelData(0).fill(1);
++        b.getChannelData(1).buffer.transferToFixedLength();
++        const a = ctx.createBufferSource(), s = ctx.createBufferSource();
++        a.connect(ctx.destination); a.buffer = b; a.start();
++        s.connect(ctx.destination); s.start(); s.buffer = b;
++        ctx.startRendering().then((r) => result = Array.from(r.getChannelData(0)).join());
++        </script>
++        """, "https://example.test/")
++    p.wait(.Load, 2000)?
++    assert p.evaluate("result")? == "\"0,0\""
++    let _ = p.evaluate("""
++        const live = ctx.createBuffer(1, 2, 8000);
++        const before = ctx.createBufferSource(), after = ctx.createBufferSource();
++        before.buffer = live; before.start();
++        after.start(); after.buffer = live; 1
++        """)?
++    let heap = p.open_heap(p.top)
++    assert heap is .Some(_)
++    if heap is .Some(h) {
++        let nodes: view Arena<AudioBufferSourceNode> = p.runtimes[h.ix].host.slots.audio_buffer_source_node
++        let seen: u64 = 0
++        for i in 0..nodes.at.len() { if nodes.cls[i] != 0 { seen += 1; assert nodes.at[i].acquired.is_empty() } }
++        assert seen == 4
++        p.close_heap(h)
++    }
++}
+--- a/engine/web/lood_modules_tests.blood
++++ b/engine/web/lood_modules_tests.blood
+@@ -0,0 +1,30 @@
++/// A turn that only looks whether a document has scripts to run.
++namespace web
++
++test "a module that waits remembers which one is still on its way, also while its document only is looked at" {
++    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
++    defer p.close()
++    // As in lood: without a window to talk to, every turn asks the scripts themselves.
++    let out = std.sync.Channel.unbounded<Vec<u8>>()
++    p.host.tools.connect(out.sink(), .None)
++    out.release()
++    let source = "<script type=module>import './a.js'; import './b.js'; import './c.js'; globalThis.done = 1</script>"
++    p.set_content("$source<iframe srcdoc=\"$source\"></iframe>", "https://example.test/")
++    let _ = script_tasks(mut p)
++    assert p.host.documents() == 2
++    for doc in 0u32..2 {
++        p.host.enter(doc)
++        assert p.host.view.scripts.items.len() == 4 && p.host.view.scripts.items[0].awaited == 3
++        // The one it waited for comes, the others don't yet.
++        script_response(mut p.host, 3, 200, "text/javascript", "", .None)
++        p.host.enter(0)
++        let _ = script_tasks(mut p)
++        assert p.host.peek(doc).scripts.items[0].awaited == 2
++        assert !p.host.peek(doc).scripts.items[0].ran
++        p.host.enter(doc)
++        for ix in 1u32..3 { script_response(mut p.host, ix, 200, "text/javascript", "", .None) }
++        p.host.enter(0)
++        let _ = script_tasks(mut p)
++        assert p.host.peek(doc).scripts.items[0].ran
++    }
++}
 --- a/engine/web/lood_parked_copies_tests.blood
 +++ b/engine/web/lood_parked_copies_tests.blood
 @@ -0,0 +1,30 @@
@@ -76,4 +149,39 @@
 +    assert p.restore_history("two", true)
 +    assert p.host.doc.url == "https://a.test/one"
 +    assert p.frozen[0].loader == "two" && p.frozen[0].host.paint_cache.copies() == 0
++}
+--- a/engine/web/lood_sheets_tests.blood
++++ b/engine/web/lood_sheets_tests.blood
+@@ -0,0 +1,32 @@
++/// Rules that scripts add to sheets.
++namespace web
++
++test "a rule added to a sheet that two shadow trees share reaches both" {
++    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
++    defer p.close()
++    p.set_content("""
++        <!doctype html><p id=out>x</p><div id=one></div><div id=two></div>
++        <script>
++        const sheet = new CSSStyleSheet();
++        sheet.replaceSync('p { width: 11px }');
++        for (const host of [one, two]) {
++            const tree = host.attachShadow({ mode: 'open' });
++            tree.innerHTML = '<p>x</p>';
++            tree.adoptedStyleSheets = [sheet];
++        }
++        const widths = () => [one.shadowRoot.firstChild, two.shadowRoot.firstChild]
++            .map((e) => getComputedStyle(e).width + ' ' + getComputedStyle(e).marginLeft).join(', ');
++        </script>
++        """, "https://example.test/")
++    p.wait(.Load, 2000)?
++    assert p.evaluate("widths()")? == "\"11px 0px, 11px 0px\""
++    assert p.evaluate("sheet.insertRule('p { width: 22px }', 1); widths()")? == "\"22px 0px, 22px 0px\""
++    // One tree lets go of it, and the other has it alone.
++    assert p.evaluate("two.shadowRoot.adoptedStyleSheets = []; widths().split(', ')[0]")? == "\"22px 0px\""
++    assert p.evaluate("sheet.insertRule('p { margin-left: 3px }', 2); widths().split(', ')[0]")? == "\"22px 3px\""
++    assert p.evaluate("getComputedStyle(two.shadowRoot.firstChild).marginLeft")? == "\"0px\""
++    // Both have it again, with a rule that came when they shared it and one that didn't.
++    assert p.evaluate("two.shadowRoot.adoptedStyleSheets = [sheet]; widths()")? == "\"22px 3px, 22px 3px\""
++    assert p.evaluate("sheet.insertRule('p { margin-left: 4px }', 3); widths()")? == "\"22px 4px, 22px 4px\""
++    assert p.evaluate("getComputedStyle(out).marginLeft")? == "\"0px\""
 +}

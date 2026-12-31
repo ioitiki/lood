@@ -1,6 +1,6 @@
 --- a/engine/web/doc_peek.blood
 +++ b/engine/web/doc_peek.blood
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,105 @@
 +/// Looks at documents that aren't the current one. `Host.enter` moves whole documents about: with many frames, and
 +/// with all that have come and gone, a turn that enters each of them does little else.
 +namespace web
@@ -29,32 +29,44 @@
 +    ix != NO_SLOT && ix < p.runtimes.len_linear() && p.runtimes[ix].host.events.navigation.is_some()
 +}
 +
-+/// `runnable`, which remembers what it found, for those who only look.
-+priv fn could_run(s: Scripts, ix: u32) -> bool {
-+    if s.items[ix].state is .Loading { return false }
-+    if !s.items[ix].module { return true }
-+    let awaited = s.items[ix].awaited
-+    (awaited == NO_SLOT || loading_module(s, awaited) == NO_SLOT) && loading_module(s, ix) == NO_SLOT
++/// `runnable` for a script of document `doc` where it is. The module that it waits for is remembered here too: most
++/// turns end here, and would begin at the whole graph again.
++priv fn could_run(mut h: Host, doc: u32, ix: u32) -> bool {
++    if doc == h.at { runnable(mut h.view.scripts, ix) } else { runnable(mut h.parked[doc].view.scripts, ix) }
 +}
 +
 +/// Whether `script_tasks` would find nothing to do in `doc`. When in doubt it is asked.
-+priv fn scripts_rest(h: Host, doc: u32) -> bool {
-+    let v: view View = frame_view(h, doc)
-+    if v.retired || v.phase is .Failed | .Requested | .Empty { return true }
-+    let s: view Scripts = v.scripts
-+    if h.tools.out is .None { return false }
-+    // While its scripts are under way there are no steps to take either.
-+    if v.phase is .Interactive && !s.dom_ready && !(s.interactive && s.next < s.deferred.len() && !could_run(s, s.deferred[s.next])) { return false }
-+    if v.phase is .Complete && !s.loaded { return false }
-+    if s.blocking != NO_SLOT && could_run(s, s.blocking) { return false }
-+    if s.due.is_some() || !v.script_urls.is_empty() || !s.parser_edits.is_empty() ||
-+        !s.media_events.is_empty() || !s.resources.is_empty() || !s.drawings.is_empty() { return false }
-+    for w in h.html_api.decodes { if w.doc == doc { return false } }
-+    for i in 0..s.items.len() {
-+        if (s.items[i].importing || !s.items[i].ran && s.items[i].order is .Async | .Ordered) && could_run(s, i.to_u32()) { return false }
++priv fn scripts_rest(mut h: Host, doc: u32) -> bool {
++    let phase = frame_view(h, doc).phase
++    if frame_view(h, doc).retired || phase is .Failed | .Requested | .Empty { return true }
++    if h.tools.out is .None || events_wait(h, doc) { return false }
++    if phase is .Complete && !frame_view(h, doc).scripts.loaded { return false }
++    if phase is .Interactive && !frame_view(h, doc).scripts.dom_ready {
++        // While its scripts are under way there are no steps to take either.
++        let next = next_deferred(frame_view(h, doc).scripts)
++        if next == NO_SLOT || could_run(mut h, doc, next) { return false }
++    }
++    let blocking = frame_view(h, doc).scripts.blocking
++    if blocking != NO_SLOT && could_run(mut h, doc, blocking) { return false }
++    for i in 0..frame_view(h, doc).scripts.items.len() {
++        if is_wanted(frame_view(h, doc).scripts, i) && could_run(mut h, doc, i.to_u32()) { return false }
 +    }
 +    true
 +}
++
++/// Something came for the scripts or the elements of `doc` that they haven't heard of.
++priv fn events_wait(h: Host, doc: u32) -> bool {
++    let s: view Scripts = frame_view(h, doc).scripts
++    if s.due.is_some() || !frame_view(h, doc).script_urls.is_empty() || !s.parser_edits.is_empty() ||
++        !s.media_events.is_empty() || !s.resources.is_empty() || !s.drawings.is_empty() { return true }
++    h.html_api.decodes.any({ w => w.doc == doc })
++}
++
++/// The deferred script that runs next. None when no turn has come to them yet, or all have run.
++priv fn next_deferred(s: Scripts) -> u32 { if s.interactive && s.next < s.deferred.len() { s.deferred[s.next] } else { NO_SLOT } }
++
++/// Whether script `i` runs as soon as it is here, whatever the others do.
++priv fn is_wanted(s: Scripts, i: u64) -> bool { s.items[i].importing || !s.items[i].ran && s.items[i].order is .Async | .Ordered }
 +
 +/// Whether the styles and the layout of the frame `doc` are those of its tree, and nothing moves in it. Another
 +/// size from its parent makes them differ. What has no answer yet has none.
@@ -299,7 +311,7 @@
 +        i += 1
 +        if doc >= p.host.documents() || doc >= stop { break }
          if p.host.documents() >= p.host.sweep_at { sweep_documents(mut p) }
-+        if scripts_rest(p.host, doc) { continue }
++        if scripts_rest(mut p.host, doc) { continue }
          p.host.enter(doc)
 -        doc += 1
          if p.host.view.retired || p.host.view.phase is .Failed | .Requested | .Empty { continue }
