@@ -99,6 +99,9 @@ pub struct Space {
     /// What its list goes by in the window. The heir of a removed space has that one's, so that the one list becomes the
     /// other. 0: its own number.
     list: u64 = 0
+    /// How far its tiles were scrolled when the window went to another space, and which one was picked.
+    tiles_top: f32 = 0.0
+    tiles_pick: u64 = 0
 }
 
 fn Space.key(p: Space) -> u64 { if p.list != 0 { p.list } else { p.id } }
@@ -113,7 +116,7 @@ pub enum Hit {
 }
 
 @derive(Copy, Eq)
-pub enum Act { Split, Theme, Space, CopyUrl, Pin, Reload, CloseTab, Reopen, Sidebar }
+pub enum Act { Split, Theme, Space, CopyUrl, Pin, Reload, CloseTab, Reopen, Sidebar, Tabs }
 
 pub struct Bar {
     open: bool = false
@@ -168,6 +171,7 @@ pub struct St {
     on_beside: bool = false
     share_from: f32 = 0.0
     bar: Bar = Bar {}
+    grid: Grid = Grid {}
     menu: Option<Menu> = .None
     /// The menu of a page, once the page has said what is selected or isn't answering; since when, and for which press.
     soon: Option<Menu> = .None
@@ -251,7 +255,10 @@ pub enum Msg {
     Nothing
     Win { info: ui.WindowInfo }
     Tick
+    /// Shows the sidebar, or hides it.
     Side
+    /// The same, with some of it to be seen looking in: that is to stay.
+    Stay
     Peek { on: bool }
     SideDrag { ev: ui.DragEvent }
     ShareDrag { ev: ui.DragEvent }
@@ -311,6 +318,14 @@ pub enum Msg {
     OpenLink { url: str }
     CopyText { text: str, said: str }
     ToastOver { n: u64 }
+    /// Opens all tabs, or goes back.
+    Grid
+    GridShut
+    /// To the next tile across or down.
+    GridStep { dx: i64, dy: i64 }
+    /// To the picked one.
+    GridGo
+    GridRoll { dy: f32, how: Roll }
     Page { id: u64, ev: ui.InputEvent }
     Choice { ev: ui.InputEvent }
     /// A click on one of the answers to a page, and Enter or Escape for one.
@@ -323,8 +338,6 @@ pub enum Msg {
 }
 
 const PAD: f32 = 8.0
-/// How high the row with the window's own buttons is on a Mac.
-priv const LIGHTS_H: f32 = 32.0
 const SIDE_MIN: f32 = 200.0
 const SIDE_MAX: f32 = 400.0
 const FRAME: u64 = 8_000_000
@@ -373,8 +386,8 @@ fn St.area(s: St) -> ui.Rect {
     ui.Rect.new(x, y, std.f32.max(s.win.w - x - PAD, 80.0), std.f32.max(s.win.h - y - PAD, 80.0))
 }
 
-/// Where the page begins. The window's own buttons are over the sidebar on a Mac, and need a strip without it.
-fn St.card_top(s: St) -> f32 { if on_mac() && !s.side_on { LIGHTS_H } else { PAD } }
+/// Where the page begins: without the sidebar below the pill, with as much air as there is above it.
+fn St.card_top(s: St) -> f32 { if s.side_on { PAD } else { pill_y(on_mac()) * 2.0 + PILL_H } }
 
 /// How wide the left page is when two share `w`.
 fn left_share(w: f32, share: f32) -> f32 { std.f32.floor((w - PAD) * share) }
@@ -465,7 +478,9 @@ fn St.lands(s: St, id: u64, x: f32) -> bool {
 /// Put a tab on show, in the place that has the keyboard.
 fn St.show(mut s: St, id: u64) {
     let .Some(i) = s.find(id) else { return }
-    if s.tabs[i].space != s.here() {
+    let moves = s.tabs[i].space != s.here()
+    if moves {
+        s.leave_tiles()
         s.resizing = false
         for k in 0..s.spaces.len() { if s.spaces[k].id == s.tabs[i].space { s.space = k } }
         s.on_beside = false
@@ -480,6 +495,9 @@ fn St.show(mut s: St, id: u64) {
     let (one, two) = (s.spaces[k].at, s.spaces[k].beside)
     if one != 0 { s.wake(one) }
     if two != 0 { s.wake(two) }
+    // It comes out of its tile, so that has to be in view.
+    if moves { s.grid_start() }
+    s.grid.on = false
 }
 
 /// The tabs of a space that aren't pinned, in the order the sidebar has them.
@@ -550,6 +568,8 @@ fn St.close(mut s: St, id: u64) {
     let order = s.walk_of(s.tabs[i].space)
     if s.drag is .Some(d) && d.id == id { s.drag = .None }
     if s.menu is .Some(m) && m.tab == id { s.menu = .None }
+    let picked = s.grid.pick == id
+    if picked { s.grid.pick = neighbour(order, id, s) }
     for k in 0..s.spaces.len() {
         // The keyboard is in the space on show; splits elsewhere don't move it.
         if s.spaces[k].beside == id {
@@ -578,14 +598,15 @@ fn St.close(mut s: St, id: u64) {
     }
     let now = s.spaces[s.space].at
     if now != 0 { s.wake(now) }
+    if picked { s.grid_bring() }
 }
 
-/// The tab to go to when `id` closes: the one below, else the one above. Sleeping pins don't count.
+/// The tab to go to when `id` closes: the one below, else the one above. Pins that sleep unseen don't count.
 priv fn neighbour(order: Vec<u64>, id: u64, s: St) -> u64 {
     let at: u64 = 0
     for i in 0..order.len() { if order[i] == id { at = i } }
-    for i in at + 1..order.len() { if s.awake(order[i]) { return order[i] } }
-    for i in 0..at { if s.awake(order[at - 1 - i]) { return order[at - 1 - i] } }
+    for i in at + 1..order.len() { if s.has_tile(order[i]) { return order[i] } }
+    for i in 0..at { if s.has_tile(order[at - 1 - i]) { return order[at - 1 - i] } }
     0
 }
 
@@ -630,6 +651,7 @@ fn St.anchor(mut s: St) {
 /// changing goes out every other frame at most, or a page would spend its time on layouts nobody sees.
 fn St.settle(mut s: St) {
     s.follow()
+    s.see_asks()
     s.keep_finds()
     if s.choice.open && !s.on_show(s.choice.tab) { s.shut_choice() }
     if s.said.open && !s.on_show(s.said.tab) { s.said.open = false }
@@ -677,6 +699,8 @@ fn St.follow(mut s: St) {
     // One sidebar takes the place of the other, and with it goes what the pointer holds there: not while it does.
     if s.docks && s.drag is .None && s.naming is .None && s.now >= s.dock_at + DOCK_NS { s.docks = false }
     s.bring_into_view()
+    s.keep_grid()
+    s.unsee_asks()
     if s.menu is .Some(m) {
         let rows = menu_rows(s, m)
         s.menu_was = .Some(m.clone())

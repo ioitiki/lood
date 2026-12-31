@@ -175,18 +175,12 @@ priv fn cursor(s: St) -> ui.PointerCursor {
 
 /// Write a little more of the mark, if it is being written.
 priv fn write_on(mut s: St, mut r: ui.app.Runner<ui.app.Main, Msg>, mut m: Mark) -> bool needs { ui.WindowHost } {
-    let pen = s.pen_for()
-    if pen is .No { s.pen = pen; s.pen_moves = false; return false }
+    let fresh = s.pen_turn()
+    if s.pen is .No || s.grid.on { return false }
     let side = std.f32.round(MARK * s.win.scale).to_u64()
-    let fresh = pen != s.pen
-    if fresh {
-        s.pen_from = if s.pen is .Once { pen_onward(s.pen_from, s.now) } else { s.now }
-        s.pen_since = s.now
-        s.pen = pen
-    }
     if side == 0 || side > 1024 || !fresh && !s.pen_moves && m.side == side { return false }
     if m.side != side { m = Mark.new(side) }
-    let go_on = pen is .Again
+    let go_on = s.pen is .Again
     let (from, to) = pen_at(s.now - s.pen_from, go_on)
     s.pen_moves = go_on || to < 1.0
     let px = m.paint(from, to, if go_on { GHOST * ui.clamp01((s.now - s.pen_since).to_f32() / 250.0e6) } else { 0.0 })
@@ -218,10 +212,12 @@ priv fn alarms(s: St, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     if s.hint != 0 && s.now < s.hint_at + HINT_NS { sh.at("hint", s.hint_at + HINT_NS, .Tick) }
     if s.now < s.hint_stays { sh.at("hint-stays", s.hint_stays, .Tick) }
     if s.hauls() != 0.0 { sh.at("haul", now_later(s), .Tick) }
-    if s.pen_moves { sh.at("pen", now_later(s), .Tick) }
+    if s.pen_due() { sh.at("pen", now_later(s), .Tick) }
     if s.unsettled() { sh.at("size", now_later(s), .Tick) }
     if s.save_at != 0 { sh.at("save", s.save_at, .Tick) }
     if s.refocus || s.word != "" { sh.at("focus", now_later(s), .Tick) }
+    // Or a key long after would still find the time of the last turn, in which it was too early.
+    for t in s.tabs { if t.ask.open && t.ask.seen && s.now < t.ask.due { sh.at("ask-${t.id}", t.ask.due, .Tick) } }
     if s.said.open { sh.at("said", s.said.at + SAY_NS, .Tick) }
     if s.tip != "" && s.now < s.tip_at + TIP_NS { sh.at("tip", s.tip_at + TIP_NS, .Tick) }
     let blink = s.blink_due()

@@ -84,13 +84,13 @@ priv fn face_of(s: St, h: Hit) -> Face {
 }
 
 priv fn act_ico(a: Act) -> Ico {
-    match a { .Split => .Split, .Theme => .Moon, .Space => .Drop, .CopyUrl => .Copy, .Pin => .Pin, .Reload => .Reload, .CloseTab => .Close, .Reopen => .Back, .Sidebar => .Side }
+    match a { .Split => .Split, .Theme => .Moon, .Space => .Drop, .CopyUrl => .Copy, .Pin => .Pin, .Reload => .Reload, .CloseTab => .Close, .Reopen => .Back, .Sidebar => .Side, .Tabs => .Tabs }
 }
 
 priv fn act_keys(a: Act) -> str {
     match a {
         .Split => "Ctrl \\", .CopyUrl => "Ctrl Shift C", .Pin => "Ctrl D", .Reload => "Ctrl R", .CloseTab => "Ctrl W"
-        .Reopen => "Ctrl Shift T", .Sidebar => "Ctrl B", _ => ""
+        .Reopen => "Ctrl Shift T", .Sidebar => "Ctrl B", .Tabs => "Ctrl Shift A", _ => ""
     }
 }
 

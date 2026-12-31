@@ -578,6 +578,43 @@ test "the pen writes where a page is awaited, and once on a start page" {
     assert s.pen_for() == .Once
 }
 
+test "the pen stands still under all tabs, and goes on as if it hadn't" {
+    let (s, _) = with_tabs(1)
+    s.now = 1_000_000_000
+    let from = s.now
+    assert s.pen_turn() && s.pen == .Again && s.pen_from == from
+    s.pen_moves = true
+    assert s.pen_due()
+    send(mut s, .Grid)
+    s.now += 5_000_000_000
+    assert !s.pen_turn() && !s.pen_due()
+    send(mut s, .GridShut)
+    assert !s.pen_turn() && s.pen_due() && s.pen_from == from
+    // A mark that was written before is not written anew.
+    s.now += 1_000_000_000
+    send(mut s, .CloseThis)
+    assert s.pen_turn() && s.pen == .Once
+    s.pen_moves = false
+    let put = s.pen_from
+    send(mut s, .Grid)
+    s.now += 5_000_000_000
+    assert !s.pen_turn() && !s.pen_due()
+    send(mut s, .GridShut)
+    assert !s.pen_turn() && !s.pen_due() && s.pen_from == put
+    // What began meanwhile has gone on unseen, and has to be painted once.
+    send(mut s, .ToSpace { at: 1 })
+    s.open_url("https://a.com/", false)
+    assert s.pen_turn()
+    send(mut s, .Grid)
+    s.now += 1_000_000_000
+    send(mut s, .ToSpace { at: 0 })
+    assert !s.pen_turn() && !s.pen_due() && s.pen == .Once
+    let began = s.pen_from
+    s.now += 5_000_000_000
+    send(mut s, .GridShut)
+    assert !s.pen_turn() && s.pen_due() && s.pen_from == began
+}
+
 priv fn pressed(move kind: ui.InputKind, mods: ui.Mods) -> ui.InputEvent {
     ui.InputEvent { kind, x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, mods, time_ns: 0 }
 }
@@ -764,10 +801,97 @@ test "a page's question is answered with Enter, Escape or a click, once" {
     send(mut s, .Page { id, ev: key(.Enter) })
     assert told(s, id, "answer") is .Some(c) && !c.on && c.seq == 3
     hear(mut s, id, asked("alert", 4))
+    // Nor is the second of two clicks.
     send(mut s, .Answer { id, how: .Yes })
+    assert s.asking(id)
+    s.now += HASTE_NS
+    send(mut s, .Answer { id, how: .Yes })
+    assert !s.asking(id)
     let n = s.orders.len()
     send(mut s, .Answer { id, how: .Yes })
     assert s.orders.len() == n
+}
+
+/// A page that asked long ago, where nobody could see it, and then rest: no turn has told the time since.
+priv fn asked_unseen(kind: str, grid: bool) -> (St, u64) {
+    let (s, ids) = with_tabs(2)
+    s.now = 1_000_000_000
+    if grid { send(mut s, .Grid) } else { send(mut s, .Pick { id: ids[0] }) }
+    hear(mut s, ids[1], asked(kind, 1))
+    s.settle()
+    (s, ids[1])
+}
+/// The window's turn after a message, `ms` later than the one before.
+priv fn turn(mut s: St, ms: u64) { s.now += ms * 1_000_000; s.settle() }
+
+test "a question is answered only once it could be seen for a while" {
+    for grid in [true, false] {
+        for how in 0..4u64 {
+            let (s, id) = asked_unseen("confirm", grid)
+            let answer = match how { 0 => Msg.Page { id, ev: key(.Enter) }, 1 => Msg.Page { id, ev: key(.Escape) }, 2 => Msg.Answer { id, how: .Yes }, _ => Msg.AskKey { id, yes: false } }
+            // Two in one turn, five seconds after the last.
+            send(mut s, if !grid { Msg.Pick { id } } else if how % 2 == 0 { Msg.GridGo } else { Msg.GridShut })
+            assert s.on_show(id) && !s.grid.on
+            send(mut s, answer.clone())
+            assert s.asking(id)
+            turn(mut s, 5000)
+            send(mut s, answer.clone())
+            assert s.asking(id)
+            turn(mut s, 100)
+            send(mut s, answer.clone())
+            assert s.asking(id)
+            // Later than for one that has only just come: it is still on its way up.
+            turn(mut s, 350)
+            send(mut s, answer.clone())
+            assert s.asking(id)
+            turn(mut s, 150)
+            send(mut s, answer.clone())
+            assert !s.asking(id) && told(s, id, "answer") is .Some(c) && c.on == (how % 2 == 0)
+        }
+    }
+}
+
+test "whichever way a question comes into view, it waits" {
+    for k in 0..5u64 {
+        let (s, id) = asked_unseen("confirm", k < 2)
+        match k {
+            0 => send(mut s, .Grid)
+            1 => send(mut s, .Split { id: 0 })
+            2 => send(mut s, .Split { id })
+            3 => send(mut s, .Step { by: 1 })
+            _ => { send(mut s, .ToSpace { at: 1 }); s.spaces[0].at = id; turn(mut s, 1000); send(mut s, .ToSpace { at: 0 }) }
+        }
+        assert s.on_show(id) && !s.grid.on
+        turn(mut s, 5000)
+        turn(mut s, 100)
+        send(mut s, .Answer { id, how: .Yes })
+        assert s.asking(id)
+        turn(mut s, 500)
+        send(mut s, .Answer { id, how: .Yes })
+        assert !s.asking(id)
+    }
+}
+
+test "and one that goes out of sight waits anew" {
+    let (s, ids) = with_tabs(1)
+    let id = ids[0]
+    s.now = 1_000_000_000
+    hear(mut s, id, asked("prompt", 1))
+    turn(mut s, 5000)
+    // There and back in one turn.
+    send(mut s, .Grid)
+    send(mut s, .Grid)
+    send(mut s, .AskKey { id, yes: true })
+    assert s.asking(id)
+    turn(mut s, 100)
+    // What moves between the answers and what is typed is no answer.
+    send(mut s, .AskStep { id, by: -1 })
+    assert s.tabs[s.find(id) ?? 0].ask.pick == .No
+    send(mut s, .AskKey { id, yes: true })
+    assert s.asking(id)
+    turn(mut s, 500)
+    send(mut s, .AskKey { id, yes: true })
+    assert !s.asking(id)
 }
 
 test "a key held down answers nothing" {
@@ -790,6 +914,7 @@ test "a prompt gives back what stands in its field" {
     assert told(s, id, "answer") is .Some(c) && c.on && c.text == "Garden"
     // Cancel says nothing of what was typed.
     hear(mut s, id, asked("prompt", 8))
+    s.now += HASTE_NS
     send(mut s, .Answer { id, how: .No })
     assert told(s, id, "answer") is .Some(c) && !c.on && c.text == ""
 }
@@ -803,6 +928,7 @@ test "a page that asks again can be silenced" {
     send(mut s, .Page { id, ev: key(.Escape) })
     assert told(s, id, "answer") is .Some(c) && !c.hush
     hear(mut s, id, Note { on: true, ..asked("alert", 2) })
+    s.now += HASTE_NS
     send(mut s, .Answer { id, how: .Hush })
     assert told(s, id, "answer") is .Some(c) && c.hush && !c.on
 }
@@ -1081,7 +1207,7 @@ test "the sidebar that looks in stays where it is when it is told to" {
     assert s.side_on && !s.docks
     send(mut s, .Side)
     send(mut s, .Peek { on: true })
-    send(mut s, .Side)
+    send(mut s, .Stay)
     assert s.side_on && s.docks && !s.peek
     send(mut s, .Side)
     assert !s.docks
@@ -1699,7 +1825,7 @@ test "a tab taken while the sidebar comes to rest or goes" {
     send(mut s, .TabDrag { id: ids[1], ev: drag(.Start, 60.0, 320.0, 0.0, 300.0) })
     assert s.drag is .None
     send(mut s, .Peek { on: true })
-    send(mut s, .Side)
+    send(mut s, .Stay)
     assert s.docks
     // While one is held the sidebar isn't exchanged for the other.
     send(mut s, .TabDrag { id: ids[1], ev: drag(.Start, 60.0, 320.0, 0.0, 300.0) })
@@ -2160,4 +2286,318 @@ test "a press that hardly moves says nothing" {
     assert ways(pts([(300.0, 200.0), (306.0, 208.0), (311.0, 204.0)])) == ""
     assert ways(pts([(300.0, 200.0), (300.0, 340.0)])) == "D" && ways(pts([(300.0, 200.0), (300.0, 340.0), (300.0, 200.0)])) == "DU"
     assert ways(pts([(300.0, 200.0), (400.0, 300.0)])) == "?"
+}
+
+/// `with_tabs` in a window of 1200 by 800, at the page of the last one.
+priv fn gridded(n: u64) -> (St, Vec<u64>) {
+    let (s, ids) = with_tabs(n)
+    s.win = ui.WindowInfo { w: 1200.0, h: 800.0 }
+    s.now = 1_000_000_000
+    send(mut s, .Grid)
+    (s, ids)
+}
+
+/// Whether the picked tile, with its name, lies within the area.
+priv fn picked_in_view(s: St) -> bool {
+    let k = s.tiles(s.here()).find_index({ x => x == s.grid.pick }) ?? s.tiles(s.here()).len()
+    let r = s.lay().cell(k)
+    r.y >= s.grid.top && r.bottom() + TILE_NAME <= s.grid.top + s.area().h
+}
+
+test "all tabs shows what is awake, in the order of Ctrl Tab" {
+    let (s, ids) = with_tabs(3)
+    let pin = s.pin_ids(1)[1]
+    s.wake(pin)
+    assert s.tiles(s.here()) == [pin, ids[0], ids[1], ids[2]]
+    assert s.count(s.here()) == 4 && s.tiles(s.spaces[1].id).is_empty()
+}
+
+test "it opens on the tab on show and closes again" {
+    let (s, ids) = with_tabs(3)
+    send(mut s, .Pick { id: ids[1] })
+    send(mut s, .Grid)
+    assert s.grid.on && s.grid.pick == ids[1]
+    send(mut s, .Grid)
+    assert !s.grid.on
+    send(mut s, .Grid)
+    send(mut s, .GridShut)
+    assert !s.grid.on && s.focused() == ids[1]
+    send(mut s, .ToSpace { at: 1 })
+    send(mut s, .Grid)
+    assert s.grid.on && s.grid.pick == 0
+}
+
+test "whatever puts a page on show closes it" {
+    for k in 0..12u64 {
+        let (s, ids) = with_tabs(3)
+        s.now = 1_000_000_000
+        if k == 5 { send(mut s, .CloseThis) }
+        send(mut s, .Grid)
+        assert s.grid.on
+        if k == 9 {
+            send(mut s, .BarOpen { edit: true })
+            assert s.grid.on
+            s.bar.hits = [Hit.Go { url: "https://b.com/" }]
+        }
+        send(mut s, match k {
+            0 => .Pick { id: ids[0] }, 1 => .Step { by: 1 }, 2 => .PickAt { n: 1 }, 3 => .Dial { url: "https://a.com/" }
+            4 => .OpenLink { url: "https://a.com/" }, 5 => .Reopen, 6 => .Split { id: 0 }, 7 => .FindOpen, 8 => .NewSpace
+            9 => .BarGo, 10 => .Pick { id: ids[2] }, _ => .FindStep { by: 1 }
+        })
+        assert "$k ${s.grid.on}" == "$k false"
+    }
+}
+
+test "and the rest leaves it open" {
+    let (s, ids) = gridded(4)
+    let all: [Msg; 8] = [.Close { id: ids[0] }, .Close { id: ids[3] }, .CloseThis, .ToSpace { at: 1 }, .Theme, .Side, .Side, .Pin { id: ids[1] }]
+    for m in all {
+        send(mut s, m.clone())
+        assert s.grid.on
+    }
+}
+
+test "what means this tab means the one with the ring" {
+    // The fourth is on show, the ring on the second.
+    for k in 0..4u64 {
+        let (s, ids) = gridded(4)
+        s.grid.pick = ids[1]
+        let msg = match k { 0 => Msg.CloseThis, 1 => Msg.PinThis, 2 => Msg.CopyUrl, _ => Msg.Split { id: 0 } }
+        send(mut s, msg.clone())
+        let i = s.find(ids[1])
+        match k {
+            0 => { assert i is .None && s.focused() == ids[3] && s.grid.pick == ids[2] }
+            1 => { assert s.tabs[i ?? 0].pinned && !s.tabs[s.find(ids[3]) ?? 0].pinned }
+            2 => { assert s.clip is .Some(t) && t == "https://site1.com/" }
+            _ => { assert s.spaces[0].at == ids[3] && s.spaces[0].beside == ids[1] && s.focused() == ids[1] }
+        }
+        assert s.grid.on == (k < 3)
+        // On the "+" none is meant, but a split takes the nearest as ever.
+        let (bare, own) = gridded(4)
+        bare.grid.pick = 0
+        send(mut bare, msg.clone())
+        assert bare.tabs.len() == s.tabs.len() + (if k == 0 { 1 } else { 0 }) && bare.clip is .None && bare.pin_ids(1).len() == 4
+        assert bare.spaces[0].beside == (if k == 3 { own[2] } else { 0 }) && bare.grid.on == (k < 3)
+        // Without all tabs it is the one on show, wherever the ring was.
+        let (none, those) = gridded(4)
+        none.grid.pick = those[1]
+        none.grid.on = false
+        send(mut none, msg)
+        assert none.find(those[1]) is .Some(at) && !none.tabs[at].pinned && (k != 0 || none.find(those[3]) is .None)
+    }
+}
+
+test "closing three times in a row closes three beside each other" {
+    let (s, ids) = gridded(6)
+    s.grid.pick = ids[1]
+    for _i in 0..3u64 { send(mut s, .CloseThis) }
+    assert s.row_ids(1) == [ids[0], ids[4], ids[5]] && s.grid.pick == ids[4] && s.focused() == ids[5] && s.grid.on
+}
+
+test "a split under all tabs can be seen, also when it ends" {
+    // With the ring on a page that is on show it ends the split, by key or by menu.
+    for m in [Msg.Split { id: 0 }, Msg.Unsplit] {
+        let (s, ids) = gridded(4)
+        send(mut s, .GridShut)
+        send(mut s, .Split { id: ids[1] })
+        send(mut s, .Grid)
+        assert s.grid.pick == ids[1]
+        send(mut s, m.clone())
+        assert !s.grid.on && s.spaces[0].beside == 0 && s.focused() == ids[3]
+    }
+    // On another it changes places with the one beside.
+    let (s, ids) = gridded(4)
+    send(mut s, .Split { id: ids[1] })
+    send(mut s, .Grid)
+    s.grid.pick = ids[0]
+    send(mut s, .Split { id: 0 })
+    assert !s.grid.on && s.spaces[0].at == ids[3] && s.spaces[0].beside == ids[0]
+}
+
+test "what is on show has a tile, also when its page is gone" {
+    // In the space on show and in another one, alone and beside a page.
+    for k in 0..4u64 {
+        let (s, ids) = gridded(2)
+        send(mut s, .GridShut)
+        let pin = s.pin_ids(1)[1]
+        if k >= 2 { send(mut s, .Split { id: pin }) } else { send(mut s, .Pick { id: pin }) }
+        let i = s.find(pin) ?? 0
+        s.tabs[i].live = false
+        s.tabs[i].loading = false
+        s.tabs[i].error = "This page crashed"
+        if k % 2 == 1 { send(mut s, .ToSpace { at: 1 }) }
+        s.settle()
+        s.tabs[i].live = false
+        assert s.tiles(1) == [pin, ids[0], ids[1]] && s.count(1) == 3
+        send(mut s, .Grid)
+        s.settle()
+        assert s.grid.pick == (if k % 2 == 1 { 0 } else { pin })
+        // It takes the ring as any other.
+        if k == 2 { s.grid.pick = ids[0]; send(mut s, .Close { id: ids[0] }); send(mut s, .Close { id: ids[1] }); assert s.grid.pick == pin }
+    }
+}
+
+test "arrows go from tile to tile" {
+    let (s, ids) = gridded(5)
+    assert s.lay().cols == 3
+    let at = [ids[0], ids[1], ids[2], ids[3], ids[4], 0]
+    for x in [(0u64, 1i64, 0i64, 1u64), (1, 0, 1, 4), (2, 1, 0, 3), (3, -1, 0, 2), (4, 0, 1, 4), (4, 1, 0, 5), (5, 1, 0, 5), (0, -1, 0, 0), (1, 0, -1, 1), (5, 0, -1, 2), (2, 0, 1, 5)] {
+        s.grid.pick = at[x.0]
+        send(mut s, .GridStep { dx: x.1, dy: x.2 })
+        assert "${x.0}: ${s.grid.pick}" == "${x.0}: ${at[x.3]}"
+    }
+    // The row below is shorter.
+    let (few, own) = gridded(4)
+    few.grid.pick = own[2]
+    send(mut few, .GridStep { dx: 0, dy: 1 })
+    assert few.lay().cols == 3 && few.grid.pick == 0
+}
+
+test "Enter goes to the picked one, on the + to the bar" {
+    let (s, ids) = gridded(3)
+    s.grid.pick = ids[0]
+    send(mut s, .GridGo)
+    assert !s.grid.on && s.focused() == ids[0]
+    send(mut s, .Grid)
+    s.grid.pick = 0
+    send(mut s, .GridGo)
+    assert s.grid.on && s.bar.open && s.bar.edit == 0
+    send(mut s, .BarShut)
+    assert s.grid.on
+}
+
+test "with sixty tabs it opens where the one on show is, and the wheel stops at the ends" {
+    let (s, ids) = with_tabs(60)
+    s.win = ui.WindowInfo { w: 1200.0, h: 800.0 }
+    send(mut s, .Pick { id: ids[49] })
+    send(mut s, .Grid)
+    assert s.grid.top > 0.0 && picked_in_view(s)
+    send(mut s, .GridRoll { dy: 100000.0, how: .Finger })
+    assert s.grid.top == s.grid_most() && s.grid_most() > 0.0
+    send(mut s, .GridRoll { dy: -100000.0, how: .Wheel })
+    assert s.grid.top == 0.0
+    // Moving the ring brings it back into view.
+    send(mut s, .GridStep { dx: 1, dy: 0 })
+    assert s.grid.pick == ids[50] && picked_in_view(s)
+    for _i in 0..20u64 { send(mut s, .GridStep { dx: 0, dy: 1 }) }
+    assert picked_in_view(s) && s.grid.top == s.grid_most()
+    for _i in 0..20u64 { send(mut s, .GridStep { dx: 0, dy: -1 }) }
+    assert s.grid.top == 0.0
+}
+
+test "the ring is always on something" {
+    let (s, ids) = gridded(5)
+    s.grid.pick = ids[1]
+    send(mut s, .Close { id: ids[1] })
+    assert s.grid.pick == ids[2]
+    s.close(ids[2])
+    s.settle()
+    assert s.grid.pick == ids[3]
+    // A pin that stops by itself is asleep.
+    let pin = s.pin_ids(1)[0]
+    s.wake(pin)
+    s.grid.pick = pin
+    s.tabs[s.find(pin) ?? 0].live = false
+    s.settle()
+    assert s.grid.pick == s.focused()
+    for id in ids { s.close(id) }
+    s.settle()
+    assert s.grid.on && s.grid.pick == 0 && s.grid.top == 0.0
+    send(mut s, .GridStep { dx: 1, dy: 1 })
+    send(mut s, .GridGo)
+    assert s.bar.open
+    // Many of them go while it is scrolled to the end.
+    let (many, _own) = gridded(60)
+    let left = many.row_ids(1)
+    send(mut many, .GridRoll { dy: 100000.0, how: .Finger })
+    for i in 2..60u64 { many.close(left[i]) }
+    many.settle()
+    assert many.grid.top == 0.0 && many.grid_most() == 0.0
+}
+
+test "the place someone has rolled to stays when the area changes" {
+    for side in [true, false] {
+        let (s, ids) = gridded(60)
+        s.grid.pick = ids[0]
+        send(mut s, .GridRoll { dy: -100000.0, how: .Finger })
+        send(mut s, .GridRoll { dy: 700.0, how: .Finger })
+        let top = s.grid.top
+        assert top == 700.0 && !picked_in_view(s)
+        send(mut s, if side { .Side } else { .Win { info: ui.WindowInfo { w: 1190.0, h: 780.0 } } })
+        assert s.grid.top == std.f32.min(top, s.grid_most()) && !picked_in_view(s)
+        // Not beyond the end.
+        send(mut s, .GridRoll { dy: 100000.0, how: .Finger })
+        send(mut s, .Win { info: ui.WindowInfo { w: 1900.0, h: 1200.0 } })
+        assert s.grid.top == s.grid_most()
+    }
+    // One of which a part was in view comes into view.
+    let (s, ids) = gridded(60)
+    s.grid.pick = ids[0]
+    send(mut s, .GridRoll { dy: -100000.0, how: .Finger })
+    send(mut s, .GridRoll { dy: s.lay().cell(0).bottom() - 5.0, how: .Finger })
+    assert !picked_in_view(s)
+    send(mut s, .Win { info: ui.WindowInfo { w: 1190.0, h: 780.0 } })
+    assert picked_in_view(s)
+}
+
+test "each space has its own tiles" {
+    let (s, ids) = gridded(3)
+    send(mut s, .ToSpace { at: 1 })
+    assert s.grid.pick == 0
+    send(mut s, .GridStep { dx: 1, dy: 0 })
+    assert s.grid.pick == 0
+    send(mut s, .ToSpace { at: 0 })
+    assert s.grid.pick == ids[2]
+}
+
+test "the page is left alone" {
+    let (s, ids) = with_tabs(1)
+    let id = ids[0]
+    s.now = 5_000_000_000
+    s.tabs[0].touched = s.now
+    s.over = id
+    s.held = 1
+    s.tip = "A link"
+    s.hint = id
+    s.said = Said { open: true, tab: id, text: "Fill in this field" }
+    s.choice = Choice { open: true, tab: id, id: 3 }
+    s.menu = .Some(Menu { x: 9.0, y: 9.0, tab: id, page: true })
+    let i = s.find(id) ?? 0
+    s.tabs[i].link = "https://b.com/"
+    assert s.link_up()
+    send(mut s, .Grid)
+    assert told(s, id, "leave") is .Some(_) && told(s, id, "up") is .Some(c) && c.buttons == 0
+    assert told(s, id, "pick") is .Some(c) && c.at == -1
+    assert s.over == 0 && s.held == 0 && s.tip == "" && !s.link_up() && !s.choice.open && !s.said.open && s.hint == 0 && s.menu is .None
+    // What the page still had to say doesn't come.
+    s.said = Said { open: true, tab: id, text: "Fill in this field" }
+    s.settle()
+    assert !s.said.open
+}
+
+test "a space that is left for a tab of another keeps its tiles where they were" {
+    let (s, _ids) = gridded(60)
+    let there = s.add_tab("https://work.com/", "", s.spaces[1].id, false)
+    send(mut s, .GridStep { dx: -1, dy: 0 })
+    let (top, pick) = (s.grid.top, s.grid.pick)
+    assert top > 0.0
+    send(mut s, .Pick { id: there })
+    assert s.space == 1 && s.spaces[0].tiles_top == top && s.spaces[0].tiles_pick == pick
+}
+
+test "when the picked tab closes, the ring goes where it can be seen" {
+    let (s, ids) = gridded(60)
+    s.grid.pick = ids[0]
+    send(mut s, .GridRoll { dy: 100000.0, how: .Finger })
+    assert !picked_in_view(s)
+    send(mut s, .Close { id: ids[0] })
+    assert s.grid.pick == ids[1] && picked_in_view(s)
+    // And when a pin stops by itself.
+    let pin = s.pin_ids(1)[0]
+    s.wake(pin)
+    s.grid.pick = pin
+    s.grid.top = 0.0
+    s.tabs[s.find(pin) ?? 0].live = false
+    s.settle()
+    assert s.grid.pick == s.focused() && picked_in_view(s)
 }

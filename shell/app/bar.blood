@@ -48,10 +48,11 @@ fn search_url(query: str) -> str {
 
 priv struct ActWord { act: Act, words: str }
 
-priv const ACTS: [(Act, str); 9] = [
+priv const ACTS: [(Act, str); 10] = [
     (.Split, "Split view"), (.Theme, "Switch between light and dark"), (.Space, "New space")
     (.CopyUrl, "Copy page address"), (.Pin, "Pin or unpin this tab"), (.Reload, "Reload page")
     (.CloseTab, "Close tab"), (.Reopen, "Reopen closed tab"), (.Sidebar, "Show or hide the sidebar")
+    (.Tabs, "Show all tabs")
 ]
 
 fn act_words(a: Act) -> str {
@@ -59,10 +60,10 @@ fn act_words(a: Act) -> str {
     ""
 }
 
-fn act_msg(a: Act) -> Msg {
+fn St.act_msg(s: St, a: Act) -> Msg {
     match a {
         .Split => .Split { id: 0 }, .Theme => .Theme, .Space => .NewSpace, .CopyUrl => .CopyUrl, .Pin => .PinThis, .Reload => .Reload
-        .CloseTab => .CloseThis, .Reopen => .Reopen, .Sidebar => .Side
+        .CloseTab => .CloseThis, .Reopen => .Reopen, .Sidebar => if s.peek { .Stay } else { .Side }, .Tabs => .Grid
     }
 }
 
@@ -148,7 +149,7 @@ fn bar_go(mut s: St, mut cmds: ui.Cmds<Msg>) {
         .Go { url } | .Past { url, .. } => bar_visit(mut s, url, edit)
         .Ask { query } => bar_visit(mut s, search_url(query), edit)
         .Open { id } => s.show(id)
-        .Act { act } => cmds.send(act_msg(act))
+        .Act { act } => cmds.send(s.act_msg(act))
     }
     s.bar.hits = hits
     to_page(s, mut cmds)
@@ -158,6 +159,7 @@ fn bar_go(mut s: St, mut cmds: ui.Cmds<Msg>) {
 priv fn bar_visit(mut s: St, url: str, edit: u64) {
     let .Some(i) = s.find(edit) else { s.open_url(url, false); return }
     let id = edit
+    s.grid.on = false
     if host_of(url) != host_of(s.tabs[i].url) { s.tabs[i].title = ""; s.leave_site(i) }
     if s.toast == UNSAVED { s.toast = "" }
     s.tabs[i].url = url.clone()

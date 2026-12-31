@@ -1,0 +1,224 @@
+/// The pill: what the sidebar has at hand, in a capsule above the page while the sidebar is hidden.
+namespace lood
+
+const PILL_H: f32 = 28.0
+priv const HOST_W: f32 = 168.0
+priv const HOST_MIN: f32 = 120.0
+/// How wide the pill is without pins and host.
+priv const BARE_W: f32 = 214.0
+priv const PIN_STEP: f32 = 28.0
+/// Before the first pin and after the last.
+priv const PIN_AIR: f32 = 10.0
+
+fn pill_x(mac: bool) -> f32 { if mac { LIGHTS_W + PAD } else { PAD } }
+fn pill_y(mac: bool) -> f32 { if mac { 2.0 } else { 6.0 } }
+
+/// The sidebar on its way into the pill: 0 beside the page, 1 folded. `p` moves what stands in it, `cap` the capsule
+/// itself. `out`: whether it is to be folded. `now`: nothing flies, everything is there at once.
+@derive(Copy)
+pub struct Fold { p: f32 = 0.0, cap: f32 = 0.0, out: bool, now: bool }
+
+/// `k`: how far the sidebar looks in. One that looks in over the pill and then stays doesn't come out of the pill: the
+/// pill waits until it can't be seen under it, and is gone.
+fn folds(s: St, mut v: ui.View<Msg>, k: f32) -> Fold {
+    let f = Fold { out: !s.side_on || s.docks && k < 0.5, now: k >= 0.5 }
+    Fold { p: f.spring(mut v, "fold", FOLD), cap: f.spring(mut v, "cap", CAP), ..f }
+}
+
+fn Fold.spring(f: Fold, mut v: ui.View<Msg>, name: str, t: motion.Token) -> f32 {
+    v.spring(name, if f.out { 100.0 } else { 0.0 }, if f.now { AT_ONCE } else { t }) / 100.0
+}
+
+/// Whether what flies is the pill's to draw: from the moment the sidebar folds until the last thing is back in it.
+fn Fold.flies(f: Fold, all: Vec<Shelf>) -> bool {
+    if f.out || f.p != 0.0 || f.cap != 0.0 { return true }
+    for h in all { for q in h.seats { if q.over != 0.0 || q.up != 0.0 { return true } } }
+    false
+}
+
+/// How far what stays in the sidebar can be seen.
+fn left_of(p: f32) -> f32 { 1.0 - smooth(0.0, 0.42, p) }
+
+/// How much room `n` pins take with what is around them.
+fn pins_wide(n: u64) -> f32 { if n == 0 { 0.0 } else { PIN_AIR + PIN_STEP * n.to_f32() } }
+
+/// How many of `n` pins find room in a window `w` wide, once the host has given what it can.
+fn pins_shown(n: u64, w: f32, mac: bool) -> u64 {
+    let room = w - PAD - pill_x(mac) - BARE_W - HOST_MIN - PIN_AIR
+    std.num.min<u64>(n, std.f32.floor(std.f32.max(room, 0.0) / PIN_STEP).to_u64())
+}
+
+/// Where everything in the pill is, in the window. `marks`: the lines between the groups.
+pub struct Pill { body: ui.Rect, side: ui.Rect, back: ui.Rect, again: ui.Rect, face: ui.Rect, host: ui.Rect, plus: ui.Rect, count: ui.Rect, marks: [f32; 3] }
+
+/// `group`: how wide the pins are, which is somewhere between two numbers of them while that changes.
+fn pill_at(w: f32, group: f32, mac: bool) -> Pill {
+    let (x, y) = (pill_x(mac), pill_y(mac))
+    let host = std.f32.clamp(w - PAD - x - BARE_W - group, HOST_MIN, HOST_W)
+    let b = x + 93.0 + group
+    let end = b + host
+    let knob = ui.Rect.new(x, y + 2.0, 26.0, 24.0)
+    Pill {
+        body: ui.Rect.new(x, y, BARE_W + group + host, PILL_H)
+        side: knob.offset(5.0, 0.0), back: knob.offset(33.0, 0.0), again: knob.offset(61.0, 0.0)
+        face: ui.Rect.new(b + 4.0, y + 2.0, 29.0 + host, 24.0), host: ui.Rect.new(b + 29.0, y, host, PILL_H)
+        plus: ui.Rect.new(end + 43.0, y + 2.0, 26.0, 24.0), count: ui.Rect.new(end + 73.0, y + 3.0, COUNT_W, COUNT_H)
+        marks: [x + 93.0, b, end + 37.0]
+    }
+}
+
+fn Pill.pin(p: Pill, k: u64) -> ui.Rect { p.side.offset(94.0 + PIN_STEP * k.to_f32(), 0.0) }
+
+/// How many tabs of a space are open: its rows, and the pins that are awake or on show.
+fn St.count(s: St, space: u64) -> u64 { s.tiles(space).len() }
+
+/// Whether a tab asks something that is not on show and has no place of its own in the pill.
+fn St.calls(s: St, space: u64) -> bool {
+    let pins = s.pin_ids(space)
+    let ids = s.row_ids(space)
+    for k in pins_shown(pins.len(), s.win.w, on_mac())..pins.len() { ids.push(pins[k]) }
+    for id in ids { if s.asking(id) && !s.on_show(id) { return true } }
+    false
+}
+
+/// Everything in the pill, wherever it is on its way there from the sidebar. `over`: how far in the sidebar is
+/// that looks in, which has all of this itself.
+fn pill(s: St, mut v: ui.View<Msg>, pal: Pal, all: Vec<Shelf>, tides: [Wash; 2], f: Fold, over: f32) {
+    let a = 1.0 - smooth(0.0, 0.5, over)
+    if a <= 0.004 { return }
+    let group = v.spring("pins", pins_wide(pins_shown(s.pin_ids(s.here()).len(), s.win.w, on_mac())), GLIDE)
+    let to = pill_at(s.win.w, group, on_mac())
+    // While one space takes the place of another, "+" and the counter stay between the two, and the shelves have their own.
+    let (low, still) = (0.0f32, 0.0f32)
+    for h in all { low += h.low * (1.0 - h.off.abs()); still = std.f32.max(still, h.still()) }
+    let from = nest(s.side_w, low, on_mac())
+    let p = f.p
+    let lone = v.style(ui.Style { opacity: mix(still, 1.0, p) })
+    let landed = smooth(0.7, 1.0, p)
+    v.stack("pill", ui.Box { h: .Fill, style: v.style(ui.Style { opacity: ui.clamp01(a) }) }) { mut v =>
+        capsule(mut v, pal, tides, blend(from.address, to.body, f.cap), f.cap)
+        for h in all { pill_rows(s, mut v, pal, to.count, h) }
+        let grips = Nest {
+            side: blend(from.side, to.side, p), back: blend(from.back, to.back, p), ahead: blend(from.ahead, to.again, p), again: blend(from.again, to.again, p)
+            address: blend(from.address, to.face, p), plus: blend(from.plus, to.plus, p), count: blend(from.count, to.count, p)
+        }
+        tools(s, mut v, pal, grips, p, over)
+        for h in all { pill_pins(s, mut v, pal, to, h, group) }
+        placed(mut v, "face", grips.address) { mut v => address(s, mut v, pal, p) }
+        placed(mut v, "plus", grips.plus) { mut v =>
+            v.stack("lone", ui.Box { h: .Fill, style: lone }) { mut v => tool_in(mut v, "New tab", .Plus, 8.0, ICON, pal, pal.soft, .BarOpen { edit: false }) }
+        }
+        placed(mut v, "count", grips.count) { mut v =>
+            v.stack("lone", ui.Box { h: .Fill, style: lone }) { mut v =>
+                // It swells as the icons fall into it.
+                let u = smooth(0.5, 1.0, p)
+                counter(s, mut v, pal, s.here(), p, 1.0, 1.0 + 0.48 * u * (1.0 - u))
+                if s.calls(s.here()) && landed > 0.004 {
+                    v.row("note", ui.Box { justify: .End, style: v.style(ui.Style { opacity: landed }) }) { mut v => v.decorative(); ask_dot(mut v, pal) }
+                }
+            }
+        }
+        for k in 0..3u64 {
+            // The second one is there only with pins.
+            let seen = landed * (if k == 1 { ui.clamp01(group / pins_wide(1)) } else { 1.0 })
+            let ink = v.style(ui.Style { bg: .Some(pal.soft.with_alpha(0.25 * seen)) })
+            v.col_at("mark", k, stand(ui.Rect.new(to.marks[k], to.body.y + 7.0, 1.0, 14.0))) { mut v =>
+                v.decorative()
+                v.rect("at", ui.Box { w: fixed(1.0), h: fixed(14.0), style: ink })
+            }
+        }
+    }
+}
+
+/// The address becomes the pill's body. In the air it has a ground of its own, or the page would show through it.
+priv fn capsule(mut v: ui.View<Msg>, pal: Pal, tides: [Wash; 2], r: ui.Rect, c: f32) {
+    let radius = mix(10.0, PILL_H * 0.5, ui.clamp01(c))
+    let air = smooth(0.0, 0.16, c) * (1.0 - smooth(0.84, 1.0, c))
+    placed(mut v, "body", r) { mut v =>
+        // As dense as 0.94 is to the eye: light adds up here, and a white page would shine through that.
+        let dense = 1.0 - std.f32.pow(1.0 - 0.94 * air, 2.2)
+        let ground = v.style(ui.Style { radius, bg: .Some(pal.top.with_alpha(dense)), shadow_blur: 26.0, shadow_dy: 8.0, shadow_alpha: 0.42 * air })
+        v.rect("ground", ui.Box { h: .Fill, style: ground })
+        let cap = v.style(ui.Style { radius, clip_children: true, bg: .Some(pal.well) })
+        v.stack("cap", ui.Box { h: .Fill, style: cap }) { mut v => tide_in(mut v, pal, tides, r.w) }
+    }
+}
+
+/// From `a` to `b`, the size and the way up by `up`, the way across by `over`.
+priv fn flight(a: ui.Rect, b: ui.Rect, over: f32, up: f32) -> ui.Rect {
+    let (w, h) = (mix(a.w, b.w, up), mix(a.h, b.h, up))
+    ui.Rect.new(mix(a.x + a.w * 0.5, b.x + b.w * 0.5, over) - w * 0.5, mix(a.y + a.h * 0.5, b.y + b.h * 0.5, up) - h * 0.5, w, h)
+}
+
+/// The icons of the rows that can be seen, on their way into the counter at `to`.
+priv fn pill_rows(s: St, mut v: ui.View<Msg>, pal: Pal, to: ui.Rect, h: Shelf) {
+    for q in h.seats {
+        let .Some(i) = s.find(q.id) else { continue }
+        let t = s.tabs[i]
+        let x = ui.clamp01(q.over)
+        let a = h.still() * q.goes * q.come * (1.0 - q.air) * (1.0 - smooth(0.9, 1.0, x))
+        if t.pinned || a <= 0.004 { continue }
+        let r = flight(icon_in(h.spot(q, s.side_w), q.tile).offset(h.off * s.side_w, shelf_y()), ui.Rect.new(to.x + (to.w - ICON) * 0.5, to.y + (to.h - ICON) * 0.5, ICON, ICON),
+            std.f32.pow(x, 1.7), 1.0 - std.f32.pow(1.0 - x, 1.5))
+        v.col_at("row", t.id, ui.Box { style: v.style(ui.Style { opacity: ui.clamp01(a) }), ..stand(r) }) { mut v =>
+            v.decorative()
+            v.stack("at", ui.Box { w: fixed(r.w), h: fixed(r.h), style: v.style(ui.Style { scale: mix(1.0, 0.6, x) }) }) { mut v => badge(mut v, "b", t, r.w, pal) }
+        }
+    }
+}
+
+/// The pins of one space, from tile to icon. In the pill they pass to the side as the shelf does.
+priv fn pill_pins(s: St, mut v: ui.View<Msg>, pal: Pal, p: Pill, h: Shelf, group: f32) {
+    let ids = s.pin_ids(s.spaces[h.at].id)
+    // One that is unpinned fades. Not when they all go: back into the sidebar, away under one that looks in, or aside with
+    // their space.
+    let fades = !s.side_on && !s.peek && h.off == 0.0
+    for k in 0..pins_shown(ids.len(), s.win.w, on_mac()) {
+        let .Some(i) = s.find(ids[k]) else { continue }
+        let .Some(n) = h.seats.find_index({ q => q.id == ids[k] }) else { continue }
+        let t = s.tabs[i]
+        let q = h.seats[n]
+        let up = ui.clamp01(q.up)
+        let x = v.spring("pin-${t.id}", PIN_STEP * k.to_f32(), PILL)
+        // One that has lost its room is gone before the line and the address come over it. It stays in the tree unseen: what
+        // leaves that fades out where it was.
+        let a = std.f32.min(h.still(), 1.0 - (pins_wide(1) + x - group) / 16.0) * (1.0 - q.air * (1.0 - up))
+        let spot = h.spot(q, s.side_w)
+        let r = flight(spot.offset(h.off * s.side_w, shelf_y()), p.pin(0).offset(x + h.off * 24.0, 0.0), q.over, q.up)
+        let st = v.style(ui.Style { opacity: ui.clamp01(a), fade_exit: fades })
+        v.col_at("pin", t.id, ui.Box { style: st, ..stand(r) }) { mut v =>
+            v.stack("at", ui.Box { w: fixed(r.w), h: fixed(r.h) }) { mut v =>
+                let lit = s.spaces[h.at].at == t.id || s.spaces[h.at].beside == t.id
+                let edge = if lit { 1.0 - up } else { 0.0 }
+                let hit = v.style(ui.Style {
+                    bg: .Some(if lit { pal.lit } else { pal.well.scale_alpha(1.0 - up) }), border_w: 1.5 * edge, border: .Some(pal.accent.with_alpha(0.75 * edge))
+                    ..bare_button(mix(11.0, 8.0, up), if lit { pal.lit } else { pal.hover }, pal.lit)
+                })
+                v.button_box("hit", t.name(), .Fill, .Fill, hit, .Pick { id: t.id })
+                v.row("face", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.decorative(); badge(mut v, "b", t, mix(icon_in(spot, q.tile).w, ICON, up), pal) }
+                if t.ask.open && !s.on_show(t.id) { v.row("note", ui.Box { justify: .End, pad: ui.Insets.all(7.0 * (1.0 - up)) }) { mut v => v.decorative(); ask_dot(mut v, pal) } }
+            }
+            tab_presses(s, mut v, t)
+        }
+    }
+}
+
+/// How many tabs are open, and the way to all of them. `lit`: 1 as in the pill, 0 where it keeps quiet. `a`: how far it can
+/// be seen.
+fn counter(s: St, mut v: ui.View<Msg>, pal: Pal, space: u64, lit: f32, a: f32 = 1.0, scale: f32 = 1.0) {
+    v.stack("count", ui.Box { w: fixed(COUNT_W), h: fixed(COUNT_H), style: v.style(ui.Style { opacity: ui.clamp01(a), scale }) }) { mut v =>
+        let n = s.count(space)
+        let touched = ui.Color.mix_srgb(pal.lit, pal.ink, 0.10)
+        let st = v.style(ui.Style {
+            font: font(0.0, 0), corners: .Capsule, pad: ui.Insets.zero()
+            bg: .Some(pal.lit.with_alpha(pal.lit.a * lit)), hover_bg: .Some(ui.Color.mix_srgb(pal.hover, touched, lit)), pressed_bg: .Some(touched)
+        })
+        v.button_box("hit", if n == 1 { "1 tab" } else { "$n tabs" }, .Fill, .Fill, st, .Grid)
+        v.row("face", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 5.0 }) { mut v =>
+            v.decorative()
+            let ink = ui.Color.mix_srgb(pal.faint, pal.ink, lit)
+            icon(mut v, "i", .Tabs, 13.0, ink)
+            word(mut v, "n", "$n", 12.0, FACE_SEMI, ink)
+        }
+    }
+}

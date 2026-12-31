@@ -1,0 +1,85 @@
+--- a/ui/linux/shaders.wgsl.inc
++++ b/ui/linux/shaders.wgsl.inc
+@@ -788,6 +788,10 @@
+ }
+ 
+ // The texture holds straight-alpha sRGB texels the sampler reads back linear: premultiply, then tint.
++// There are no smaller versions of it: drawn smaller than it is, up to 4 by 4 samples are averaged
++// over the patch of it that one pixel covers. At its own size or larger it is the one sample.
++// The mean is of the colours about as sRGB has them, by square roots: in linear light dark text
++// on a light page would lose its weight.
+ @fragment
+ fn image_fs(in: ImageVOut) -> @location(0) vec4<f32> {
+     let m = images[in.iid];
+@@ -801,8 +805,26 @@
+     } else if (clipped(m.clip, pt)) {
+         discard;
+     }
+-    let c = textureSampleLevel(image_tex, image_samp, in.uv, 0.0);
+-    let out_col = vec4<f32>(c.rgb * c.a, c.a) * f16x4(m.tint) * clip_cov;
++    let px_uv = (m.uv.zw - m.uv.xy) / (m.rect.zw * u.scale);
++    let t = abs(px_uv) * vec2<f32>(textureDimensions(image_tex));
++    let n = vec2<u32>(clamp(ceil(t - 0.05), vec2<f32>(1.0), vec2<f32>(4.0)));
++    var pm: vec4<f32>;
++    if (n.x * n.y == 1u) {
++        let c = textureSampleLevel(image_tex, image_samp, in.uv, 0.0);
++        pm = vec4<f32>(c.rgb * c.a, c.a);
++    } else {
++        var sum = vec4<f32>(0.0);
++        for (var y = 0u; y < n.y; y++) {
++            for (var x = 0u; x < n.x; x++) {
++                let off = (vec2<f32>(vec2<u32>(x, y)) + 0.5) / vec2<f32>(n) - 0.5;
++                let c = textureSampleLevel(image_tex, image_samp, in.uv + off * px_uv, 0.0);
++                sum += vec4<f32>(sqrt(c.rgb) * c.a, c.a);
++            }
++        }
++        let mean = sum.rgb / max(sum.a, 1e-4);
++        pm = vec4<f32>(mean * mean, 1.0) * (sum.a / f32(n.x * n.y));
++    }
++    let out_col = pm * f16x4(m.tint) * clip_cov;
+     if (out_col.a <= 0.0005) { discard; }
+     return out_col;
+ }
+--- a/ui/mac/shaders.metal.inc
++++ b/ui/mac/shaders.metal.inc
+@@ -944,6 +944,10 @@
+ 
+ // The texture holds sRGB texels the sampler reads back linear, straight alpha unless bit 0 of
+ // `texels` says an external texture's are premultiplied already: premultiply, then tint.
++// There are no smaller versions of it: drawn smaller than it is, up to 4 by 4 samples are averaged
++// over the patch of it that one pixel covers. At its own size or larger it is the one sample.
++// The mean is of the colours about as sRGB has them, by square roots: in linear light dark text
++// on a light page would lose its weight.
+ fragment float4 image_fs(
+     ImageVOut in                   [[stage_in]],
+     device const ImageInst *images [[buffer(0)]],
+@@ -965,8 +969,27 @@
+         discard_fragment();
+     }
+     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+-    float4 c = tex.sample(s, in.uv);
+-    float4 pm = (texels & 1u) != 0u ? c : float4(c.rgb * c.a, c.a);
++    float2 px_uv = (m.uv.zw - m.uv.xy) / (m.rect.zw * u.scale);
++    float2 t = abs(px_uv) * float2(tex.get_width(), tex.get_height());
++    uint2 n = uint2(clamp(ceil(t - 0.05f), float2(1.0f), float2(4.0f)));
++    bool is_pm = (texels & 1u) != 0u;
++    float4 pm;
++    if (n.x * n.y == 1u) {
++        float4 c = tex.sample(s, in.uv, level(0.0f));
++        pm = is_pm ? c : float4(c.rgb * c.a, c.a);
++    } else {
++        float4 sum = float4(0.0f);
++        for (uint y = 0u; y < n.y; y++) {
++            for (uint x = 0u; x < n.x; x++) {
++                float2 off = (float2(x, y) + 0.5f) / float2(n) - 0.5f;
++                float4 c = tex.sample(s, in.uv + off * px_uv, level(0.0f));
++                float3 rgb = is_pm ? c.rgb / max(c.a, 1e-4f) : c.rgb;
++                sum += float4(sqrt(rgb) * c.a, c.a);
++            }
++        }
++        float3 mean = sum.rgb / max(sum.a, 1e-4f);
++        pm = float4(mean * mean, 1.0f) * (sum.a / float(n.x * n.y));
++    }
+     float4 out_col = pm * float4(m.tint) * clip_cov;
+     if (out_col.a <= 0.0005f) discard_fragment();
+     return out_col;

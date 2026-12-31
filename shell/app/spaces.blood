@@ -19,6 +19,7 @@ fn new_space(mut s: St, mut cmds: ui.Cmds<Msg>) {
     // Its name is there to be written over.
     let n = s.spaces.len()
     if n >= SPACE_NAMES.len() { s.say("That is all the spaces there is room for", mut cmds); return }
+    s.grid.on = false
     let name = SPACE_NAMES[n].clone()
     for x in SPACE_NAMES { if s.spaces.find_index({ p => p.name == x }) is .None { name = x.clone(); break } }
     let hue = HUES[n]
