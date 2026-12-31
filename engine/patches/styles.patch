@@ -189,6 +189,15 @@
      /// Styles of others that don't show, made because someone asked, until the next change.
      pub asked_for: Map<(u32, Pseudo), u32> = Map.new()
      /// By node: what its style was made from, to keep it when a walk finds the same again.
+@@ -461,6 +469,8 @@
+     pub hits_of: Map<u32, Vec<Hit>> = Map.new()
+     /// See Engine.explain.
+     pub tally: [u64;5] = [0;5]
++    /// For tests: how many rules of the index elements were compared with.
++    pub tested: u64 = 0
+     pub base_prints: Map<u32, Still> = Map.new()
+     /// Styles that children can't tell from an older one, and that one.
+     pub family: Map<u32, u32> = Map.new()
 --- a/css/cssom.blood
 +++ b/css/cssom.blood
 @@ -274,7 +274,18 @@
@@ -233,7 +242,19 @@
  }
  // Keep filters out of the hit list: it is sorted and copied for sharing.
  @derive(Copy, Eq)
-@@ -236,13 +242,8 @@
+@@ -122,7 +128,10 @@
+ @derive(Copy, Eq)
+ priv struct Hit { encapsulation: u8 = LOCAL_TREE, r: RuleKey, spec: u32, pseudo: Pseudo, distance: u32 = std.u32.MAX }
+ @derive(Copy)
+-priv struct Ref { projected: bool = false, subject: u64, bloom: Needs, hit: Hit, direct: bool, root_only: bool, host: bool, state: u32 }
++priv struct Ref { projected: bool = false, subject: u64, bloom: Needs, hit: Hit, direct: bool, root_only: bool, host: bool, state: u32,
++    /// Which class of the subject it is filed under, where the index goes by class.
++    filed: u32 = 0
++}
+ 
+ /// The sheet that holds the rules of sheet `i`: itself, unless another tree adopted the same one before.
+ priv fn holder(sheets: Vec<Sheet>, i: u32, author_start: u32) -> u32 {
+@@ -236,13 +245,8 @@
  
  /// Give back what an engine that is never used again holds.
  pub fn Engine.release(mut e: Engine) {
@@ -249,7 +270,7 @@
  }
  
  /// Whether the engine is in a state where newly appended rules can be indexed
-@@ -268,6 +269,9 @@
+@@ -268,6 +272,9 @@
      let queries: Map<str, bool> = Map.new()
      let features: Map<str, bool> = Map.new()
      let base_rule_idx = e.sheets[sheet_idx].rules.len().to_u32()
@@ -259,7 +280,7 @@
      let k: u32 = 0
      for rule in move new_rules {
          let active = true
-@@ -277,12 +281,13 @@
+@@ -277,12 +284,13 @@
          }
          let rule_idx = base_rule_idx + k
          if active {
@@ -274,7 +295,28 @@
      for at in move new_at_rules {
          e.sheets[sheet_idx].at_rules.push(move at)
      }
-@@ -365,7 +370,7 @@
+@@ -349,6 +357,20 @@
+     slots[i].push(r)
+ }
+ 
++/// Which class of `c` the fewest rules are filed under so far, the first of several. An element that matches has
++/// them all, so any would do, but a class that is in every rule of a sheet would have each of its elements
++/// compared with the whole sheet.
++priv fn rarest_class(index:Index, c:Compound, quirks:bool) -> u64 {
++    if c.classes.len() < 2 { return 0 }
++    let best:u64 = 0
++    let fewest = std.u64.MAX
++    for i in 0..c.classes.len() {
++        let there:u64 = if selector_bucket(index.classes,c.classes[i],quirks) is .Some(rs) { rs.len() } else { 0 }
++        if there < fewest { best = i; fewest = there }
++    }
++    best
++}
++
+ /// How far a change of what `sel` looks at can be seen.
+ priv fn reach_of(mut e:Engine, sel:Selector) {
+     if !sel.contextual && sel.inline_deps & 2 == 0 { return }
+@@ -365,7 +387,7 @@
  
  /// Index one active rule into `e.index` and record all of its invalidation dependencies.
  /// Shared by `reindex` and `Engine.append_rules` so both paths stay identical.
@@ -283,13 +325,14 @@
      // The root of a scope is an ancestor or the element itself, like any other prefix.
      for scope in rule.scopes {
          for sel in scope.start.items { scope_reach(mut e, sel, rule.selectors) }
-@@ -409,9 +414,15 @@
+@@ -409,10 +431,20 @@
              direct: !conditional && bucket_match(sel, c), bloom: required(sel, false), subject: subject_mask(c) }
          if crosses(c, kw.SLOTTED) || crosses(c, kw.PART) {
              r.projected = true
 -            r.bloom = Needs {}; r.subject = 0
 -            e.index.other.push(r)
 -        } else if c.id != "" { index_named(mut e.index.ids, if e.quirks { to_lower(c.id) } else { c.id.clone() }, r) }
+-        else if !c.classes.is_empty() { index_named(mut e.index.classes, if e.quirks { to_lower(c.classes[0]) } else { c.classes[0].clone() }, r) }
 +            r.bloom = Needs {}; r.subject = slotted_mask(c)
 +            if crosses(c, kw.SLOTTED) { e.trees.slotted = true; e.index.slotted.push(r) } else { e.trees.parts = true; e.index.parts.push(r) }
 +            continue
@@ -299,10 +342,15 @@
 +            if host { continue }
 +        }
 +        if c.id != "" { index_named(mut e.index.ids, if e.quirks { to_lower(c.id) } else { c.id.clone() }, r) }
-         else if !c.classes.is_empty() { index_named(mut e.index.classes, if e.quirks { to_lower(c.classes[0]) } else { c.classes[0].clone() }, r) }
++        else if !c.classes.is_empty() {
++            let at = rarest_class(e.index, c, e.quirks)
++            r.filed = at.to_u32()
++            index_named(mut e.index.classes, if e.quirks { to_lower(c.classes[at]) } else { c.classes[at].clone() }, r)
++        }
          else if c.tag != "" {
              e.index.tags.push_entry(c.tag.clone(), r)
-@@ -426,6 +437,7 @@
+             if c.foreign_tag != "" { e.index.tags.push_entry(c.foreign_tag.clone(), r) }
+@@ -426,6 +458,7 @@
      let features:Map<str,bool> = Map.new()
      e.prepare_ua()
      e.index = empty_index()
@@ -310,7 +358,7 @@
      e.host_stamp = 0
      e.watches.clear()
      e.reads.clear()
-@@ -442,6 +454,10 @@
+@@ -442,6 +475,10 @@
      let layers = layer_ranks(e.sheets,e.author_start)
      let reg_ranks: Map<str,u32> = Map.new()
      let vars = !e.reader || reader_vars(e)
@@ -321,7 +369,7 @@
      for i in 0..e.sheets.len() {
          let origin: u8 = if i == 0 { 0 } else if i < e.author_start { 1 } else { 2 }
  
-@@ -474,6 +490,16 @@
+@@ -474,6 +511,16 @@
                  install_registration(mut e.registrations, move reg)
              }
          }
@@ -338,7 +386,7 @@
          // Distinct selectors can introduce identical declaration blocks
          // (common in generated utility CSS). Share their identity within
          // one sheet only, so URL bases and tree scopes cannot differ.
-@@ -502,8 +528,10 @@
+@@ -502,8 +549,10 @@
                      else { layers.get(layer_key(sh,i,e.author_start,rule.layer_name)) ?? std.u32.MAX }
                  previous = j
              }
@@ -350,7 +398,7 @@
      }
      for reg in e.script_regs { install_registration(mut e.registrations, reg.clone()) }
      e.last_media = e.media
-@@ -514,18 +542,20 @@
+@@ -514,18 +563,21 @@
      e.print_names.clear()
      for i in 0..e.sheets.len() { e.print_names.push(i) }
  }
@@ -359,6 +407,7 @@
      let root = d.at(n).parent == d.root
      let host = d.at(n).shadow.is_some()
      let flags = d.at(n).flags
++    budget.tested += refs.len()
      for i in 0..refs.len() {
 -        // Direct and projected entries have neither requirement. Reject
 +        // Direct entries have neither requirement, projected ones no path. Reject
@@ -373,15 +422,17 @@
          if candidate.direct {
              let sh = e.sheets[candidate.hit.r.sheet]
              if candidate.hit.r.origin == 0 || sh.tree == tree || (sh.tree.is_none() && tree == d.root) { hits.push(candidate.hit) }
-@@ -565,7 +595,7 @@
+@@ -565,8 +617,8 @@
              while element.is_some() && !(d.at(element).kind is .Element) { element = d.at(element).next }
              if element.is_some() { anchor = element }
          }
 -        let hit = if candidate.projected { projected(d, n, tree, sheet, sel, anchor, mut budget, mut encapsulation) }
+-            else { right_at(d, n, sel, sel.parts.len() - 1, anchor, 0, mut budget, ordinal,true) }
 +        let hit = if candidate.projected { projected(d, n, tree, sheet, sel, anchor, slot, hops, mut budget, mut encapsulation) }
-             else { right_at(d, n, sel, sel.parts.len() - 1, anchor, 0, mut budget, ordinal,true) }
++            else { right_at(d, n, sel, sel.parts.len() - 1, anchor, 0, mut budget, ordinal,true,candidate.filed) }
          left = left.saturating_sub((given - budget.left).to_u64())
          if !hit { continue }
+         let ok = true
 --- a/css/fields.blood
 +++ b/css/fields.blood
 @@ -43,6 +43,21 @@
@@ -652,6 +703,199 @@
 +priv const ALL_PSEUDOS: [Pseudo; 26] = [Pseudo.None, Pseudo.Before, Pseudo.After, Pseudo.Marker, Pseudo.FirstLine, Pseudo.FirstLetter, Pseudo.Placeholder, Pseudo.Selection, Pseudo.Backdrop, Pseudo.FileSelectorButton, Pseudo.DetailsContent, Pseudo.Scrollbar,
 +    Pseudo.SliderTrack, Pseudo.SliderThumb, Pseudo.ProgressBar, Pseudo.ProgressValue, Pseudo.MeterBar, Pseudo.MeterBest, Pseudo.MeterFair, Pseudo.MeterWorst, Pseudo.SwatchRoom, Pseudo.Swatch, Pseudo.SearchCross, Pseudo.Spinner, Pseudo.PickerIcon, Pseudo.DateFields]
  priv fn asked_style(st: Styles, n: base.NodeId, p: Pseudo) -> u32 { if st.asked_for.is_empty() { NO_STYLE } else { st.asked_for.lookup((n.ix, p)) ?? NO_STYLE } }
+--- a/css/lood_index_tests.blood
++++ b/css/lood_index_tests.blood
+@@ -0,0 +1,190 @@
++/// Which class of a compound the index files a rule under.
++namespace css
++
++priv const MANY: u32 = 2000
++/// Every so many rules there is an element.
++priv const STEP: u32 = 40
++
++/// Rules for `.dir.a0`, `.dir.a1` and so on, or for `.a0.dir` when `last`.
++priv fn paired_rules(last: bool) -> str {
++    let out = ""
++    for i in 0..MANY {
++        out.push(if last { ".a${i}.dir" } else { ".dir.a${i}" })
++        out.push(" { padding-left: ${i}px }\n")
++    }
++    out
++}
++
++priv struct Listed { doc: dom.Document, top: base.NodeId, items: Vec<base.NodeId> }
++/// Elements with the class names `common` and `rare` with a number. `shady`: in a shadow tree, whose root is `top`.
++priv fn row_of(common: str, rare: str, shady: bool) -> Listed {
++    let d = dom.Document.new()
++    let host = d.create_element("div")
++    d.append(d.root, host)
++    let top = if shady { d.create_shadow(host, 0) } else { host }
++    let items: Vec<base.NodeId> = []
++    for i in 0..MANY / STEP {
++        let n = d.create_element("i")
++        d.set_attr(n, base.atom.CLASS, "${common} ${rare}${i * STEP}")
++        d.append(top, n)
++        items.push(n)
++    }
++    Listed { doc: move d, top, items: move items }
++}
++
++priv fn plain_engine() -> Engine {
++    let e = Engine.new(Media { width: 800.0, height: 600.0 })
++    e.discover_shadow_styles = false
++    e
++}
++
++/// How many rules of the page an element is compared with, on average: without those that the browser brings along.
++priv fn tested_each(mut l: Listed, st: Styles) -> u64 {
++    let bare = plain_engine()
++    (st.tested - bare.style_all(mut l.doc).tested) / l.items.len()
++}
++
++/// Whether the elements have the paddings that `paired_rules` gives them.
++priv fn all_padded(l: Listed, st: Styles) -> bool {
++    for i in 0..l.items.len() {
++        if computed_text(st, l.items[i], .None, "padding-left") != "${i.to_u32() * STEP}px" { return false }
++    }
++    true
++}
++
++priv fn filed_under(ix: Index, name: str) -> u64 { if ix.classes.get_view(name) is .Some(rs) { rs.len() } else { 0 } }
++
++test "an element is compared with few rules, wherever in a compound the common class stands" {
++    for last in [false, true] {
++        let l = row_of("dir", "a", false)
++        let e = plain_engine()
++        e.set_sheets([parse_sheet(paired_rules(last), "")])
++        let st = e.style_all(mut l.doc)
++        assert all_padded(l, st)
++        assert tested_each(mut l, st) < 10
++    }
++}
++
++test "an element of a shadow tree is compared with few rules too" {
++    for last in [false, true] {
++        let l = row_of("dir", "a", true)
++        let sh = parse_sheet(paired_rules(last), "")
++        sh.in_tree(l.top)
++        let e = plain_engine()
++        e.set_sheets([move sh])
++        let st = e.style_all(mut l.doc)
++        assert all_padded(l, st)
++        assert tested_each(mut l, st) < 10
++    }
++}
++
++test "an element is compared with few rules in quirks mode too, with class names in another case" {
++    for last in [false, true] {
++        let l = row_of("DIR", "A", false)
++        l.doc.quirks = .Yes
++        let e = plain_engine()
++        e.set_sheets([parse_sheet(paired_rules(last), "")])
++        let st = e.style_all(mut l.doc)
++        assert all_padded(l, st)
++        assert tested_each(mut l, st) < 10
++    }
++}
++
++/// Append 500 rules `.dir.bN` one at a time, and see that they are found and not filed under `dir`.
++priv fn append_many(shady: bool, quirks: bool) {
++    let l = if quirks { row_of("Dir", "B", shady) } else { row_of("dir", "b", shady) }
++    if quirks { l.doc.quirks = .Yes }
++    let sh = parse_sheet(paired_rules(false), "")
++    if shady { sh.in_tree(l.top) }
++    let e = plain_engine()
++    e.set_sheets([move sh])
++    let st = e.style_all(mut l.doc)
++    l.doc.log_mutations = true
++    let before = if shady { filed_under(e.trees.indexes[0], "dir") } else { filed_under(e.index, "dir") }
++    for i in 0..500 {
++        assert e.can_append_rules(l.doc.quirks) && e.can_append_sheet(0)
++        let more = parse_sheet(".dir.b${i} { margin-left: ${i}px }", "")
++        e.append_rules(0, move more.rules, move more.at_rules)
++    }
++    let after = if shady { filed_under(e.trees.indexes[0], "dir") } else { filed_under(e.index, "dir") }
++    e.restyle(mut l.doc, mut st)
++    let whole = e.style_all(mut l.doc)
++    for i in 0..l.items.len() {
++        let at = i.to_u32() * STEP
++        let want = if at < 500 { "${at}px" } else { "0px" }
++        assert computed_text(st, l.items[i], .None, "margin-left") == want
++        assert computed_text(whole, l.items[i], .None, "margin-left") == want
++    }
++    assert after - before < 10
++    assert tested_each(mut l, whole) < 10
++}
++
++test "appended rules are filed under their rarest class too" { append_many(false, false) }
++test "appended rules of a shadow tree are filed under their rarest class too" { append_many(true, false) }
++test "appended rules are filed under their rarest class in quirks mode too" { append_many(false, true) }
++
++test "a rule needs all of its classes, whichever it is filed under" {
++    for quirks in [false, true] {
++        let d = dom.Document.new()
++        if quirks { d.quirks = .Yes }
++        let top = d.create_element("div")
++        d.append(d.root, top)
++        let items: Vec<base.NodeId> = []
++        for names in ["x", "y", "z", "x y", "y z", "x z", "z y x", "x y z p q r"] {
++            let n = d.create_element("i")
++            d.set_attr(n, base.atom.CLASS, names)
++            d.append(top, n)
++            items.push(n)
++        }
++        // The bucket of the last rule is that of x, y or z by what is in front of it.
++        for fill in [".y { top: 1px } .z { top: 1px }", ".x { top: 1px } .z { top: 1px }",
++            ".x { top: 1px } .y { top: 1px }"] {
++            let e = plain_engine()
++            e.set_sheets([parse_sheet("${fill} .x.y.z { width: 5px }", "")])
++            let st = e.style_all(mut d)
++            for i in 0..items.len() {
++                assert computed_text(st, items[i], .None, "width") == (if i < 6 { "auto" } else { "5px" })
++            }
++        }
++    }
++}
++
++test "of classes with equally many rules the first one is taken" {
++    let e = plain_engine()
++    e.set_sheets([parse_sheet(".one.two { width: 5px }", "")])
++    assert filed_under(e.index, "one") == 1 && filed_under(e.index, "two") == 0
++}
++
++test "rules with conditions restyle under their rarest class" {
++    let l = row_of("dir", "a", false)
++    let n = l.items[1]
++    let inner = l.doc.create_element("b")
++    l.doc.append(n, inner)
++    let e = plain_engine()
++    e.set_sheets([parse_sheet("""
++        ${paired_rules(false)}
++        .dir.a40:hover { width: 11px }
++        .dir.a40:focus-within { height: 12px }
++        .dir.a40:has(.mark) { margin-left: 13px }
++        .dir.a40:hover b { width: 14px }
++    """, "")])
++    let st = e.style_all(mut l.doc)
++    l.doc.log_mutations = true
++    for on in [true, false] {
++        if on { l.doc.nodes[n.ix].flags |= dom.F_HOVER } else { l.doc.nodes[n.ix].flags &= ~dom.F_HOVER }
++        l.doc.note_state(n, true)
++        e.restyle(mut l.doc, mut st)
++        assert computed_text(st, n, .None, "width") == (if on { "11px" } else { "auto" })
++        assert computed_text(st, inner, .None, "width") == (if on { "14px" } else { "auto" })
++        l.doc.changes.clear()
++        if on { l.doc.nodes[inner.ix].flags |= dom.F_FOCUS } else { l.doc.nodes[inner.ix].flags &= ~dom.F_FOCUS }
++        l.doc.note_state(inner, true)
++        e.restyle(mut l.doc, mut st)
++        assert computed_text(st, n, .None, "height") == (if on { "12px" } else { "auto" })
++        l.doc.changes.clear()
++        l.doc.set_attr(inner, base.atom.CLASS, if on { "mark" } else { "" })
++        e.restyle(mut l.doc, mut st)
++        assert computed_text(st, n, .None, "margin-left") == (if on { "13px" } else { "0px" })
++        l.doc.changes.clear()
++    }
++}
 --- a/css/lood_tree_rules_tests.blood
 +++ b/css/lood_tree_rules_tests.blood
 @@ -0,0 +1,70 @@
@@ -727,7 +971,16 @@
 +}
 --- a/css/match.blood
 +++ b/css/match.blood
-@@ -334,7 +334,7 @@
+@@ -156,6 +156,8 @@
+ /// What goes along with a match: how many compounds may still be tried, and what `:has()` found out.
+ priv struct Work {
+     left:u32 = 0
++    /// How many rules were taken from the index, whatever became of them.
++    tested:u64 = 0
+     /// The tree that `has` is about, or none to keep nothing. It holds while the document stands still.
+     tree:base.NodeId = base.NO_NODE
+     has:Map<u64,Answers> = Map.new()
+@@ -334,7 +336,7 @@
          kw.MODAL => el.flags & dom.F_MODAL != 0
          kw.FULLSCREEN | kw.WEBKIT_FULL_SCREEN => el.flags & dom.F_FULLSCREEN != 0
          kw.CHECKED | kw.DEFAULT => checked(d, n, k == kw.DEFAULT)
@@ -736,6 +989,28 @@
          kw.IN_RANGE | kw.OUT_OF_RANGE => input && !has(d,n,"readonly") && !disabled(d, n) && range_state(d, n) == (if k == kw.IN_RANGE { 1 } else { 2 })
          kw.READ_ONLY | kw.READ_WRITE => ((input && !has(d, n, "readonly") && !has(d, n, "disabled")) || has(d, n, "contenteditable")) == (k == kw.READ_WRITE)
          kw.PLACEHOLDER_SHOWN => input && has(d, n, "placeholder") && !(attribute(d, n, "value") is .Some(v) && v != "")
+@@ -351,7 +353,7 @@
+ priv fn right(d: dom.Document, n: base.NodeId, s: Selector, ix: u64, scope: base.NodeId, depth: u32, mut budget: Work) -> bool {
+     right_at(d, n, s, ix, scope, depth, mut budget, 0,false)
+ }
+-priv fn right_at(d: dom.Document, n: base.NodeId, s: Selector, ix: u64, scope: base.NodeId, depth: u32, mut budget: Work, ordinal: u32, indexed:bool) -> bool {
++priv fn right_at(d: dom.Document, n: base.NodeId, s: Selector, ix: u64, scope: base.NodeId, depth: u32, mut budget: Work, ordinal: u32, indexed:bool, filed:u32 = 0) -> bool {
+     if n.is_none() || depth >= 96 || budget.left == 0 { return false }
+     budget.left -= 1
+     let el = d.at(n)
+@@ -386,8 +388,10 @@
+     }
+     if c.ns != "*" && !((c.ns == "svg" && el.ns is .Svg) || (c.ns == "html" && el.ns is .Html) || (c.ns == "" && el.ns is .None) || (c.ns == "math" && el.ns is .MathMl)) { return false }
+     if !indexed && c.id != "" && !selector_name(d, d.atoms.text(el.id), c.id) { return false }
+-    let first:u64 = if indexed && c.id == "" && !c.classes.is_empty() { 1 } else { 0 }
+-    for i in first..c.classes.len() {
++    // The class that the index found it by.
++    let known = if indexed && c.id == "" { filed.to_u64() } else { std.u64.MAX }
++    for i in 0..c.classes.len() {
++        if i == known { continue }
+         let cl = c.classes[i]
+         // Most ancestor probes see zero or one class. For these a direct
+         // comparison is cheaper than probing the document's atom map.
 --- a/css/parse.blood
 +++ b/css/parse.blood
 @@ -338,6 +338,8 @@
@@ -1144,7 +1419,7 @@
                              keep.push(ref)
                          }
                      }
-@@ -555,10 +560,11 @@
+@@ -555,10 +560,13 @@
                      collect(e, doc, n, fewer.view_of(), tree, masks[level], subject, ordinal, st, mut hits, mut left, mut work)
                  } else { collect(e, doc, n, rs.view_of(), tree, masks[level], subject, ordinal, st, mut hits, mut left, mut work) }
              }
@@ -1155,10 +1430,12 @@
 +                if selector_bucket(index.classes, doc.atoms.text(cl), e.quirks) is .Some(rs) { collect(e, doc, n, rs.view_of(), tree, masks[level], subject, ordinal, st, mut hits, mut left, mut work) }
              }
 +            collect_trees(e, doc, n, tree, masks[level], subject, ordinal, st, mut hits, mut left, mut work)
++            st.tested += work.tested
++            work.tested = 0
              }
              // Equal img attributes can have different source hints.
              let share = !(el.name == base.atom.IMG && doc.is_element(el.parent,base.atom.PICTURE))
-@@ -622,7 +628,7 @@
+@@ -622,7 +630,7 @@
              let shared = rest
              // Check the actual matches (including structural state), not just the hash.
              if !same && shared == NO_STYLE && share && cache.get_view(hash) is .Some(old) && parent == old.parent && place == old.place && same_cascade(hits,old.hits) && equivalent(el, doc.at(old.node), old.saw_attr) {
@@ -1167,7 +1444,7 @@
                  shared = st.of_node[old.node.ix]
                  let exact = st.resolved[shared].asks_parent
                  if old.saw_attr != print.all_attrs || exact != print.exact {
-@@ -631,7 +637,7 @@
+@@ -631,7 +639,7 @@
              }
              if !same && shared == NO_STYLE && share && !print.all_attrs && !print.exact && st.made.get_view((print.a,print.b)) is .Some(old) {
                  shared = old.id
@@ -1176,7 +1453,7 @@
              }
              if same {
                  if st.resolved[earlier].query_box { list_container(mut st,n) }
-@@ -711,7 +717,7 @@
+@@ -711,7 +719,7 @@
                      kept += 1
                  }
                  hits.truncate(kept)
@@ -1185,7 +1462,7 @@
                  for p in pseudos {
                      let ix = NO_STYLE
                      if !moving && starting.is_empty() {
-@@ -730,7 +736,7 @@
+@@ -730,7 +738,7 @@
                          if !starting.is_empty() { starting_style(e, mut doc, mut st, n, p, id, ix, starting, root_size) }
                          if move rest is .Some(r) { ix = animated(e, mut doc, n, hits, p, mut st, ix, move r, root_size, false) }
                      }
@@ -1194,7 +1471,7 @@
                      if save || pseudos.len() > 1 { entry.pseudos.push((p, ix)) }
                  }
                  if share {
-@@ -888,6 +894,20 @@
+@@ -888,6 +896,20 @@
      }
  }
  
@@ -1215,7 +1492,7 @@
  /// Carry out a plan.
  priv fn walk(mut e:Engine, mut doc:dom.Document, mut styles:Styles, mut plan:Plan) {
      grow(mut styles,doc)
-@@ -897,16 +917,22 @@
+@@ -897,16 +919,22 @@
      let order:Vec<(u32,base.NodeId)> = []
      for n in plan.alone {
          let depth:u32 = 0
