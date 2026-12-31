@@ -4,13 +4,12 @@ namespace lood
 const ROUND: f32 = 12.0
 
 /// One page, or two side by side. `x` is where the first starts; both slide when the sidebar or the
-/// split changes, over pictures that already have their final size. The upper edge is the quicker one: the page is out of
-/// the way of what flies into the pill.
-fn area(s: St, mut v: ui.View<Msg>, pal: Pal, x: f32) {
+/// split changes, over pictures that already have their final size. `a`: how far it can be seen. Under all tabs that is next
+/// to nothing, but it is there, and has the keyboard.
+fn area(s: St, mut v: ui.View<Msg>, pal: Pal, x: f32, top: f32, a: f32) {
     let sp = s.spaces[s.space]
     let split = v.spring("split", if sp.beside != 0 { 100.0 } else { 0.0 }, GLIDE) / 100.0
-    let top = v.spring("top", s.card_top(), CLEAR)
-    v.stack("area", ui.Box.fill()) { mut v =>
+    v.stack("area", ui.Box { style: v.style(ui.Style { opacity: a }), ..ui.Box.fill() }) { mut v =>
         let full = std.f32.max(s.win.w - x - PAD, 80.0)
         let left = left_share(full, sp.share)
         let wl = mix(full, left, split)
@@ -87,7 +86,7 @@ priv fn card(s: St, mut v: ui.View<Msg>, pal: Pal, key: str, part: Part, id: u64
             // Where a page goes and none comes there is the start page, and one of the two is gone before the other is
             // written in its place.
             let go = if main { v.spring("go", if at is .Some(_) { 100.0 } else { 0.0 }, GLIDE) / 100.0 } else { 1.0 }
-            if at is .Some(i) { sheet(s, mut v, pal, s.tabs[i], w, top, ui.clamp01(go * 2.0 - 1.0), main || part == .Beside) }
+            if at is .Some(i) { sheet(s, mut v, pal, s.tabs[i], w, top, ui.clamp01(go * 2.0 - 1.0), (main || part == .Beside) && !s.grid.on) }
             else if part == .Parted && s.parted is .Some(t) { sheet(s, mut v, pal, t, w, top, 1.0, false) }
             if main {
                 let p = v.spring("space-${s.counted}", s.space.to_f32() * 100.0, GLIDE) / 100.0
@@ -105,8 +104,8 @@ priv fn card(s: St, mut v: ui.View<Msg>, pal: Pal, key: str, part: Part, id: u64
         }
         if at is .Some(_) {
             // A long question scrolls by itself.
-            let asked = s.asking(id)
-            v.on_input({ move e => if page_wants(e) && !(asked && e.kind is .Wheel { .. }) { .Send(Msg.Page { id, ev: move e }) } else { .Pass } })
+            let (asked, under) = (s.asking(id), s.grid.on)
+            v.on_input({ move e => if !under && page_wants(e) && !(asked && e.kind is .Wheel { .. }) { .Send(Msg.Page { id, ev: move e }) } else { .Pass } })
         }
     }
 }

@@ -165,16 +165,16 @@ fn St.haul(mut s: St, before: u64) {
 
 /// What moves a tab to its place. The same both ways, so that things that move together stay together.
 priv const SEAT: motion.Token = PILL
-priv const LEAVE: motion.Spring = motion.Spring { duration: 0.11, bounce: 0.0 }
+const LEAVE: motion.Spring = motion.Spring { duration: 0.11, bounce: 0.0 }
 /// Into the hand at once, home at leisure.
 priv const CARRY: motion.Token = motion.Token {
     enter: motion.Spring { duration: 0.18, bounce: 0.0 }, exit: motion.Spring { duration: 0.34, bounce: 0.0 }
 }
 /// The list under a wheel and under a finger. When it goes to a tab by itself, it goes with the light.
-priv const WHEEL: motion.Token = motion.Token {
+const WHEEL: motion.Token = motion.Token {
     enter: motion.Spring { duration: 0.24, bounce: 0.0 }, exit: motion.Spring { duration: 0.24, bounce: 0.0 }
 }
-priv const FINGER: motion.Token = motion.Token {
+const FINGER: motion.Token = motion.Token {
     enter: motion.Spring { duration: 0.04, bounce: 0.0 }, exit: motion.Spring { duration: 0.04, bounce: 0.0 }
 }
 
@@ -401,13 +401,13 @@ priv fn tab(s: St, mut v: ui.View<Msg>, pal: Pal, sp: Space, t: Tab, q: Seat, r:
 }
 
 /// What the pointer does to a tab besides picking it: a right click opens the menu where it fell, a middle click closes,
-/// and resting on a row calls its preview.
+/// and resting on a row calls its preview, unless the pictures of all tabs are there.
 fn tab_presses(s: St, mut v: ui.View<Msg>, t: Tab) {
     v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Leave)) { move e =>
         match e.kind {
             .Down { button: .Right, .. } => .Send(Msg.Menu { x: e.rect.x + e.x, y: e.rect.y + e.y, tab: t.id })
             .Down { button: .Middle, .. } => .Send(Msg.Close { id: t.id })
-            .Move => if s.hint != t.id && s.drag is .None && !t.pinned { .Send(Msg.Hint { id: t.id, y: e.rect.y }) } else { .Pass }
+            .Move => if s.hint != t.id && s.drag is .None && !t.pinned && !s.grid.on { .Send(Msg.Hint { id: t.id, y: e.rect.y }) } else { .Pass }
             .Leave => if s.hint == t.id { .Send(Msg.Hint { id: 0, y: 0.0 }) } else { .Pass }
             _ => .Pass
         }

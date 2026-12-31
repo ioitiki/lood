@@ -239,13 +239,20 @@ test "the pill does what the sidebar does" {
     assert s.side_on
 }
 
-test "the pill opens the command bar" {
-    for k in 0..3u64 {
+test "the pill opens the command bar and all tabs" {
+    for k in 0..2u64 {
         let (s, p) = folded()
         let d = desk(mut s, 1200.0, 800.0)
-        d.click_in(mut s, if k == 0 { p.face } else if k == 1 { p.plus } else { p.count })
+        d.click_in(mut s, if k == 0 { p.face } else { p.plus })
         assert s.bar.open && s.bar.edit == (if k == 0 { s.focused() } else { 0 })
     }
+    let (s, p) = folded()
+    let d = desk(mut s, 1200.0, 800.0)
+    d.click_in(mut s, p.count)
+    assert s.grid.on && !s.bar.open
+    d.tick(mut s, 1000)
+    d.click_in(mut s, p.count)
+    assert !s.grid.on
 }
 
 test "a pin in the pill has a tab's menu, and the middle button puts it to sleep" {
@@ -286,7 +293,7 @@ test "the counter counts what is open" {
     assert s.count(s.spaces[1].id) == 0
 }
 
-test "the counter in the sidebar opens the bar, and leaves the space's name alone" {
+test "the counter in the sidebar opens all tabs, and leaves the space's name alone" {
     let s = first_state()
     s.open_url("https://a.com/", false)
     let d = desk(mut s, 1200.0, 800.0)
@@ -294,10 +301,17 @@ test "the counter in the sidebar opens the bar, and leaves the space's name alon
     let r = d.scene.rect_of(head.child("name").child("count")) ?? ui.Rect.zero()
     assert r.w == 44.0 && r.h == 22.0 && r.x + r.w == s.side_w - 14.0
     d.click_in(mut s, r)
-    assert s.bar.open && s.naming is .None
-    d.tell(mut s, .BarShut)
+    assert s.grid.on && s.naming is .None
     d.click_in(mut s, r)
-    assert s.bar.open && s.naming is .None
+    assert !s.grid.on && s.naming is .None
+}
+
+test "the sidebar and the pill answer while all tabs is open" {
+    for side in [true, false] {
+        let (s, d, _rows) = spread(side)
+        d.click_in(mut s, d.scene.rect_of(if side { side_key().child("tools").child("side").child("at") } else { pill_key().child("side").child("at") }) ?? ui.Rect.zero())
+        assert s.side_on != side && s.grid.on
+    }
 }
 
 test "a page that asks shows in the pill" {
@@ -757,4 +771,275 @@ test "however many rows there are, each icon flies by itself and none takes long
         }
         d.tick(mut s, 1500)
     }
+}
+
+priv fn grid_key() -> ui.Id { ui.key("root").child("grid") }
+priv fn grid_tile(id: u64) -> ui.Id { grid_key().child("tile").index(id).child("at") }
+priv fn Desk.tile(d: Desk, id: u64) -> ui.Rect { d.scene.rect_of(grid_tile(id)) ?? ui.Rect.zero() }
+
+priv fn Desk.send_in(mut d: Desk, mut s: St, e: ui.Input) {
+    d.scene.input_with(mut s, e, draw, { mut s, move m, move c => update(mut s, move m, mut c); c })
+    d.tick(mut s, 0)
+}
+priv fn Desk.key(mut d: Desk, mut s: St, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) { d.send_in(mut s, .Key { key, mods }) }
+
+/// Five rows that have loaded and all tabs open, by its keys.
+priv fn spread(side: bool = true) -> (St, Desk, Vec<u64>) {
+    let s = first_state()
+    for i in 0..5u64 { s.open_url("https://row$i.com/", false) }
+    for i in 0..s.tabs.len() { s.tabs[i].loading = false }
+    s.side_on = side
+    let d = desk(mut s, 1200.0, 800.0)
+    // The page has the keyboard.
+    d.scene.input_with(mut s, .Focus { id: s.page_key() }, draw, { mut s, move m, move c => update(mut s, move m, mut c); c })
+    d.key(mut s, .Char { ch: 'a' }, ctrl_shift())
+    d.tick(mut s, 1000)
+    s.orders.clear()
+    let rows = s.row_ids(s.here())
+    (s, d, rows)
+}
+
+/// How often a page was told of a key.
+priv fn keys_told(s: St) -> u64 {
+    let n: u64 = 0
+    for o in s.orders { if o is .Say { cmd, .. } && (cmd.op == "key" || cmd.op == "text") { n += 1 } }
+    n
+}
+
+test "as large as fits, and no larger than 440" {
+    let room = ui.Size { w: 1424.0, h: 852.0 }
+    for x in [(2u64, 2u64, 440.0f32), (5, 3, 440.0), (12, 4, 329.5), (30, 6, 213.67)] {
+        let c = grid_cols(x.0, room, 0.598)
+        assert "${x.0} in $c" == "${x.0} in ${x.1}"
+        assert (grid_lay(c, x.0, room, 0.598).w - x.2).abs() < 0.01
+    }
+    assert grid_lay(4, 12, room, 0.598).tall <= room.h && grid_lay(6, 30, room, 0.598).tall > room.h
+    assert grid_cols(4, ui.Size { w: 232.0, h: 404.0 }, 404.0 / 232.0) == 1
+}
+
+test "every tile is where the layout says" {
+    for side in [true, false] {
+        let (s, d, rows) = spread(side)
+        let (a, l) = (s.area(), s.lay())
+        rows.push(0)
+        for k in 0..6u64 { assert way_between(.Some(d.tile(rows[k])), .Some(l.cell(k).offset(a.x, a.y))) < 0.01 }
+        // The block stands in the middle.
+        let (one, last) = (d.tile(rows[0]), d.tile(rows[2]))
+        assert (one.x - a.x - (a.right() - last.right())).abs() <= 1.0
+        assert one.x == std.f32.floor(one.x) && one.y == std.f32.floor(one.y) && one.h == std.f32.floor(one.h)
+    }
+}
+
+test "a click on a tile shows that tab" {
+    let (s, d, rows) = spread()
+    d.click_in(mut s, d.tile(rows[1]))
+    assert !s.grid.on && s.focused() == rows[1]
+    d.tick(mut s, 1000)
+    assert d.scene.rect_of(grid_key()) is .None
+    // Its name does too.
+    d.tell(mut s, .Grid)
+    d.tick(mut s, 1000)
+    let r = d.tile(rows[3])
+    d.click(mut s, r.x + r.w * 0.5, r.bottom() + 16.0)
+    assert !s.grid.on && s.focused() == rows[3]
+}
+
+test "a click on the + opens the bar over it" {
+    let (s, d, _rows) = spread()
+    d.click_in(mut s, d.tile(0))
+    assert s.grid.on && s.bar.open && s.bar.edit == 0
+}
+
+test "the middle button and the × close it" {
+    let (s, d, rows) = spread()
+    let r = d.tile(rows[0])
+    d.press(mut s, r.x + 40.0, r.y + 40.0, 2)
+    assert s.grid.on && s.find(rows[0]) is .None && s.focused() == rows[4]
+    d.tick(mut s, 1000)
+    let next = d.tile(rows[1])
+    d.point(mut s, next.x + 40.0, next.y + 40.0)
+    d.tick(mut s, 1000)
+    let x = d.scene.rect_of(grid_tile(rows[1]).child("x").child("at")) ?? ui.Rect.zero()
+    assert x.w > 0.0 && x.right() < next.right() && x.y > next.y
+    d.click_in(mut s, x)
+    assert s.grid.on && s.find(rows[1]) is .None && s.find(rows[2]) is .Some(_)
+}
+
+test "the right button opens its menu" {
+    let (s, d, rows) = spread()
+    let r = d.tile(rows[2])
+    d.press(mut s, r.x + 40.0, r.y + 40.0, 1)
+    assert s.grid.on && s.menu is .Some(m) && m.tab == rows[2] && !m.page && (m.x - r.x - 40.0).abs() < 0.1 && (m.y - r.y - 40.0).abs() < 0.1
+}
+
+test "a click beside goes back" {
+    let (s, d, rows) = spread()
+    let a = s.area()
+    d.press(mut s, a.x + 6.0, a.y + 6.0, 2)
+    d.press(mut s, a.x + 6.0, a.y + 6.0, 1)
+    assert s.grid.on && s.menu is .None
+    d.click(mut s, a.x + 6.0, a.y + 6.0)
+    assert !s.grid.on && s.focused() == rows[4]
+    // Between the tiles as well.
+    d.tell(mut s, .Grid)
+    d.tick(mut s, 1000)
+    let r = d.tile(rows[0])
+    d.click(mut s, r.right() + 9.0, r.y + 40.0)
+    assert !s.grid.on && s.focused() == rows[4]
+}
+
+test "Escape closes one thing at a time" {
+    let (s, d, rows) = spread()
+    let r = d.tile(rows[2])
+    d.press(mut s, r.x + 40.0, r.y + 40.0, 1)
+    d.tick(mut s, 400)
+    d.key(mut s, .Escape)
+    assert s.menu is .None && s.grid.on
+    d.tick(mut s, 400)
+    d.key(mut s, .Char { ch: 't' }, ctrl())
+    assert s.bar.open && s.grid.on
+    d.tick(mut s, 400)
+    d.key(mut s, .Escape)
+    assert !s.bar.open && s.grid.on
+    d.tick(mut s, 400)
+    d.key(mut s, .Escape)
+    assert !s.grid.on && keys_told(s) == 0
+}
+
+test "the page keeps the keyboard" {
+    let (s, d, rows) = spread()
+    d.send_in(mut s, .Commit { text: "x" })
+    d.key(mut s, .Left)
+    assert keys_told(s) == 0 && s.grid.pick == rows[3]
+    d.key(mut s, .Up)
+    assert s.grid.pick == rows[0]
+    d.key(mut s, .Escape)
+    assert !s.grid.on
+    d.send_in(mut s, .Commit { text: "x" })
+    assert keys_told(s) == 1
+    // Enter picks, and the letter after it is that page's.
+    d.tick(mut s, 1000)
+    d.key(mut s, .Char { ch: 'a' }, ctrl_shift())
+    d.key(mut s, .Left)
+    d.key(mut s, .Enter)
+    assert !s.grid.on && s.focused() == rows[3]
+    d.send_in(mut s, .Commit { text: "y" })
+    assert keys_told(s) == 2
+}
+
+test "a question of the page waits until all tabs is closed" {
+    let (s, d, rows) = spread()
+    hear(mut s, rows[4], Note { op: "ask", kind: "prompt", seq: 1, text: "Name?", url: "https://row4.com/" })
+    d.tell(mut s, .Tick)
+    d.tick(mut s, 1000)
+    d.send_in(mut s, .Tick { now_ns: d.at })
+    d.key(mut s, .Left)
+    assert s.asking(rows[4]) && s.grid.pick == rows[3]
+    d.key(mut s, .Escape)
+    assert !s.grid.on && s.asking(rows[4])
+}
+
+test "the wheel turns it, and what scrolls out is cut off" {
+    let s = first_state()
+    for i in 0..60u64 { s.open_url("https://row$i.com/", false) }
+    for i in 0..s.tabs.len() { s.tabs[i].loading = false }
+    let rows = s.row_ids(s.here())
+    s.show(rows[0])
+    let d = desk(mut s, 1200.0, 800.0)
+    d.tell(mut s, .Grid)
+    d.tick(mut s, 1000)
+    let was = d.tile(rows[0])
+    d.send_in(mut s, .Wheel { x: was.x + 40.0, y: was.y + 40.0, dy: 24.0 })
+    assert s.grid.top > 24.0
+    d.tick(mut s, 1000)
+    assert (was.y - d.tile(rows[0]).y - s.grid.top).abs() < 0.01
+    // Half of it above the area: a click there is not for it.
+    d.tell(mut s, .GridRoll { dy: was.y + was.h * 0.5 - s.area().y - s.grid.top, how: .Finger })
+    d.tick(mut s, 1000)
+    let half = d.tile(rows[0])
+    assert half.y < s.area().y && half.bottom() > s.area().y
+    d.click(mut s, half.x + 60.0, 4.0)
+    assert s.grid.on
+}
+
+test "the sidebar's previews don't come meanwhile" {
+    let (s, d, rows) = spread()
+    let r = d.scene.rect_of(tile_id(s, rows[1])) ?? ui.Rect.zero()
+    d.point(mut s, r.x + 60.0, r.y + 18.0)
+    d.point(mut s, r.x + 64.0, r.y + 18.0)
+    assert s.hint == 0
+    d.key(mut s, .Escape)
+    d.point(mut s, r.x + 60.0, r.y + 18.0)
+    assert s.hint == rows[1]
+}
+
+test "the page fades as the tiles come and is still in the tree" {
+    let (s, d, _rows) = spread()
+    assert d.scene.rect_of(s.page_key()) == .Some(s.area()) && d.air(s.page_key()) > 0.0 && d.air(s.page_key()) < 0.0001
+    d.key(mut s, .Escape)
+    d.tick(mut s, 1000)
+    assert d.air(s.page_key()) > 0.99 && d.scene.rect_of(grid_key()) is .None
+}
+
+test "all tabs leaves nothing behind, but a tile that closes fades" {
+    for ms in [16u64, 60, 150] {
+        let (s, d, rows) = spread()
+        d.tell(mut s, .GridShut)
+        assert d.haunted(mut s, ms) == 0
+        d.tell(mut s, .Grid)
+        assert d.haunted(mut s, ms) == 0
+        d.tell(mut s, .Pick { id: rows[0] })
+        assert d.haunted(mut s, ms) == 0
+        // Another one is picked while it still opens.
+        d.tell(mut s, .Grid)
+        d.hear(mut s, ms)
+        d.tell(mut s, .Pick { id: rows[3] })
+        assert d.haunted(mut s, ms) == 0
+        d.tell(mut s, .Grid)
+        d.tick(mut s, 1000)
+        d.tell(mut s, .ToSpace { at: 1 })
+        assert d.haunted(mut s, ms) == 0
+        d.tell(mut s, .ToSpace { at: 0 })
+        d.tick(mut s, 1000)
+        s.tabs.retain { t => t.id != rows[1] }
+        d.hear(mut s, 16)
+        assert d.ghosts() > 0
+        assert d.haunted(mut s, 100) > 0 && d.ghosts() == 0
+    }
+}
+
+test "no tile answers the pointer while its space passes by under it" {
+    let (s, d, rows) = spread()
+    let r = d.tile(rows[1])
+    let x = grid_tile(rows[1]).child("x").child("at")
+    d.point(mut s, r.x + 40.0, r.y + 40.0)
+    d.tick(mut s, 1000)
+    assert d.scene.rect_of(x) is .Some(_)
+    d.tell(mut s, .ToSpace { at: 1 })
+    d.tick(mut s, 1000)
+    d.tell(mut s, .ToSpace { at: 0 })
+    let seen: u64 = 0
+    for _i in 0..60u64 {
+        d.point(mut s, r.x + 40.0, r.y + 40.0)
+        d.tick(mut s, 16)
+        for k in 0..rows.len() {
+            // One at rest grows, by 3 points to either side.
+            let off = (d.tile(rows[k]).x - s.area().x - s.lay().cell(k).x).abs()
+            if off > 10.0 && d.scene.rect_of(grid_tile(rows[k]).child("x").child("at")) is .Some(_) { seen += 1 }
+        }
+    }
+    assert seen == 0
+    d.tick(mut s, 1000)
+    assert d.scene.rect_of(x) is .Some(_)
+}
+
+test "all tabs comes to rest" {
+    let (s, d, _rows) = spread()
+    d.tick(mut s, 1000)
+    d.tick(mut s, 16)
+    assert !d.scene.wants_frame()
+    d.tell(mut s, .GridShut)
+    d.tick(mut s, 2000)
+    d.tick(mut s, 16)
+    assert !d.scene.wants_frame()
 }

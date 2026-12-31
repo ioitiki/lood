@@ -20,6 +20,7 @@ fn find_open(mut s: St, mut cmds: ui.Cmds<Msg>) {
     if !s.tabs[i].live || s.tabs[i].error != "" || s.tabs[i].ask.open { return }
     s.bar.open = false
     s.menu = .None
+    s.grid.on = false
     s.tabs[i].find.field.select_all()
     if !s.tabs[i].find.open {
         s.tabs[i].find.open = true
@@ -51,6 +52,7 @@ fn find_edit(mut s: St, id: u64, change: ui.FieldChange) {
 fn find_step(mut s: St, by: i64, mut cmds: ui.Cmds<Msg>) {
     let .Some(i) = s.focused_ix() else { return }
     if !s.tabs[i].find.open || s.tabs[i].find.field.value == "" { find_open(mut s, mut cmds); return }
+    s.grid.on = false
     s.find_say(i, by < 0)
     cmds.focus(find_field_key(s))
 }

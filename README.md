@@ -64,6 +64,8 @@ And the small things:
 - **Pins** stay at the top as tiles. Close one that has wandered off, and it goes back to
   its own page.
 - **The sidebar** folds into a pill above the page, icons and all, when you want the room. Touch the left edge to peek at it.
+- **All tabs** at once: press <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>A</kbd> or click the number of tabs, and pick a page by its
+  picture.
 - **Scrolling** keeps moving even while a page is busy with its own scripts.
 - **A page that crashes** takes down its tab and nothing else.
 - **Everything is still there** the next time: tabs, pins and spaces.
@@ -117,6 +119,7 @@ and forward are <kbd>⌘[</kbd> and <kbd>⌘]</kbd>.
 | <kbd>Ctrl</kbd> <kbd>\\</kbd> | split view |
 | <kbd>Ctrl</kbd> <kbd>D</kbd> | pin the tab |
 | <kbd>Ctrl</kbd> <kbd>B</kbd> | fold the sidebar into a pill, and back |
+| <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>A</kbd> | all tabs as pictures |
 | <kbd>Alt</kbd> <kbd>1</kbd>–<kbd>6</kbd>, <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>←</kbd> <kbd>→</kbd> | spaces |
 | <kbd>Ctrl</kbd> <kbd>F</kbd> | find in page |
 
@@ -132,6 +135,7 @@ and forward are <kbd>⌘[</kbd> and <kbd>⌘]</kbd>.
 | <kbd>Ctrl</kbd> <kbd>+</kbd> <kbd>-</kbd> <kbd>0</kbd> | zoom in, out, back to 100% |
 | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>C</kbd> | copy the address |
 | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>L</kbd> | light or dark |
+| <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd>, <kbd>Enter</kbd>, <kbd>Esc</kbd> | among all tabs: move, open, go back |
 
 Hold the right button on a page, draw an L, down and then right, and let go: the tab closes. That is why a page's
 right-click menu opens only when the button comes up. <kbd>Esc</kbd> calls a line off.

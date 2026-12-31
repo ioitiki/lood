@@ -1,0 +1,279 @@
+/// All tabs of the space by the pictures of their pages, in the page's place. One of them is picked, by mouse or keys. The
+/// page keeps the keyboard all the while and hears nothing.
+namespace lood
+
+/// `pick`: a tab, or 0 for the "+". `top`: how far it is scrolled.
+@derive(Copy)
+pub struct Grid { on: bool = false, pick: u64 = 0, top: f32 = 0.0 }
+
+/// Around all of them, between two beside each other, the name below each, and from there to the next row.
+priv const TILE_EDGE: f32 = 26.0
+priv const TILE_AIR: f32 = 18.0
+const TILE_NAME: f32 = 30.0
+priv const TILE_REST: f32 = 14.0
+priv const TILE_MOST: f32 = 440.0
+priv const TILE_LEAST: f32 = 200.0
+priv const TILE_ROUND: f32 = 10.0
+
+/// What must not be seen, but be there and have keys. At .001 the page's text still shows on a dark backdrop.
+const UNSEEN: f32 = 0.00001
+
+/// The tabs that have a tile, in the order of Ctrl Tab.
+fn St.tiles(s: St, space: u64) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for id in s.walk_of(space) { if s.awake(id) { v.push(id) } }
+    v
+}
+
+/// The size of one tile's picture and where the first is, from the area's corner. `tall`: how high all of them are.
+@derive(Copy)
+pub struct Lay { cols: u64, w: f32, h: f32, x: f32, y: f32, tall: f32 }
+
+/// In how many columns `n` tiles, the "+" among them, are as large as they can be. `shape`: how high a page is for its width.
+fn grid_cols(n: u64, room: ui.Size, shape: f32) -> u64 {
+    let (best, wide, most) = (0u64, 0.0f32, 1u64)
+    for c in 1..n + 1 {
+        let l = grid_lay(c, n, room, shape)
+        if c > 1 && l.w < TILE_LEAST { break }
+        most = c
+        if l.tall <= room.h && l.w >= wide { best = c; wide = l.w }
+    }
+    if best == 0 { most } else { best }
+}
+
+fn grid_lay(cols: u64, n: u64, room: ui.Size, shape: f32) -> Lay {
+    let gaps = (cols - 1).to_f32() * TILE_AIR
+    let w = std.f32.clamp((room.w - TILE_EDGE * 2.0 - gaps) / cols.to_f32(), 1.0, TILE_MOST)
+    // On whole points, or the names would be soft. Not in an area that glides: there it would go in steps.
+    let still = room.w == std.f32.round(room.w) && room.h == std.f32.round(room.h)
+    let h = if still { std.f32.round(w * shape) } else { w * shape }
+    let rows = ((n + cols - 1) / cols).to_f32()
+    let tall = TILE_EDGE * 2.0 + rows * (h + TILE_NAME + TILE_REST) - TILE_REST
+    let (x, y) = ((room.w - cols.to_f32() * w - gaps) * 0.5, TILE_EDGE + std.f32.max(room.h - tall, 0.0) * 0.5)
+    Lay { cols, w, h, x: if still { std.f32.round(x) } else { x }, y: if still { std.f32.round(y) } else { y }, tall }
+}
+
+/// Where the picture of the `k`th is.
+fn Lay.cell(l: Lay, k: u64) -> ui.Rect {
+    ui.Rect.new(l.x + (k % l.cols).to_f32() * (l.w + TILE_AIR), l.y + (k / l.cols).to_f32() * (l.h + TILE_NAME + TILE_REST), l.w, l.h)
+}
+
+/// The columns go by the area at rest, or tiles would change their row while it glides.
+priv fn St.lay_in(s: St, space: u64, room: ui.Size) -> Lay {
+    let a = s.area()
+    let n = s.tiles(space).len() + 1
+    grid_lay(grid_cols(n, ui.Size { w: a.w, h: a.h }, a.h / a.w), n, room, room.h / room.w)
+}
+
+/// The layout of the space on show once everything has come to rest.
+fn St.lay(s: St) -> Lay { let a = s.area(); s.lay_in(s.here(), ui.Size { w: a.w, h: a.h }) }
+
+/// How far it can be scrolled.
+fn St.grid_most(s: St) -> f32 { std.f32.max(s.lay().tall - s.area().h, 0.0) }
+
+fn grid_open(mut s: St, mut cmds: ui.Cmds<Msg>) {
+    // The page would else believe the pointer is still there, and its buttons down.
+    if s.over != 0 {
+        let e = ui.InputEvent { kind: .Leave, x: 0.0, y: 0.0, rect: ui.Rect.zero(), mods: ui.Mods {}, time_ns: s.now }
+        if s.held != 0 { page_input(mut s, s.over, ui.InputEvent { kind: .Cancel, ..e }, mut cmds) }
+        page_input(mut s, s.over, e, mut cmds)
+    }
+    s.wheel.tab = 0
+    s.hint = 0
+    s.hint_stays = 0
+    s.grid.on = true
+    s.grid_start()
+}
+
+/// At the tab on show, or at the "+" without one.
+fn St.grid_start(mut s: St) {
+    s.grid.pick = s.with_tile(s.focused())
+    s.grid.top = 0.0
+    s.grid_bring()
+}
+
+priv fn St.with_tile(s: St, id: u64) -> u64 { if s.tiles(s.here()).find_index({ x => x == id }) is .Some(_) { id } else { 0 } }
+
+/// Brings what is picked into view.
+fn St.grid_bring(mut s: St) {
+    if !s.grid.on { return }
+    let ids = s.tiles(s.here())
+    let r = s.lay().cell(ids.find_index({ x => x == s.grid.pick }) ?? ids.len())
+    let to = std.f32.min(std.f32.max(s.grid.top, r.bottom() + TILE_NAME + TILE_EDGE - s.area().h), r.y - TILE_EDGE)
+    s.rolled = .Show
+    s.grid.top = std.f32.clamp(to, 0.0, s.grid_most())
+}
+
+/// To the next tile. Past the end of a row it goes on in the next one, and down to a row that is shorter to its last.
+fn St.grid_step(mut s: St, dx: i64, dy: i64) {
+    let ids = s.tiles(s.here())
+    let (last, cols) = (ids.len(), s.lay().cols)
+    let at = ids.find_index({ x => x == s.grid.pick }) ?? last
+    let to = if dy > 0 { if at / cols < last / cols { std.num.min<u64>(at + cols, last) } else { at } }
+        else if dy < 0 { if at >= cols { at - cols } else { at } }
+        else if dx < 0 { if at > 0 { at - 1 } else { 0 } }
+        else { std.num.min<u64>(at + 1, last) }
+    s.grid.pick = if to < last { ids[to] } else { 0 }
+    s.grid_bring()
+}
+
+fn St.grid_roll(mut s: St, dy: f32, how: Roll) {
+    s.rolled = how
+    s.grid.top = std.f32.clamp(s.grid.top + dy, 0.0, s.grid_most())
+}
+
+/// Tabs come and go by themselves, and pages talk on: the ring stays on something, and nothing of a page comes up over it.
+fn St.keep_grid(mut s: St) {
+    if !s.grid.on { return }
+    s.shut_choice()
+    s.said.open = false
+    s.soon = .None
+    if s.grid.pick != 0 && s.with_tile(s.grid.pick) == 0 { s.grid.pick = s.with_tile(s.focused()) }
+    s.grid.top = std.f32.clamp(s.grid.top, 0.0, s.grid_most())
+}
+
+/// `x` and `top`: the corner of the page's area as it is drawn. `o`: how far all tabs is open.
+fn grid(s: St, mut v: ui.View<Msg>, pal: Pal, all: Vec<Shelf>, x: f32, top: f32, o: f32) {
+    if !s.grid.on && o <= 0.004 { return }
+    let room = ui.Size { w: std.f32.max(s.win.w - x - PAD, 80.0), h: std.f32.max(s.win.h - top - PAD, 80.0) }
+    // Never quite nothing, or its keys would not be heard.
+    let seen = v.style(ui.Style { opacity: std.f32.clamp(o, UNSEEN, 1.0) })
+    v.stack("grid", ui.Box { h: .Fill, pad: ui.Insets { left: x, top, right: PAD, bottom: PAD }, style: seen }) { mut v =>
+        if s.grid.on { grid_catch(mut v) } else { v.decorative() }
+        for h in all { grid_space(s, mut v, pal, h, room, s.grid.on && o == 1.0) }
+    }
+}
+
+/// The keys, and a click beside the tiles.
+priv fn grid_catch(mut v: ui.View<Msg>) {
+    v.key(.Escape, ui.Mods {}, .GridShut)
+    v.key(.Enter, ui.Mods {}, .GridGo)
+    v.key(.Left, ui.Mods {}, .GridStep { dx: -1, dy: 0 })
+    v.key(.Right, ui.Mods {}, .GridStep { dx: 1, dy: 0 })
+    v.key(.Up, ui.Mods {}, .GridStep { dx: 0, dy: -1 })
+    v.key(.Down, ui.Mods {}, .GridStep { dx: 0, dy: 1 })
+    v.rect("out", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+    v.on_input_masked(ui.InputMask.of(.Down).with(.Wheel)) { move e => match e.kind { .Down { button: .Left, .. } => .Send(Msg.GridShut), .Wheel { dy, precise, .. } => .Send(rolls(dy, precise)), _ => .Take } }
+}
+
+priv fn rolls(dy: f32, precise: bool) -> Msg { .GridRoll { dy, how: if precise { .Finger } else { .Wheel } } }
+
+/// What the pointer does to a tile besides picking it. 0: the "+", which has no menu and can't be closed. Here and not on
+/// what holds them all, which lies over the sidebar too.
+priv fn tile_presses(mut v: ui.View<Msg>, id: u64) {
+    v.on_input_masked(ui.InputMask.of(.Down).with(.Wheel)) { move e =>
+        match e.kind {
+            .Wheel { dy, precise, .. } => .Send(rolls(dy, precise))
+            .Down { button: .Right, .. } => if id == 0 { .Take } else { .Send(Msg.Menu { x: e.rect.x + e.x, y: e.rect.y + e.y, tab: id }) }
+            .Down { button: .Middle, .. } => if id == 0 { .Take } else { .Send(Msg.Close { id }) }
+            _ => .Pass
+        }
+    }
+}
+
+/// The tiles of one space, which passes to the side as its shelf does. `still`: nothing is on its way.
+priv fn grid_space(s: St, mut v: ui.View<Msg>, pal: Pal, h: Shelf, room: ui.Size, still: bool) {
+    let sp = s.spaces[h.at]
+    let here = h.at == s.space
+    let ids = s.tiles(sp.id)
+    let l = s.lay_in(sp.id, room)
+    let top = v.spring("top-${sp.key()}", if here { s.grid.top } else { sp.tiles_top }, match s.rolled { .Wheel => WHEEL, .Finger => FINGER, .Show => PILL })
+    let ring = (ui.Rect.zero(), 0.0f32)
+    for k in 0..ids.len() + 1 {
+        let r = l.cell(k).offset(h.off * room.w, -top)
+        // What nobody can see is left out, but not what was seen a moment ago: it would fade where it was.
+        if r.bottom() + TILE_NAME < -room.h || r.y > room.h * 2.0 { continue }
+        let id = if k < ids.len() { ids[k] } else { 0 }
+        let key = if id == 0 && !here { "more" } else { "tile" }
+        // Not those that pass by under a pointer that stands still.
+        let hot = s.grid.on && h.off == 0.0 && v.hover_within(v.id_at(key, id))
+        let grown = ui.clamp01(v.spring("$key-$id", if hot { 100.0 } else { 0.0 }, QUICK) / 100.0)
+        // What goes with all the others must not stay behind.
+        let fades = still && h.off == 0.0 && id != 0
+        let st = v.style(ui.Style { clip_children: true, fade_exit: fades, transition: if fades { .Curve(LEAVE) } else { .Inherit } })
+        v.col_at(key, id, ui.Box { style: st, ..stand(ui.Rect.new(r.x, r.y, r.w, r.h + TILE_NAME)) }) { mut v =>
+            if s.find(id) is .Some(i) { tile(mut v, pal, s.tabs[i], r, sp.at == id || sp.beside == id, hot, grown) } else { plus_tile(mut v, pal, r, grown) }
+        }
+        if here && id == s.grid.pick { ring = (r, grown) }
+    }
+    let (r, grown) = ring
+    if r.w <= 0.0 { return }
+    v.col("ring", ui.Box { style: v.style(ui.Style { clip_children: true }), ..stand(ui.Rect.new(r.x - 1.0, r.y - 1.0, r.w + 2.0, r.h + 2.0)) }) { mut v =>
+        v.decorative()
+        let st = v.style(ui.Style { radius: TILE_ROUND + 1.0, border_w: 3.0, border: .Some(pal.accent), scale: mix(1.0, TILE_GROWN, grown) })
+        v.rect("at", ui.Box { w: fixed(r.w + 2.0), h: fixed(r.h + 2.0), style: st })
+    }
+}
+
+/// How large a tile is under the pointer.
+priv const TILE_GROWN: f32 = 1.02
+
+/// Picture and name of a tab. `on`: it is on show. `grown`: how far it is under the pointer, `hot`, or on its way from there.
+priv fn tile(mut v: ui.View<Msg>, pal: Pal, t: Tab, r: ui.Rect, on: bool, hot: bool, grown: f32) {
+    let sheet = v.style(ui.Style {
+        radius: TILE_ROUND, clip_children: true, scale: mix(1.0, TILE_GROWN, grown), gradient: .Some(ui.Gradient { from: pal.blank, to: pal.blank_low, vertical: true })
+        shadow_blur: 26.0, shadow_dy: 7.0, shadow_alpha: mix(0.16, 0.42, pal.dark)
+    })
+    v.stack("at", ui.Box { w: fixed(r.w), h: fixed(r.h), style: sheet }) { mut v =>
+        tile_page(mut v, pal, t, r.w)
+        v.button_box("hit", t.name(), .Fill, .Fill, v.style(bare_button(TILE_ROUND, ui.Color.clear(), ui.Color.clear())), .Pick { id: t.id })
+        if hot || grown > 0.01 {
+            placed(mut v, "x", ui.Rect.new(r.w - 32.0, 8.0, 24.0, 24.0)) { mut v =>
+                if !hot { v.decorative() }
+                let knob = v.style(ui.Style {
+                    font: font(0.0, 0), corners: .Capsule, pad: ui.Insets.zero(), bg: .Some(pal.sheet), hover_bg: .Some(ask_ghost(pal, 0.12)), pressed_bg: .Some(ask_ghost(pal, 0.22))
+                    border_w: 1.0, border: .Some(pal.sheet_line), opacity: grown
+                })
+                v.button_box("hit", if t.pinned { "Put to sleep" } else { "Close tab" }, .Fill, .Fill, knob, .Close { id: t.id })
+                v.row("face", ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { opacity: grown }) }) { mut v => v.decorative(); icon(mut v, "i", .Close, 14.0, pal.ink) }
+            }
+        }
+    }
+    tile_presses(mut v, t.id)
+    let face = font(12.5, FACE_MED)
+    let note = if t.ask.open { 15.0 } else { 0.0 }
+    let w = std.f32.ceil(std.f32.min(v.measure_text(t.name(), face) * 1.03 + 1.0, r.w - 21.0 - note))
+    v.row("name", tile_foot(r, 21.0 + w + note)) { mut v =>
+        badge(mut v, "b", t, 14.0, pal)
+        v.text_box("t", t.name(), fixed(w), .Hug, v.style(text_style(12.5, FACE_MED, if on { pal.ink } else { pal.soft })))
+        if t.ask.open { ask_dot(mut v, pal) }
+    }
+    v.on_click(.Pick { id: t.id })
+    tile_presses(mut v, t.id)
+}
+
+/// The row below a picture for something `w` wide, which begins on a whole point in the middle of it.
+priv fn tile_foot(r: ui.Rect, w: f32) -> ui.Box {
+    let left = std.f32.max(std.f32.round(r.x + (r.w - w) * 0.5) - r.x, 0.0)
+    ui.Box { w: fixed(r.w), h: fixed(TILE_NAME), align: .Center, gap: 7.0, pad: ui.Insets { left, top: 4.0, right: 0.0, bottom: 0.0 } }
+}
+
+/// The page as it was drawn last, from its top. Without a picture its icon, and with an error a sign.
+priv fn tile_page(mut v: ui.View<Msg>, pal: Pal, t: Tab, w: f32) {
+    let failed = t.error != "" && !t.loading
+    let (pic, high) = if failed { (ui.ImageId.none(), 0.0f32) } else if !t.img.is_none() { (t.img, w * t.ih / t.iw) }
+        else if t.thumb_w > 0.0 { (t.thumb, w * t.thumb_h / t.thumb_w) } else { (ui.ImageId.none(), 0.0f32) }
+    if !pic.is_none() {
+        // A page that hasn't said anything yet has no background of its own.
+        if t.began { v.rect("ground", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(t.bg, 1.0)) }) }) }
+        v.image("pic", ui.Size { w, h: high }, pic)
+        return
+    }
+    v.row("face", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.decorative()
+        if failed { icon(mut v, "i", .Warn, 40.0, pal.accent, 1.1) } else { badge(mut v, "b", t, 40.0, pal) }
+    }
+}
+
+priv fn plus_tile(mut v: ui.View<Msg>, pal: Pal, r: ui.Rect, grown: f32) {
+    v.stack("at", ui.Box { w: fixed(r.w), h: fixed(r.h), style: v.style(ui.Style { scale: mix(1.0, TILE_GROWN, grown) }) }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(pal.well), ..bare_button(TILE_ROUND, pal.hover, pal.lit) })
+        v.button_box("hit", "New tab", .Fill, .Fill, st, .BarOpen { edit: false })
+        v.row("face", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.decorative(); icon(mut v, "i", .Plus, 22.0, pal.soft) }
+    }
+    tile_presses(mut v, 0)
+    let w = std.f32.ceil(v.measure_text("New tab", font(12.5, FACE_MED)) * 1.03 + 1.0)
+    v.row("name", tile_foot(r, w)) { mut v => word(mut v, "t", "New tab", 12.5, FACE_MED, pal.soft) }
+    v.on_click(.BarOpen { edit: false })
+    tile_presses(mut v, 0)
+}

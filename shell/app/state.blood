@@ -99,6 +99,8 @@ pub struct Space {
     /// What its list goes by in the window. The heir of a removed space has that one's, so that the one list becomes the
     /// other. 0: its own number.
     list: u64 = 0
+    /// How far its tiles were scrolled when the window went to another space.
+    tiles_top: f32 = 0.0
 }
 
 fn Space.key(p: Space) -> u64 { if p.list != 0 { p.list } else { p.id } }
@@ -113,7 +115,7 @@ pub enum Hit {
 }
 
 @derive(Copy, Eq)
-pub enum Act { Split, Theme, Space, CopyUrl, Pin, Reload, CloseTab, Reopen, Sidebar }
+pub enum Act { Split, Theme, Space, CopyUrl, Pin, Reload, CloseTab, Reopen, Sidebar, Tabs }
 
 pub struct Bar {
     open: bool = false
@@ -168,6 +170,7 @@ pub struct St {
     on_beside: bool = false
     share_from: f32 = 0.0
     bar: Bar = Bar {}
+    grid: Grid = Grid {}
     menu: Option<Menu> = .None
     /// The menu of a page, once the page has said what is selected or isn't answering; since when, and for which press.
     soon: Option<Menu> = .None
@@ -314,6 +317,14 @@ pub enum Msg {
     OpenLink { url: str }
     CopyText { text: str, said: str }
     ToastOver { n: u64 }
+    /// Opens all tabs, or goes back.
+    Grid
+    GridShut
+    /// To the next tile across or down.
+    GridStep { dx: i64, dy: i64 }
+    /// To the picked one.
+    GridGo
+    GridRoll { dy: f32, how: Roll }
     Page { id: u64, ev: ui.InputEvent }
     Choice { ev: ui.InputEvent }
     /// A click on one of the answers to a page, and Enter or Escape for one.
@@ -466,6 +477,7 @@ fn St.lands(s: St, id: u64, x: f32) -> bool {
 /// Put a tab on show, in the place that has the keyboard.
 fn St.show(mut s: St, id: u64) {
     let .Some(i) = s.find(id) else { return }
+    s.grid.on = false
     if s.tabs[i].space != s.here() {
         s.resizing = false
         for k in 0..s.spaces.len() { if s.spaces[k].id == s.tabs[i].space { s.space = k } }
@@ -551,6 +563,7 @@ fn St.close(mut s: St, id: u64) {
     let order = s.walk_of(s.tabs[i].space)
     if s.drag is .Some(d) && d.id == id { s.drag = .None }
     if s.menu is .Some(m) && m.tab == id { s.menu = .None }
+    if s.grid.pick == id { s.grid.pick = neighbour(order, id, s) }
     for k in 0..s.spaces.len() {
         // The keyboard is in the space on show; splits elsewhere don't move it.
         if s.spaces[k].beside == id {
@@ -678,6 +691,7 @@ fn St.follow(mut s: St) {
     // One sidebar takes the place of the other, and with it goes what the pointer holds there: not while it does.
     if s.docks && s.drag is .None && s.naming is .None && s.now >= s.dock_at + DOCK_NS { s.docks = false }
     s.bring_into_view()
+    s.keep_grid()
     if s.menu is .Some(m) {
         let rows = menu_rows(s, m)
         s.menu_was = .Some(m.clone())

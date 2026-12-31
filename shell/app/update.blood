@@ -23,11 +23,13 @@ fn to_page(s: St, mut cmds: ui.Cmds<Msg>) {
     let .Some(i) = s.focused_ix() else { return }
     if s.bar.open { return }
     let a: view Ask = s.tabs[i].ask
-    cmds.focus(if a.open && a.kind == "prompt" { ask_field_key(s) } else { s.page_key() })
+    // A question under all tabs waits.
+    cmds.focus(if !s.grid.on && a.open && a.kind == "prompt" { ask_field_key(s) } else { s.page_key() })
 }
 
 priv fn to_space(mut s: St, at: u64) {
     if at >= s.spaces.len() || at == s.space { return }
+    s.spaces[s.space].tiles_top = s.grid.top
     s.space = at
     s.on_beside = false
     s.drag = .None
@@ -36,6 +38,7 @@ priv fn to_space(mut s: St, at: u64) {
     if id != 0 { s.wake(id) }
     let b = s.spaces[at].beside
     if b != 0 { s.wake(b) }
+    if s.grid.on { s.grid_start() }
 }
 
 fn update(mut s: St, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
@@ -45,7 +48,7 @@ fn update(mut s: St, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
 
 priv fn act(mut s: St, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     let small = msg is .Nothing | .Tick | .Roll { .. } | .Hint { .. } | .Page { .. } | .Peek { .. } | .Choice { .. } | .AskEdit { .. } | .AskKey { .. } | .AskStep { .. } | .AskFocus { .. }
-        | .NameFocus | .NameEdit { .. } | .FindOpen | .FindShut | .FindEdit { .. } | .FindStep { .. } | .FindFocus { .. }
+        | .NameFocus | .NameEdit { .. } | .FindOpen | .FindShut | .FindEdit { .. } | .FindStep { .. } | .FindFocus { .. } | .GridStep { .. } | .GridRoll { .. }
     if !small { s.changed = true }
     // Whatever else is done, the menu of a field isn't what it's about.
     if !small && !(msg is .ToastOver { .. } | .Win { .. }) { s.shut_choice() }
@@ -61,7 +64,9 @@ priv fn act(mut s: St, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Win { info } => {
             if info.w != s.win.w || info.h != s.win.h || !info.focused { s.shut_choice() }
             if info.w != s.win.w || info.h != s.win.h { s.said.open = false }
+            let turned = info.w != s.win.w || info.h != s.win.h
             s.win = info
+            if turned { s.grid_bring() }
         }
         .Side | .Stay => {
             s.side_on = !s.side_on
@@ -71,6 +76,7 @@ priv fn act(mut s: St, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             // Whatever is being dragged there goes with it, and nothing says so.
             s.drag = .None
             s.resizing = false
+            s.grid_bring()
             to_page(s, mut cmds)
         }
         .Peek { on } => if s.peek != on && s.drag is .None && s.menu is .None && s.naming is .None { s.peek = on }
@@ -241,6 +247,16 @@ priv fn act(mut s: St, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.say(said, mut cmds)
         }
         .ToastOver { n } => if n == s.toast_n { s.toast = "" }
+        .Grid => {
+            s.menu = .None
+            s.bar.open = false
+            if s.grid.on { s.grid.on = false } else { grid_open(mut s, mut cmds) }
+            to_page(s, mut cmds)
+        }
+        .GridShut => { s.grid.on = false; to_page(s, mut cmds) }
+        .GridStep { dx, dy } => s.grid_step(dx, dy)
+        .GridGo => if s.grid.pick == 0 { bar_open(mut s, false, mut cmds) } else { s.show(s.grid.pick); to_page(s, mut cmds) }
+        .GridRoll { dy, how } => s.grid_roll(if how == .Wheel { dy * NOTCH } else { dy }, how)
         .Page { id, ev } => page_input(mut s, id, ev, mut cmds)
         .Choice { ev } => choice_input(mut s, ev)
         .Answer { id, how } => { s.answer(id, how); to_page(s, mut cmds) }
@@ -286,6 +302,7 @@ priv fn split(mut s: St, id: u64) {
         if i + 1 < v.len() { other = v[i + 1] } else if i > 0 { other = v[i - 1] }
     }
     if other == 0 || other == at { return }
+    s.grid.on = false
     s.spaces[k].beside = other
     s.spaces[k].share = 0.5
     s.on_beside = true

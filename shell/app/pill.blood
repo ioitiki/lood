@@ -70,11 +70,7 @@ fn pill_at(w: f32, group: f32, mac: bool) -> Pill {
 fn Pill.pin(p: Pill, k: u64) -> ui.Rect { p.side.offset(94.0 + PIN_STEP * k.to_f32(), 0.0) }
 
 /// How many tabs of a space are open: its rows, and the pins that are awake.
-fn St.count(s: St, space: u64) -> u64 {
-    let n: u64 = 0
-    for id in s.walk_of(space) { if s.awake(id) { n += 1 } }
-    n
-}
+fn St.count(s: St, space: u64) -> u64 { s.tiles(space).len() }
 
 /// Whether a row that is not on show asks something.
 fn St.calls(s: St, space: u64) -> bool {
@@ -214,7 +210,7 @@ fn counter(s: St, mut v: ui.View<Msg>, pal: Pal, space: u64, lit: f32, a: f32 = 
             font: font(0.0, 0), corners: .Capsule, pad: ui.Insets.zero()
             bg: .Some(pal.lit.with_alpha(pal.lit.a * lit)), hover_bg: .Some(ui.Color.mix_srgb(pal.hover, touched, lit)), pressed_bg: .Some(touched)
         })
-        v.button_box("hit", if n == 1 { "1 tab" } else { "$n tabs" }, .Fill, .Fill, st, .BarOpen { edit: false })
+        v.button_box("hit", if n == 1 { "1 tab" } else { "$n tabs" }, .Fill, .Fill, st, .Grid)
         v.row("face", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 5.0 }) { mut v =>
             v.decorative()
             let ink = ui.Color.mix_srgb(pal.faint, pal.ink, lit)

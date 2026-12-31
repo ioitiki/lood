@@ -2161,3 +2161,185 @@ test "a press that hardly moves says nothing" {
     assert ways(pts([(300.0, 200.0), (300.0, 340.0)])) == "D" && ways(pts([(300.0, 200.0), (300.0, 340.0), (300.0, 200.0)])) == "DU"
     assert ways(pts([(300.0, 200.0), (400.0, 300.0)])) == "?"
 }
+
+/// `with_tabs` in a window of 1200 by 800, at the page of the last one.
+priv fn gridded(n: u64) -> (St, Vec<u64>) {
+    let (s, ids) = with_tabs(n)
+    s.win = ui.WindowInfo { w: 1200.0, h: 800.0 }
+    s.now = 1_000_000_000
+    send(mut s, .Grid)
+    (s, ids)
+}
+
+/// Whether the picked tile, with its name, lies within the area.
+priv fn picked_in_view(s: St) -> bool {
+    let k = s.tiles(s.here()).find_index({ x => x == s.grid.pick }) ?? s.tiles(s.here()).len()
+    let r = s.lay().cell(k)
+    r.y >= s.grid.top && r.bottom() + TILE_NAME <= s.grid.top + s.area().h
+}
+
+test "all tabs shows what is awake, in the order of Ctrl Tab" {
+    let (s, ids) = with_tabs(3)
+    let pin = s.pin_ids(1)[1]
+    s.wake(pin)
+    assert s.tiles(s.here()) == [pin, ids[0], ids[1], ids[2]]
+    assert s.count(s.here()) == 4 && s.tiles(s.spaces[1].id).is_empty()
+}
+
+test "it opens on the tab on show and closes again" {
+    let (s, ids) = with_tabs(3)
+    send(mut s, .Pick { id: ids[1] })
+    send(mut s, .Grid)
+    assert s.grid.on && s.grid.pick == ids[1]
+    send(mut s, .Grid)
+    assert !s.grid.on
+    send(mut s, .Grid)
+    send(mut s, .GridShut)
+    assert !s.grid.on && s.focused() == ids[1]
+    send(mut s, .ToSpace { at: 1 })
+    send(mut s, .Grid)
+    assert s.grid.on && s.grid.pick == 0
+}
+
+test "whatever puts a page on show closes it" {
+    for k in 0..12u64 {
+        let (s, ids) = with_tabs(3)
+        s.now = 1_000_000_000
+        if k == 5 { send(mut s, .CloseThis) }
+        send(mut s, .Grid)
+        assert s.grid.on
+        if k == 9 {
+            send(mut s, .BarOpen { edit: true })
+            assert s.grid.on
+            s.bar.hits = [Hit.Go { url: "https://b.com/" }]
+        }
+        send(mut s, match k {
+            0 => .Pick { id: ids[0] }, 1 => .Step { by: 1 }, 2 => .PickAt { n: 1 }, 3 => .Dial { url: "https://a.com/" }
+            4 => .OpenLink { url: "https://a.com/" }, 5 => .Reopen, 6 => .Split { id: 0 }, 7 => .FindOpen, 8 => .NewSpace
+            9 => .BarGo, 10 => .Pick { id: ids[2] }, _ => .FindStep { by: 1 }
+        })
+        assert "$k ${s.grid.on}" == "$k false"
+    }
+}
+
+test "and the rest leaves it open" {
+    let (s, ids) = gridded(4)
+    let all: [Msg; 8] = [.Close { id: ids[0] }, .Close { id: ids[3] }, .CloseThis, .ToSpace { at: 1 }, .Theme, .Side, .Side, .Pin { id: ids[1] }]
+    for m in all {
+        send(mut s, m.clone())
+        assert s.grid.on
+    }
+}
+
+test "arrows go from tile to tile" {
+    let (s, ids) = gridded(5)
+    assert s.lay().cols == 3
+    let at = [ids[0], ids[1], ids[2], ids[3], ids[4], 0]
+    for x in [(0u64, 1i64, 0i64, 1u64), (1, 0, 1, 4), (2, 1, 0, 3), (3, -1, 0, 2), (4, 0, 1, 4), (4, 1, 0, 5), (5, 1, 0, 5), (0, -1, 0, 0), (1, 0, -1, 1), (5, 0, -1, 2), (2, 0, 1, 5)] {
+        s.grid.pick = at[x.0]
+        send(mut s, .GridStep { dx: x.1, dy: x.2 })
+        assert "${x.0}: ${s.grid.pick}" == "${x.0}: ${at[x.3]}"
+    }
+    // The row below is shorter.
+    let (few, own) = gridded(4)
+    few.grid.pick = own[2]
+    send(mut few, .GridStep { dx: 0, dy: 1 })
+    assert few.lay().cols == 3 && few.grid.pick == 0
+}
+
+test "Enter goes to the picked one, on the + to the bar" {
+    let (s, ids) = gridded(3)
+    s.grid.pick = ids[0]
+    send(mut s, .GridGo)
+    assert !s.grid.on && s.focused() == ids[0]
+    send(mut s, .Grid)
+    s.grid.pick = 0
+    send(mut s, .GridGo)
+    assert s.grid.on && s.bar.open && s.bar.edit == 0
+    send(mut s, .BarShut)
+    assert s.grid.on
+}
+
+test "with sixty tabs it opens where the one on show is, and the wheel stops at the ends" {
+    let (s, ids) = with_tabs(60)
+    s.win = ui.WindowInfo { w: 1200.0, h: 800.0 }
+    send(mut s, .Pick { id: ids[49] })
+    send(mut s, .Grid)
+    assert s.grid.top > 0.0 && picked_in_view(s)
+    send(mut s, .GridRoll { dy: 100000.0, how: .Finger })
+    assert s.grid.top == s.grid_most() && s.grid_most() > 0.0
+    send(mut s, .GridRoll { dy: -100000.0, how: .Wheel })
+    assert s.grid.top == 0.0
+    // Moving the ring brings it back into view.
+    send(mut s, .GridStep { dx: 1, dy: 0 })
+    assert s.grid.pick == ids[50] && picked_in_view(s)
+    for _i in 0..20u64 { send(mut s, .GridStep { dx: 0, dy: 1 }) }
+    assert picked_in_view(s) && s.grid.top == s.grid_most()
+    for _i in 0..20u64 { send(mut s, .GridStep { dx: 0, dy: -1 }) }
+    assert s.grid.top == 0.0
+}
+
+test "the ring is always on something" {
+    let (s, ids) = gridded(5)
+    s.grid.pick = ids[1]
+    send(mut s, .Close { id: ids[1] })
+    assert s.grid.pick == ids[2]
+    s.close(ids[2])
+    s.settle()
+    assert s.grid.pick == ids[3]
+    // A pin that stops by itself is asleep.
+    let pin = s.pin_ids(1)[0]
+    s.wake(pin)
+    s.grid.pick = pin
+    s.tabs[s.find(pin) ?? 0].live = false
+    s.settle()
+    assert s.grid.pick == s.focused()
+    for id in ids { s.close(id) }
+    s.settle()
+    assert s.grid.on && s.grid.pick == 0 && s.grid.top == 0.0
+    send(mut s, .GridStep { dx: 1, dy: 1 })
+    send(mut s, .GridGo)
+    assert s.bar.open
+    // Many of them go while it is scrolled to the end.
+    let (many, _own) = gridded(60)
+    let left = many.row_ids(1)
+    send(mut many, .GridRoll { dy: 100000.0, how: .Finger })
+    for i in 2..60u64 { many.close(left[i]) }
+    many.settle()
+    assert many.grid.top == 0.0 && many.grid_most() == 0.0
+}
+
+test "each space has its own tiles" {
+    let (s, ids) = gridded(3)
+    send(mut s, .ToSpace { at: 1 })
+    assert s.grid.pick == 0
+    send(mut s, .GridStep { dx: 1, dy: 0 })
+    assert s.grid.pick == 0
+    send(mut s, .ToSpace { at: 0 })
+    assert s.grid.pick == ids[2]
+}
+
+test "the page is left alone" {
+    let (s, ids) = with_tabs(1)
+    let id = ids[0]
+    s.now = 5_000_000_000
+    s.tabs[0].touched = s.now
+    s.over = id
+    s.held = 1
+    s.tip = "A link"
+    s.hint = id
+    s.said = Said { open: true, tab: id, text: "Fill in this field" }
+    s.choice = Choice { open: true, tab: id, id: 3 }
+    s.menu = .Some(Menu { x: 9.0, y: 9.0, tab: id, page: true })
+    let i = s.find(id) ?? 0
+    s.tabs[i].link = "https://b.com/"
+    assert s.link_up()
+    send(mut s, .Grid)
+    assert told(s, id, "leave") is .Some(_) && told(s, id, "up") is .Some(c) && c.buttons == 0
+    assert told(s, id, "pick") is .Some(c) && c.at == -1
+    assert s.over == 0 && s.held == 0 && s.tip == "" && !s.link_up() && !s.choice.open && !s.said.open && s.hint == 0 && s.menu is .None
+    // What the page still had to say doesn't come.
+    s.said = Said { open: true, tab: id, text: "Fill in this field" }
+    s.settle()
+    assert !s.said.open
+}

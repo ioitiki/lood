@@ -25,7 +25,11 @@ fn draw(s: St, mut v: ui.View<Msg>) {
         if k < 0.5 && left > 0.004 {
             shifted(mut v, "side", s.side_w, -26.0 * f.p, { mut v => side(s, mut v, pal, s.side_w, all, tides, out, k) }, left)
         }
-        area(s, mut v, pal, x)
+        // The upper edge is quicker than the left one: the page is out of the way of what flies into the pill.
+        let top = v.spring("top", s.card_top(), CLEAR)
+        let o = v.spring("grid", if s.grid.on { 100.0 } else { 0.0 }, GLIDE) / 100.0
+        area(s, mut v, pal, x, top, std.f32.max(1.0 - o, UNSEEN))
+        grid(s, mut v, pal, all, x, top, o)
         if s.side_on { divider(mut v, pal, "edge", s.side_w - PAD, PAD, { ev => .Some(Msg.SideDrag { ev }) }) }
         if out { pill(s, mut v, pal, all, tides, f, k) }
         look_in(s, mut v, pal, all, tides, k, 1.0 - open)
@@ -121,6 +125,7 @@ priv fn shortcuts(mut v: ui.View<Msg>, move turn: Msg) {
     v.key(.F { n: 5 }, ui.Mods {}, .Reload)
     v.key(.Char { ch: 'd' }, ctrl(), .PinThis)
     v.key(.Char { ch: 'c' }, ctrl_shift(), .CopyUrl)
+    v.key(.Char { ch: 'a' }, ctrl_shift(), .Grid)
     v.key(.Char { ch: '\\' }, ctrl(), .Split { id: 0 })
     // The system has Command with Tab on a Mac.
     v.key(.Tab, if on_mac() { ui.Mods { ctrl: true } } else { ctrl() }, .Step { by: 1 })
