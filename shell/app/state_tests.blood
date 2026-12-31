@@ -559,8 +559,9 @@ priv fn pressed(move kind: ui.InputKind, mods: ui.Mods) -> ui.InputEvent {
 
 test "a page gets what is typed, the window its chords" {
     assert page_wants(pressed(.Text { text: "2" }, ui.Mods {})) && page_wants(pressed(.Text { text: "A" }, ui.Mods { shift: true }))
-    assert !page_wants(pressed(.Text { text: "2" }, ui.Mods { opt: true }))
-    assert !page_wants(pressed(.Key { key: .Left, repeat: false }, ui.Mods { opt: true }))
+    // Alt with a digit is a space, and with an arrow the way back. On a Mac Option types, and goes word by word.
+    assert page_wants(pressed(.Text { text: "2" }, ui.Mods { opt: true })) == on_mac()
+    assert page_wants(pressed(.Key { key: .Left, repeat: false }, ui.Mods { opt: true })) == on_mac()
     assert page_wants(pressed(.Key { key: .Down, repeat: false }, ui.Mods { opt: true })) && page_wants(pressed(.Key { key: .F { n: 4 }, repeat: false }, ui.Mods {}))
     assert !page_wants(pressed(.Key { key: .F { n: 5 }, repeat: false }, ui.Mods {})) && !page_wants(pressed(.Key { key: .F { n: 4 }, repeat: false }, ui.Mods { opt: true }))
     assert page_wants(pressed(.Key { key: .Char { ch: 'c' }, repeat: false }, ui.Mods { cmd: true }))
