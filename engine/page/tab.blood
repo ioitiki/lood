@@ -420,7 +420,7 @@ fn obey(mut t: Tab, mut p: web.Page, fd: std.os.Fd, c: Cmd) -> bool needs { std.
             if p.open_heap(p.top) is .Some(h) { web.user_shown(mut p.runtimes[h.ix], c.on); p.close_heap(h) }
             // Out of sight there are no frames to speak of.
             p.host.o.frame_ns = if c.on { FRAME_LEAST } else { 1_000_000_000 }
-            if c.on { t.kept = .None } else { t.drop_pane() }
+            if c.on { t.kept = .None } else { t.drop_pane(); p.host.paint_cache.rest() }
         }
         "dark" => if p.host.o.dark != c.on { p.host.o.dark = c.on; dark_changed(mut p); t.look_version = 0 }
         "find" => { find(mut t, mut p, c); tell_found(p, fd); t.sure = true }

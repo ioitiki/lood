@@ -93,14 +93,16 @@
      let show = p.cull
      if !(t.step_x > 0.0 && t.step_y > 0.0) { return }
      if !p.c.record && pic != NONE && (t.repeat_x || t.repeat_y) {
-@@ -398,6 +409,7 @@
+@@ -398,7 +409,8 @@
              .Pixels(bm) => { p.c.canvas.tile(bm,area,t.tile,gap,.Smooth,1.0,.SrcOver); return }
              .Encoded(e) => {
                  decode_once(mut p,pic,e,t.tile,rect(0.0,0.0,1.0,1.0))
+-                if p.cache.decoded.get_view(pic) is .Some(bm) { p.c.canvas.tile(bm,area,t.tile,gap,.Smooth,1.0,.SrcOver) }
 +                if e.moves { note_seen(mut p,pic,area) }
-                 if p.cache.decoded.get_view(pic) is .Some(bm) { p.c.canvas.tile(bm,area,t.tile,gap,.Smooth,1.0,.SrcOver) }
++                with_copies(mut p,pic,{ mut c,bm => c.tile(bm,area,t.tile,gap,.Smooth,1.0,.SrcOver) })
                  return
              }
+             _ => {}
 @@ -418,9 +430,12 @@
      }
      if !(nx >= 1.0) || !(ny >= 1.0) || !std.f32.is_finite(nx*ny) { return }
@@ -1871,6 +1873,200 @@
 +    let m = primary_metrics(mut db,ts)
 +    (max2(ts.size*1.2,m.ascent.round()+m.descent.round())+1.0)*ts.zoom
 +}
+--- a/paint/lood_reduced_tests.blood
++++ b/paint/lood_reduced_tests.blood
+@@ -0,0 +1,191 @@
++/// Copies of photos that were made smaller go when the photo does.
++namespace paint
++
++priv fn speckles(w: u32, h: u32, seed: u32) -> raster.Bitmap {
++    let b = raster.Bitmap.new(w, h)
++    let x = seed
++    for i in 0..b.px.len() {
++        x = x.wrapping_mul(1664525).wrapping_add(1013904223)
++        b.px[i] = if i % 4 == 3 { 255 } else { (x >> 24).to_u8() }
++    }
++    b
++}
++
++priv fn as_png(b: raster.Bitmap) -> Encoded {
++    let .Encoded(e) = probe(png_encode(b.clone()) ?? []) else { return Encoded { bytes: [], w: 0, h: 0 } }
++    move e
++}
++
++priv fn one_picture(move p: Picture) -> Images {
++    let im = Images.new()
++    let _ = im.add("one", move p)
++    move im
++}
++
++/// Picture 0 on a new canvas, as a page with this cache shows it.
++priv fn show(mut cache: Cache, im: Images, to: base.Rect) -> raster.Bitmap {
++    let db = fonts.FontDb.new()
++    let canvas = raster.Canvas.new(100, 100)
++    lend_filtered(mut canvas, mut cache)
++    let p = Painter {
++        c: Device { canvas: move canvas }, cache: std.mem.replace(mut cache, Cache.new()), m: base.IDENTITY
++        cull: rect(0.0, 0.0, 100.0, 100.0), states: [], depth: 0, text_mask: false
++    }
++    paint_picture(mut p, mut db, im, 0, to, rect(0.0, 0.0, 1.0, 1.0), .Smooth, 1.0)
++    p.cache.make_room(40_000)
++    cache = move p.cache
++    take_filtered(mut p.c.canvas, mut cache)
++    p.c.canvas.finish()
++}
++
++/// The same with nothing kept: `bm` straight onto a canvas.
++priv fn plainly(bm: raster.Bitmap, to: base.Rect) -> raster.Bitmap {
++    let c = raster.Canvas.new(100, 100)
++    draw_bitmap(mut c, bm, to, rect(0.0, 0.0, 1.0, 1.0), .Smooth, 1.0)
++    c.finish()
++}
++
++priv fn same(a: raster.Bitmap, b: raster.Bitmap) -> bool { a.w == b.w && a.h == b.h && a.px == b.px }
++
++/// Whether `out` shows the pixels that are decoded now.
++priv fn is_up_to_date(cache: Cache, out: raster.Bitmap) -> bool {
++    match cache.decoded.get_view(0) {
++        .Some(bm) => same(out, plainly(bm, SMALL))
++        .None => false
++    }
++}
++
++/// 1.6 times smaller, so that it takes a halved copy too.
++priv const SMALL: base.Rect = base.Rect { x: 1.0, y: 2.0, w: 90.0, h: 85.0 }
++
++test "a photo is drawn from copies, and looks as if it weren't" {
++    let photo = speckles(144, 136, 1)
++    let im = one_picture(.Encoded(as_png(photo)))
++    let cache = Cache.new()
++    let sizes: Vec<u64> = []
++    for _ in 0..4 {
++        assert same(show(mut cache, im, SMALL), plainly(photo, SMALL))
++        sizes.push(cache.reduced.size())
++    }
++    // The halved copy at once, the rows from the second time on, and then no more.
++    assert sizes[0] > 0 && sizes[1] > sizes[0] && sizes[3] == sizes[1]
++}
++
++test "a canvas that is drawn to again is never shown from a copy" {
++    let cache = Cache.new()
++    let im = one_picture(.Pixels(speckles(144, 136, 1)))
++    for seed in 2u32..6 {
++        let now = speckles(144, 136, seed)
++        for _ in 0..3 { let _ = show(mut cache, im, SMALL) }
++        im.items[0] = .Pixels(now.clone())
++        assert same(show(mut cache, im, SMALL), plainly(now, SMALL))
++        assert cache.reduced.size() == 0
++    }
++}
++
++test "pixels that are put in the place of others are shown at once, and the old copies are gone" {
++    let (one, two) = (speckles(144, 136, 1), speckles(144, 136, 2))
++    let im = one_picture(.Encoded(as_png(one)))
++    let cache = Cache.new()
++    for _ in 0..3 { let _ = show(mut cache, im, SMALL) }
++    let full = cache.reduced.size()
++    cache.keep(0, two.clone())
++    assert cache.reduced.size() == 0
++    for _ in 0..3 { assert same(show(mut cache, im, SMALL), plainly(two, SMALL)) }
++    assert cache.reduced.size() == full
++}
++
++test "a photo that is needed larger than before isn't drawn from copies of the smaller one" {
++    let photo = speckles(576, 544, 3)
++    let im = one_picture(.Encoded(as_png(photo)))
++    let cache = Cache.new()
++    let little = base.Rect { x: 0.0, y: 0.0, w: 80.0, h: 75.0 }
++    for _ in 0..3 { let _ = show(mut cache, im, little) }
++    let narrow = cache.decoded.get_view(0) is .Some(b) && b.w < 576
++    assert narrow
++    // Only a part of it shows.
++    let large = base.Rect { x: -20.0, y: -30.0, w: 400.0, h: 380.0 }
++    for _ in 0..3 { assert same(show(mut cache, im, large), plainly(photo, large)) }
++    for _ in 0..3 { assert same(show(mut cache, im, little), plainly(photo, little)) }
++}
++
++test "a picture that arrives after it was shown broken is drawn" {
++    let photo = speckles(144, 136, 5)
++    let im = one_picture(.Broken)
++    let cache = Cache.new()
++    for _ in 0..3 { let _ = show(mut cache, im, SMALL) }
++    im.items[0] = .Encoded(as_png(photo))
++    for _ in 0..3 { assert same(show(mut cache, im, SMALL), plainly(photo, SMALL)) }
++}
++
++/// Two pictures of `w` by `h` in four colours, a tenth of a second each.
++priv fn two_pictures(w: u32, h: u32) -> Vec<u8> {
++    let out: Vec<u8> = std.bytes.of_str("GIF89a")
++    for v in [w, h] { out.push(v.to_u8()); out.push((v >> 8).to_u8()) }
++    // A palette of four for both.
++    for v in [0x81u8, 0, 0, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255] { out.push(v) }
++    let x: u32 = 77
++    for _ in 0..2 {
++        for v in [0x21u8, 0xF9, 4, 4, 10, 0, 0, 0, 0x2C, 0, 0, 0, 0] { out.push(v) }
++        for v in [w, h] { out.push(v.to_u8()); out.push((v >> 8).to_u8()) }
++        out.push(0)
++        out.push(2)
++        // Codes of three bits. The table is cleared before it has enough in it for longer ones.
++        let data: Vec<u8> = []
++        let bits: u32 = 0
++        let held: u32 = 0
++        let codes: Vec<u32> = []
++        for i in 0..w * h {
++            if i % 2 == 0 { codes.push(4) }
++            x = x.wrapping_mul(1664525).wrapping_add(1013904223)
++            codes.push(x >> 30)
++        }
++        codes.push(5)
++        for code in codes {
++            bits |= code << held
++            held += 3
++            if held >= 8 { data.push((bits & 255).to_u8()); bits >>= 8; held -= 8 }
++        }
++        if held > 0 { data.push(bits.to_u8()) }
++        for i in 0..data.len() {
++            if i % 255 == 0 { out.push(std.num.min(data.len() - i, 255).to_u8()) }
++            out.push(data[i])
++        }
++        out.push(0)
++    }
++    out.push(0x3B)
++    out
++}
++
++test "the next picture of an animated file is not drawn from copies of the one before" {
++    let im = one_picture(probe(two_pictures(144, 136)))
++    let moving = im.items[0] is .Encoded(e) && e.moves
++    assert moving
++    let cache = Cache.new()
++    let shown: Vec<raster.Bitmap> = []
++    for at in [1_000_000_000u64, 1_110_000_000] {
++        cache.reels.now = at
++        for _ in 0..3 {
++            let out = show(mut cache, im, SMALL)
++            assert is_up_to_date(cache, out)
++            shown.push(move out)
++        }
++    }
++    assert same(shown[0], shown[2]) && same(shown[3], shown[5]) && !same(shown[2], shown[3])
++}
++
++test "copies go with a photo that has to make room, and when nobody looks at the page" {
++    let im = one_picture(.Encoded(as_png(speckles(144, 136, 1))))
++    let cache = Cache.new()
++    for _ in 0..3 { let _ = show(mut cache, im, SMALL) }
++    assert cache.reduced.size() > 0
++    cache.rest()
++    assert cache.reduced.size() == 0
++    for _ in 0..3 { let _ = show(mut cache, im, SMALL) }
++    assert cache.reduced.size() > 0
++    // Many large ones came after it.
++    for ix in 1u32..=9 { cache.keep(ix, raster.Bitmap.new(4096, 2048)); let _ = cache.painted.insert(ix, cache.round) }
++    cache.round += 1
++    cache.make_room(0)
++    assert !cache.decoded.contains(0) && cache.reduced.size() == 0
++}
 --- a/paint/look.blood
 +++ b/paint/look.blood
 @@ -0,0 +1,510 @@
@@ -2949,14 +3145,16 @@
 +}
 --- a/paint/picture.blood
 +++ b/paint/picture.blood
-@@ -9,6 +9,7 @@
+@@ -9,7 +9,8 @@
          .Pixels(bm) => draw_bitmap(mut p.c.canvas, bm, dst, part, q, alpha)
          .Encoded(e) => {
              decode_once(mut p, ix, e, dst, part)
+-            if p.cache.decoded.get_view(ix) is .Some(bm) { draw_bitmap(mut p.c.canvas, bm, dst, part, q, alpha) }
 +            if e.moves { note_seen(mut p, ix, dst) }
-             if p.cache.decoded.get_view(ix) is .Some(bm) { draw_bitmap(mut p.c.canvas, bm, dst, part, q, alpha) }
++            with_copies(mut p, ix, { mut c, bm => draw_bitmap(mut c, bm, dst, part, q, alpha) })
          }
          .Vector(d) => {
+             if alpha < 1.0 { p.c.push_layer(alpha, .SrcOver, []) }
 @@ -34,24 +35,27 @@
  }
  
@@ -3529,7 +3727,7 @@
      priv cached_scene: Option<Scene> = .None
      priv scene_key: u64 = 0
      /// The document and style pass `cached_scene` was built from.
-@@ -19,9 +31,24 @@
+@@ -19,9 +31,28 @@
      priv scene_pass: u64 = 0
      /// Only callers that invalidate via `scene_for` / `forget_scene` opt into Scene reuse.
      priv scene_armed: bool = false
@@ -3548,6 +3746,10 @@
 +    pub growths: u64 = 0
 +    /// Shadows and blurs of the last pictures.
 +    priv filtered: raster.Filtered
++    /// Copies of decoded pictures that were drawn smaller, by the number that `Cache.keep` gives the pixels.
++    priv reduced: raster.Reduced = raster.Reduced.new()
++    priv numbers: Map<u32, u64> = Map.new()
++    priv last_number: u64 = 0
  }
  
 -pub fn Cache.new() -> Cache { Cache { glyphs: new_glyphs(), decoded: Map.new() } }
@@ -3555,7 +3757,7 @@
  
  /// Layout can change without a new document version, as when an image or font arrives.
  pub fn Cache.forget_scene(mut c: Cache) {
-@@ -46,7 +73,12 @@
+@@ -46,7 +77,12 @@
      mask_steps: u32 = 1_000_000
      project_budget: u64 = 16_777_216
      in_foreign: bool = false
@@ -3569,7 +3771,7 @@
      c: Device
      cache: Cache
      /// User space to device pixels.
-@@ -58,6 +90,8 @@
+@@ -58,6 +94,8 @@
      /// Drawing the mask for `background-clip: text`: text only, all of it black.
      text_mask: bool
      lcd: bool = false
@@ -3578,7 +3780,7 @@
  }
  
  /// Boxes nested deeper than this aren't painted, so a hostile page can't run the stack out.
-@@ -78,8 +112,8 @@
+@@ -78,8 +116,8 @@
  
  /// Fast invariant fingerprint for reusing `Scene` across top-level scroll frames.
  /// Returns `0` when caching is unsafe (synthetic fixtures with `doc.version == 0` or active animations).
@@ -3589,7 +3791,7 @@
      let h: u64 = 0x9E37_79B9_7F4A_7C15
      h = (h ^ doc.version).wrapping_mul(0xBF58_476D_1CE4_E5B9)
      h = (h ^ doc.root.ix.to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
-@@ -120,6 +154,9 @@
+@@ -120,6 +158,9 @@
      if h == 0 { 1 } else { h }
  }
  
@@ -3599,7 +3801,7 @@
  /// Give the caller a bounded visible decode batch. A scheduler may opt out
  /// of any job. Only exact-size requests can consume a result at draw time.
  pub fn render_jobs(mut cache:Cache,tree:layout.Tree,doc:dom.Document,styles:css.Styles,mut db:fonts.FontDb,images:Images,o:Options,
-@@ -140,22 +177,17 @@
+@@ -140,22 +181,17 @@
          raster.Canvas.over(raster.Bitmap { w, h, px: Vec.filled(w.to_u64() * h.to_u64() * 4, 255) })
      } else { raster.Canvas.new(w, h) }
      canvas.bound_work()
@@ -3628,7 +3830,7 @@
      let page = p.cull
      if parallel && !images.items.is_empty() {
          let jobs = plan_decodes(p.cache,v,page)
-@@ -178,14 +210,24 @@
+@@ -178,14 +214,25 @@
          paint_item(mut p, mut db, v, 0, 0)
      }
      p.cache.pending.clear()
@@ -3648,6 +3850,7 @@
 +    c.filtered = std.mem.replace(mut cache.filtered, raster.Filtered.new())
 +    c.filtered.next()
 +    c.keeps = true
++    cache.reduced.next()
 +}
 +
 +priv fn take_filtered(mut c: raster.Canvas, mut cache: Cache) {
@@ -3657,7 +3860,7 @@
  priv fn save(mut p: Painter) {
      p.c.save()
      p.states.push(State { m: p.m, cull: p.cull })
-@@ -266,19 +308,20 @@
+@@ -266,19 +313,20 @@
  priv fn paint_item(mut p: Painter, mut db: fonts.FontDb, v: View, ix: u32, base_box: u32) {
      if ix != 0 && !sees(p, v.scene.items[ix].reach) { return }
      if p.depth >= MAX_DEPTH { return }
@@ -3680,7 +3883,7 @@
          }
      } else if b != 0 && resolved(v.css,v.tree.boxes[b].style,css.prop.CLIP).is_some() {
          save(mut p)
-@@ -368,7 +411,7 @@
+@@ -368,7 +416,7 @@
      let b = v.scene.items[ix].box
      let inline = v.tree.boxes[b].kind is .Inline
      let kids: [u32] = v.scene.items[ix].kids
@@ -3689,7 +3892,7 @@
      let own = inline || ix == 0 || sees(p, v.scene.ink[b])
      if own && !inline {
          save(mut p)
-@@ -376,7 +419,7 @@
+@@ -376,7 +424,7 @@
          paint_decor(mut p, mut db, v, b)
          restore(mut p)
      }
@@ -3698,7 +3901,7 @@
      while k < count && v.scene.items[kids[k]].z < 0 {
          paint_item(mut p, mut db, v, kids[k], base_box)
          k += 1
-@@ -450,6 +493,7 @@
+@@ -450,6 +498,7 @@
              } else if k is .Inline {
                  // Its text comes with the lines. Floats and blocks inside it don't.
                  if v.tree.boxes[c].first != NONE { walk(mut p, mut db, v, c, phase) }
@@ -3706,7 +3909,7 @@
              } else if !(style(v, c).float is .None) && v.tree.boxes[c].node.is_some() {
                  if phase is .Floats { paint_atomic(mut p, mut db, v, c) }
              } else if !v.tree.boxes[c].inline_level {
-@@ -527,6 +571,7 @@
+@@ -527,6 +576,7 @@
      }
      walk(mut p, mut db, v, b, .Foreground)
      walk(mut p, mut db, v, b, .Outlines)
@@ -3856,18 +4059,40 @@
 +}
 --- a/paint/room.blood
 +++ b/paint/room.blood
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,59 @@
 +/// How much room decoded pictures get. The file stays, so one that went can be decoded again. Added by lood.
 +namespace paint
 +
 +/// Thirty to a hundred photos of 900x600: scrolling back over a gallery shouldn't have to decode them all again.
 +priv const DECODED_ROOM: u64 = 268_435_456
 +
++/// The pixels of picture `ix` go, and with them the copies that were made of them.
++priv fn Cache.forget_copies(mut c: Cache, ix: u32) {
++    if c.numbers.remove(ix) is .Some(number) { c.reduced.forget(number) }
++}
++
++/// Nobody looks at the page for now: let go of what is quickly made again.
++pub fn Cache.rest(mut c: Cache) { c.reduced = raster.Reduced.new() }
++
++/// Draw on `canvas` with the copies that are kept of picture `ix`.
++priv fn with_copies(mut p: Painter, ix: u32, draw: (mut raster.Canvas, raster.Bitmap) -> ()) {
++    if p.cache.decoded.get_view(ix) is .Some(bm) {
++        p.c.canvas.source = p.cache.numbers.lookup(ix) ?? 0
++        p.c.canvas.reduced = std.mem.replace(mut p.cache.reduced, raster.Reduced.new())
++        draw(mut p.c.canvas, bm)
++        p.cache.reduced = std.mem.replace(mut p.c.canvas.reduced, raster.Reduced.new())
++        p.c.canvas.source = 0
++    }
++}
++
 +/// Put a decoded picture where painting looks for it.
 +fn Cache.keep(mut c: Cache, ix: u32, move bm: raster.Bitmap) {
 +    let before = c.widest.lookup(ix) ?? 0
 +    if bm.w > before { let _ = c.widest.insert(ix, bm.w); if before != 0 { c.growths += 1 } }
 +    c.decoded_bytes += bm.px.len()
++    c.forget_copies(ix)
++    c.last_number += 1
++    let _ = c.numbers.insert(ix, c.last_number)
 +    if c.decoded.replace(ix, move bm) is .Some(old) { c.decoded_bytes -= std.num.min(old.px.len(), c.decoded_bytes) }
 +}
 +
@@ -3889,6 +4114,7 @@
 +        if c.decoded_bytes <= most - most / 8 { break }
 +        let gone = c.decoded.remove(x.1)
 +        if move gone is .Some(bm) { c.decoded_bytes -= std.num.min(bm.px.len(), c.decoded_bytes) }
++        c.forget_copies(x.1)
 +        let _ = c.painted.remove(x.1)
 +        let _ = c.reels.of.remove(x.1)
 +    }
