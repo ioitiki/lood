@@ -31,6 +31,9 @@ fn St.has_tile(s: St, id: u64) -> bool {
     s.awake(id) || s.space_ix(s.tabs[i].space) is .Some(k) && (s.spaces[k].at == id || s.spaces[k].beside == id)
 }
 
+/// The tab that a key for "this tab" means: under all tabs the one with the ring, 0 for the "+".
+fn St.meant(s: St) -> u64 { if s.grid.on { s.grid.pick } else { s.focused() } }
+
 /// The size of one tile's picture and where the first is, from the area's corner. `tall`: how high all of them are.
 @derive(Copy)
 pub struct Lay { cols: u64, w: f32, h: f32, x: f32, y: f32, tall: f32 }

@@ -135,7 +135,7 @@ and forward are <kbd>⌘[</kbd> and <kbd>⌘]</kbd>.
 | <kbd>Ctrl</kbd> <kbd>+</kbd> <kbd>-</kbd> <kbd>0</kbd> | zoom in, out, back to 100% |
 | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>C</kbd> | copy the address |
 | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>L</kbd> | light or dark |
-| <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd>, <kbd>Enter</kbd>, <kbd>Esc</kbd> | among all tabs: move, open, go back |
+| <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd>, <kbd>Enter</kbd>, <kbd>Ctrl</kbd> <kbd>W</kbd>, <kbd>Esc</kbd> | among all tabs: move, open, close the marked one, go back |
 
 Hold the right button on a page, draw an L, down and then right, and let go: the tab closes. That is why a page's
 right-click menu opens only when the button comes up. <kbd>Esc</kbd> calls a line off.

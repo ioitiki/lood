@@ -1223,6 +1223,20 @@ test "both halves of a split fly" {
     for k in 0..2u64 { assert off_by(last[k], halves[k]) < 0.5 }
 }
 
+test "a half whose split ends under all tabs is only in its tile" {
+    let (s, d, rows) = five()
+    d.tell(mut s, .Split { id: rows[3] })
+    d.tell(mut s, .Grid)
+    d.tick(mut s, 2000)
+    let half = ui.key("root").child("area").child(s.half(true)).child("page").child("all")
+    d.tell(mut s, .Unsplit)
+    for _i in 0..60u64 {
+        d.tick(mut s, 16)
+        assert d.air(half) == 0.0
+    }
+    assert d.scene.rect_of(grid_key()) is .None && d.scene.rect_of(s.page_key()) == .Some(s.area())
+}
+
 test "a tile that closes makes room" {
     let (s, d, rows) = five()
     d.tell(mut s, .Grid)

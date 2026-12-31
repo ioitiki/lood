@@ -14,7 +14,8 @@ struct Halves { one: Half, two: Half, pair: bool }
 /// `x` is where the first starts. Both slide when the sidebar or the split changes. `o`: how far all tabs is open.
 fn halves(s: St, mut v: ui.View<Msg>, x: f32, o: f32) -> Halves {
     let sp = s.spaces[s.space]
-    let split = v.spring("split", if sp.beside != 0 { 100.0 } else { 0.0 }, GLIDE) / 100.0
+    // One that ends under all tabs has nothing left to push out: the page is in its tile.
+    let split = v.spring("split", if sp.beside != 0 { 100.0 } else { 0.0 }, if sp.beside == 0 && o >= 0.999 { AT_ONCE } else { GLIDE }) / 100.0
     let full = std.f32.max(s.win.w - x - PAD, 80.0)
     let left = left_share(full, sp.share)
     let wl = mix(full, left, split)

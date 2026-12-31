@@ -2320,6 +2320,63 @@ test "and the rest leaves it open" {
     }
 }
 
+test "what means this tab means the one with the ring" {
+    // The fourth is on show, the ring on the second.
+    for k in 0..4u64 {
+        let (s, ids) = gridded(4)
+        s.grid.pick = ids[1]
+        let msg = match k { 0 => Msg.CloseThis, 1 => Msg.PinThis, 2 => Msg.CopyUrl, _ => Msg.Split { id: 0 } }
+        send(mut s, msg.clone())
+        let i = s.find(ids[1])
+        match k {
+            0 => { assert i is .None && s.focused() == ids[3] && s.grid.pick == ids[2] }
+            1 => { assert s.tabs[i ?? 0].pinned && !s.tabs[s.find(ids[3]) ?? 0].pinned }
+            2 => { assert s.clip is .Some(t) && t == "https://site1.com/" }
+            _ => { assert s.spaces[0].at == ids[3] && s.spaces[0].beside == ids[1] && s.focused() == ids[1] }
+        }
+        assert s.grid.on == (k < 3)
+        // On the "+" none is meant, but a split takes the nearest as ever.
+        let (bare, own) = gridded(4)
+        bare.grid.pick = 0
+        send(mut bare, msg.clone())
+        assert bare.tabs.len() == s.tabs.len() + (if k == 0 { 1 } else { 0 }) && bare.clip is .None && bare.pin_ids(1).len() == 4
+        assert bare.spaces[0].beside == (if k == 3 { own[2] } else { 0 }) && bare.grid.on == (k < 3)
+        // Without all tabs it is the one on show, wherever the ring was.
+        let (none, those) = gridded(4)
+        none.grid.pick = those[1]
+        none.grid.on = false
+        send(mut none, msg)
+        assert none.find(those[1]) is .Some(at) && !none.tabs[at].pinned && (k != 0 || none.find(those[3]) is .None)
+    }
+}
+
+test "closing three times in a row closes three beside each other" {
+    let (s, ids) = gridded(6)
+    s.grid.pick = ids[1]
+    for _i in 0..3u64 { send(mut s, .CloseThis) }
+    assert s.row_ids(1) == [ids[0], ids[4], ids[5]] && s.grid.pick == ids[4] && s.focused() == ids[5] && s.grid.on
+}
+
+test "a split under all tabs can be seen, also when it ends" {
+    // With the ring on a page that is on show it ends the split, by key or by menu.
+    for m in [Msg.Split { id: 0 }, Msg.Unsplit] {
+        let (s, ids) = gridded(4)
+        send(mut s, .GridShut)
+        send(mut s, .Split { id: ids[1] })
+        send(mut s, .Grid)
+        assert s.grid.pick == ids[1]
+        send(mut s, m.clone())
+        assert !s.grid.on && s.spaces[0].beside == 0 && s.focused() == ids[3]
+    }
+    // On another it changes places with the one beside.
+    let (s, ids) = gridded(4)
+    send(mut s, .Split { id: ids[1] })
+    send(mut s, .Grid)
+    s.grid.pick = ids[0]
+    send(mut s, .Split { id: 0 })
+    assert !s.grid.on && s.spaces[0].at == ids[3] && s.spaces[0].beside == ids[0]
+}
+
 test "what is on show has a tile, also when its page is gone" {
     // In the space on show and in another one, alone and beside a page.
     for k in 0..4u64 {

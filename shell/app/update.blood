@@ -117,7 +117,7 @@ priv fn act(mut s: St, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             to_page(s, mut cmds)
         }
         .Close { id } => { s.menu = .None; s.leave(id); to_page(s, mut cmds) }
-        .CloseThis => { let id = s.focused(); if id != 0 { s.leave(id); to_page(s, mut cmds) } }
+        .CloseThis => { let id = s.meant(); if id != 0 { s.leave(id); to_page(s, mut cmds) } }
         .Reopen => {
             match try s.closed.pop() { .Ok(url) => { s.open_url(url, false); to_page(s, mut cmds) }, .Err(_) => {} }
         }
@@ -128,8 +128,8 @@ priv fn act(mut s: St, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if s.find(id) is .Some(i) { s.place(id, !s.tabs[i].pinned, if s.tabs[i].pinned { 0 } else { s.pin_ids(s.tabs[i].space).len() }) }
             to_page(s, mut cmds)
         }
-        .PinThis => { let id = s.focused(); if id != 0 { cmds.send(.Pin { id }) } }
-        .CopyUrl => if s.focused_ix() is .Some(i) { cmds.send(.CopyText { text: s.tabs[i].url.clone(), said: "Address copied" }) }
+        .PinThis => { let id = s.meant(); if id != 0 { cmds.send(.Pin { id }) } }
+        .CopyUrl => if s.find(s.meant()) is .Some(i) { cmds.send(.CopyText { text: s.tabs[i].url.clone(), said: "Address copied" }) }
         .Hint { id, y } => {
             // The next preview comes at once while one is up, or was a moment ago; the first takes a moment's rest.
             let up = s.hint_due() && s.has_look(s.hint)
@@ -145,8 +145,13 @@ priv fn act(mut s: St, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .TabDrag { id, ev } => tab_drag(mut s, id, ev, mut cmds)
         .Roll { dy, how } => s.roll(if how == .Wheel { dy * NOTCH } else { dy }, how)
-        .Split { id } => { s.menu = .None; split(mut s, id); to_page(s, mut cmds) }
-        .Unsplit => { s.menu = .None; s.spaces[s.space].beside = 0; s.on_beside = false; s.resizing = false; to_page(s, mut cmds) }
+        .Split { id } => {
+            s.menu = .None
+            // The marked tab goes beside the page on show, unless that is on show itself.
+            split(mut s, if id == 0 && s.grid.on && !s.on_show(s.grid.pick) { s.grid.pick } else { id })
+            to_page(s, mut cmds)
+        }
+        .Unsplit => { s.menu = .None; s.unsplit(); to_page(s, mut cmds) }
         .ToSpace { at } => { to_space(mut s, at); to_page(s, mut cmds) }
         .StepSpace { by } => {
             let n = s.spaces.len().to_i64()
@@ -282,14 +287,19 @@ fn St.look(mut s: St) {
     if s.hint_due() && s.hint != s.hint_was && s.has_look(s.hint) { s.hint_before = s.hint_was; s.hint_was = s.hint }
 }
 
+priv fn St.unsplit(mut s: St) {
+    s.grid.on = false
+    s.spaces[s.space].beside = 0
+    s.on_beside = false
+    s.resizing = false
+}
+
 /// Put `id` beside the tab on show, or end the split when it already is.
 priv fn split(mut s: St, id: u64) {
     let k = s.space
     let at = s.spaces[k].at
     if s.spaces[k].beside != 0 && (id == 0 || id == s.spaces[k].beside) {
-        s.spaces[k].beside = 0
-        s.on_beside = false
-        s.resizing = false
+        s.unsplit()
         return
     }
     if at == 0 { return }
