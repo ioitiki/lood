@@ -40,7 +40,7 @@ window() (
     find . -name '*_tests.blood' -delete
     find . -name package.blood -exec sed -i -E '/^    test_(caps|deps): \[.*\]$/d; s#\{ name: "(abi|color|gpu|motion)" \}#{ name: "\1", source: .Blood }#' {} +
     cd ../..
-    for p in shell/patches/*.patch; do patch -s -p1 -d shell/vendor.new < "$p"; done
+    for p in shell/patches/*.patch; do patch -s -E -p1 -d shell/vendor.new < "$p"; done
     rm -rf shell/vendor; mv shell/vendor.new shell/vendor
     echo "shell/vendor/: $(find shell/vendor -name '*.blood' | wc -l) Blood files, $(du -sh shell/vendor | cut -f1)"
 )
@@ -68,6 +68,6 @@ find . -name package.blood -exec sed -i 's#"pkg/#"vendor/#g; s#, source: \.Blood
 find . -name package.blood -exec perl -0pi -e 's/^    (batches|test_deps): \[.*?\](?=\n(    \w|\}))\n//msg' {} +
 cd ../..
 
-for p in engine/patches/*.patch; do patch -s -p1 -d engine/vendor.new < "$p"; done
+for p in engine/patches/*.patch; do patch -s -E -p1 -d engine/vendor.new < "$p"; done
 rm -rf engine/vendor; mv engine/vendor.new engine/vendor
 echo "engine/vendor/: $(find engine/vendor -name '*.blood' | wc -l) Blood files, $(du -sh engine/vendor | cut -f1)"

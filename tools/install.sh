@@ -12,3 +12,4 @@ for l in "${links[@]}"; do
   if [ -e "$at" ] && [ ! -L "$at" ]; then echo "left alone, not a link of ours: $at" >&2; continue; fi
   if [ "${1:-}" = --remove ]; then rm -f "$at"; else mkdir -p "$(dirname "$at")"; ln -sfn "$to" "$at"; fi
 done
+case ":$PATH:" in *":$bin:"*) ;; *) [ "${1:-}" = --remove ] || echo "$bin is not in your PATH: add it and log in again, or the launcher won't show lood." >&2;; esac
