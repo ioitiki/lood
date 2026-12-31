@@ -23,7 +23,6 @@ fn pins_shown(n: u64, w: f32, mac: bool) -> u64 {
 }
 
 /// Where everything in the pill is, in the window. `marks`: the lines between the groups.
-@derive(Copy)
 pub struct Pill { body: ui.Rect, side: ui.Rect, back: ui.Rect, again: ui.Rect, face: ui.Rect, host: ui.Rect, plus: ui.Rect, count: ui.Rect, marks: [f32; 3] }
 
 /// `group`: how wide the pins are, which is somewhere between two numbers of them while that changes.
