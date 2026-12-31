@@ -1,0 +1,21 @@
+# What tools/engine-tests.sh doesn't expect to pass, each with the reason. Two spaces end the name.
+#   skip PACKAGE/FILE  why          the file names something our patches changed, and would refuse the whole package
+#   fails PACKAGE.TEST NAME  why    the test runs and fails, or it alone is refused; in engine the names begin with js or web
+# Without our patches all of these pass: every line is about a change of ours.
+
+skip paint/fields_tests.blood  on purpose: wants editor_rows, which gave way to row_ends, so that the caret and the picture break rows alike
+skip raster/shadow_limit_tests.blood  on purpose: wants wedge, which gave way to Corner: a shadow's corner is worked out once and cut for each row
+
+fails css.alignment grammar distinguishes items, self and content positions  on purpose: anchor-center is refused, since boxes aren't laid out at anchors
+fails layout.nested stable gutters narrow percentage children without widening their border box  on purpose: lood's scroll bars lie over the page and take no room
+fails layout.stable viewport gutters narrow centered and fixed content even without a visible track  on purpose: lood's scroll bars lie over the page and take no room
+fails layout.stable viewport gutters narrow flow and fixed positioning, not viewport units  on purpose: lood's scroll bars lie over the page and take no room
+fails paint.resolved paint values  on purpose: lower_paint copies a style only when the style engine left something out, and here it didn't
+fails paint.scene cache key invalidates on viewport, motion, scroll, and awake changes  on purpose: scene_cache_key takes one argument more, whether what moves is calm
+fails web.a changed list only makes its own boxes again, and paints like a new page  on purpose: a picture is drawn from a layout in pieces when it can be, and doesn't put the layout in order first
+fails web.client and scroll geometry exclude stable gutters on both sides  on purpose: lood's scroll bars lie over the page and take no room
+fails web.container query lengths exclude both stable scrollbar gutters  on purpose: lood's scroll bars lie over the page and take no room
+fails web.detached channels silence the entire source and closed contexts never acquire  on purpose: walks an arena with `for`, and ours is a buf and no Vec, because of the compiler's limit of 4096 types
+fails web.input: wheel respects root overflow and keeps nested scroll containers usable  on purpose: a slanted turn of the wheel moves a box only the way it goes for the most part
+fails web.observers: content box excludes stable scrollbar gutters  on purpose: lood's scroll bars lie over the page and take no room
+fails web.stable root gutters narrow fixed and in-flow boxes without resizing the viewport  on purpose: lood's scroll bars lie over the page and take no room
