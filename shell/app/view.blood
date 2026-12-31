@@ -17,7 +17,7 @@ fn draw(s: St, mut v: ui.View<Msg>) {
         let open = v.spring("side", if s.side_on { 100.0 } else { 0.0 }, GLIDE) / 100.0
         let k = peeks(s, mut v)
         let f = folds(s, mut v, k)
-        let all = shelves(s, mut v, !s.docks, f)
+        let all = shelves(s, mut v, if s.side_on { !s.docks } else { k == 1.0 }, f)
         let out = f.flies(all)
         let tides = tides(s, mut v)
         let x = PAD + (s.side_w - PAD) * open

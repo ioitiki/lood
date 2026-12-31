@@ -184,7 +184,7 @@ priv const FINGER: motion.Token = motion.Token {
 pub struct Seat { id: u64, tile: f32, y: f32, col: f32, line: f32, air: f32, lift: f32, come: f32, over: f32, up: f32, goes: f32 }
 
 /// The shelf of one space as it is now. `off` is how many shelves it is away from the one on show. `fades`: a tab that is
-/// gone from it does so slowly. Not while one sidebar takes the place of another, or all would be there twice.
+/// gone from it does so slowly. Only while shelf and sidebar stand still: when all of it goes, its tabs would stay behind.
 pub struct Shelf { at: u64, off: f32, low: f32, top: f32, per: f32, fades: bool, seats: Vec<Seat> }
 
 priv const HAIR: f32 = 0.001
@@ -195,14 +195,22 @@ priv fn Seat.flies(q: Seat) -> bool { q.tile > HAIR && q.tile < 1.0 - HAIR }
 /// How much of a shelf's tabs is the pill's to draw while things fly. Those of a shelf that passes stay with the shelf.
 fn Shelf.still(h: Shelf) -> f32 { ui.clamp01(1.0 - h.off.abs() * 2.0) }
 
-/// Of things that fly one after the other, one with `before` others before it on the way out and `behind` after it. On the
-/// way back the last one leaves first.
-priv fn later(t: motion.Token, before: u64, behind: u64) -> motion.Token {
+/// The `k`th of `n` things that fly one after the other, each `step` seconds slower than the one before it. On the way
+/// back the last one leaves first.
+priv fn later(t: motion.Token, k: u64, n: u64, step: f32) -> motion.Token {
+    let behind = if k < n { n - 1 - k } else { 0 }
     motion.Token {
-        enter: motion.Spring { duration: t.enter.duration + 0.02 * before.to_f32(), bounce: t.enter.bounce }
-        exit: motion.Spring { duration: t.exit.duration + 0.02 * behind.to_f32(), bounce: t.exit.bounce }
+        enter: motion.Spring { duration: t.enter.duration + step * k.to_f32(), bounce: t.enter.bounce }
+        exit: motion.Spring { duration: t.exit.duration + step * behind.to_f32(), bounce: t.exit.bounce }
     }
 }
+
+priv const LATER: f32 = 0.02
+/// How much slower than the first row the last one is at most.
+priv const TUCK_MOST: f32 = 0.16
+
+/// For the icon of the `k`th of `n` rows. However many there are, no two fly as one.
+fn tuck(k: u64, n: u64) -> motion.Token { later(TUCK, k, n, std.f32.min(LATER, TUCK_MOST / std.f32.max(n.to_f32() - 1.0, 1.0))) }
 
 /// All that can be seen, the last space and the next while they pass. The one place that asks for these springs: the
 /// sidebar and the tab in the hand go by the same numbers.
@@ -218,7 +226,7 @@ fn shelves(s: St, mut v: ui.View<Msg>, fades: bool, f: Fold) -> Vec<Shelf> {
         let next = per_line(pins + 1)
         let key = sp.key()
         let shelf = Shelf {
-            at: k, off, fades, seats: []
+            at: k, off, fades: fades && off == 0.0, seats: []
             low: v.spring("low-$key", pins_h(pins), SEAT)
             top: v.spring("top-$key", sp.top, match s.rolled { .Wheel => WHEEL, .Finger => FINGER, .Show => SEAT })
             per: v.spring("per-$key", per.to_f32() * 100.0, SEAT) / 100.0
@@ -235,12 +243,8 @@ fn shelves(s: St, mut v: ui.View<Msg>, fades: bool, f: Fold) -> Vec<Shelf> {
             let y = if t.pinned { sp.top } else { row.to_f32() * (ROW_H + ROW_GAP) }
             let (nth, from, to) = if t.pinned { (pin, 0u64, room) } else { (row, first, end) }
             let goes = nth >= from && nth < to
-            let before = if goes { nth - from } else { 0 }
-            let behind = if goes { to - 1 - nth } else { 0 }
-            let (over, up) = if t.pinned { (later(OVER, before, behind), later(UP, before, behind)) } else {
-                let tuck = later(TUCK, std.num.min<u64>(before, 8), std.num.min<u64>(behind, 8))
-                (tuck, tuck)
-            }
+            let (at, of) = if goes { (nth - from, to - from) } else { (0u64, 1u64) }
+            let (over, up) = if t.pinned { (later(OVER, at, of, LATER), later(UP, at, of, LATER)) } else { (tuck(at, of), tuck(at, of)) }
             if t.pinned { pin += 1 } else { row += 1 }
             let id = t.id
             let held = if s.drag is .Some(d) { d.id == id && d.moved } else { false }

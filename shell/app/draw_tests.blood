@@ -563,3 +563,119 @@ test "on a Mac the sidebar's things stand beside the window's own buttons" {
     assert there.back.x > there.side.right() && there.address == here.address.offset(0.0, -7.0)
     assert there.plus == here.plus.offset(0.0, -7.0) && there.count == here.count.offset(0.0, -7.0)
 }
+
+/// How many things can be seen that have left the tree and still fade where they were.
+priv fn Desk.ghosts(d: Desk) -> u64 {
+    let n: u64 = 0
+    for i in d.scene.slab.shown.exiting_from.to_u64()..d.scene.slab.shown.id.len() { if d.scene.slab.shown.alpha[i] > 0.004 { n += 1 } }
+    n
+}
+
+/// A frame `ms` later in which the window also hears something, as from a page that loads. Only in such a frame does what
+/// leaves the tree become a ghost.
+priv fn Desk.hear(mut d: Desk, mut s: St, ms: u64) {
+    d.at += ms * 1_000_000
+    s.now = d.at
+    d.scene.input_with(mut s, .Tick { now_ns: d.at }, draw, { mut s, move m, move c => update(mut s, move m, mut c); c })
+    d.scene.invalidate()
+    let _ = d.scene.step_with(s, mut d.shell, ui.OutlineText {}, draw)
+}
+
+/// Lets a second go by in such frames and returns the most ghosts there were in one of them.
+priv fn Desk.haunted(mut d: Desk, mut s: St, ms: u64) -> u64 {
+    let most = d.ghosts()
+    for _i in 0..1000 / ms + 1 {
+        d.hear(mut s, ms)
+        most = std.num.max<u64>(most, d.ghosts())
+    }
+    most
+}
+
+test "nothing of the sidebar or the pill stays behind when frames take long" {
+    for ms in [16u64, 33, 60, 100, 150, 200] {
+        let (s, _p) = unfolded()
+        for i in 0..5u64 { let _ = s.add_tab("https://row$i.com/", "", s.here(), false) }
+        let d = desk(mut s, 1200.0, 800.0)
+        d.tell(mut s, .Side)
+        assert d.haunted(mut s, ms) == 0
+        d.tell(mut s, .Side)
+        assert d.haunted(mut s, ms) == 0
+        // Turned round half way, twice.
+        d.tell(mut s, .Side)
+        d.hear(mut s, ms)
+        d.tell(mut s, .Side)
+        d.hear(mut s, ms)
+        assert d.ghosts() == 0
+        d.tell(mut s, .Side)
+        assert d.haunted(mut s, ms) == 0
+        // The sidebar looks in over the pill and goes again, and then it stays.
+        d.tell(mut s, .Peek { on: true })
+        assert d.haunted(mut s, ms) == 0
+        d.tell(mut s, .Peek { on: false })
+        assert d.haunted(mut s, ms) == 0
+        d.tell(mut s, .Peek { on: true })
+        d.hear(mut s, ms)
+        d.tell(mut s, .Side)
+        assert d.haunted(mut s, ms) == 0
+        d.tell(mut s, .Tick)
+        assert !s.docks && d.haunted(mut s, ms) == 0
+    }
+}
+
+test "nor do the tabs of a space that passes" {
+    for ms in [33u64, 100, 150, 200] {
+        for k in 0..3u64 {
+            // No page on show: that one does fade.
+            let s = first_state()
+            for i in 0..5u64 { let _ = s.add_tab("https://row$i.com/", "", s.here(), false) }
+            s.side_on = k != 1
+            let d = desk(mut s, 1200.0, 800.0)
+            if k == 2 { d.tell(mut s, .Side); d.hear(mut s, 60) }
+            d.tell(mut s, .ToSpace { at: 1 })
+            assert d.haunted(mut s, ms) == 0
+        }
+    }
+}
+
+test "a tab that closes still fades, beside the page and in a sidebar that looks in, and so does a pin in the pill" {
+    for k in 0..3u64 {
+        let (s, _p) = if k == 0 { unfolded() } else { folded() }
+        let d = desk(mut s, 1200.0, 800.0)
+        if k == 1 {
+            // Under the pointer, or it would go.
+            d.scene.input_with(mut s, .Move { x: 2.0, y: 300.0 }, draw, { mut s, move m, move c => update(mut s, move m, mut c); c })
+            d.tick(mut s, 0)
+            d.tick(mut s, 1000)
+            assert s.peek
+        }
+        assert d.ghosts() == 0
+        if k == 2 { s.tabs.retain { t => !t.pinned } } else { let last = s.row_ids(s.here())[0]; s.tabs.retain { t => t.id != last } }
+        d.tell(mut s, .Nothing)
+        d.tick(mut s, 16)
+        assert d.ghosts() > 0
+        assert d.haunted(mut s, 100) > 0 && d.ghosts() == 0
+    }
+}
+
+test "however many rows there are, each icon flies by itself and none takes longer" {
+    // Up to nine .02 for each before it, then the same time shared by all.
+    assert (tuck(0, 14).enter.duration - 0.40).abs() < 0.0001 && (tuck(13, 14).enter.duration - 0.56).abs() < 0.0001
+    assert (tuck(0, 14).exit.duration - 0.56).abs() < 0.0001 && (tuck(13, 14).exit.duration - 0.40).abs() < 0.0001
+    assert (tuck(8, 9).enter.duration - 0.56).abs() < 0.0001 && (tuck(3, 9).enter.duration - 0.46).abs() < 0.0001
+    assert (tuck(1, 2).enter.duration - 0.42).abs() < 0.0001 && (tuck(0, 1).exit.duration - 0.40).abs() < 0.0001
+    let (s, _p) = unfolded()
+    for i in 0..13u64 { let _ = s.add_tab("https://row$i.com/", "", s.here(), false) }
+    let d = desk(mut s, 1200.0, 1000.0)
+    let rows = s.row_ids(s.here())
+    assert rows.len() == 14 && rows_seen(0.0, list_room(1000.0, 4), 14).1 == 14
+    // All have the same way across, so two at the same x are equally far.
+    for _k in 0..2u64 {
+        d.tell(mut s, .Side)
+        for _i in 0..11u64 { d.tick(mut s, 16) }
+        for i in 1..14u64 {
+            let (a, b) = (d.scene.rect_of(row_icon(rows[i - 1])) ?? ui.Rect.zero(), d.scene.rect_of(row_icon(rows[i])) ?? ui.Rect.zero())
+            assert a.w > 0.0 && b.w > 0.0 && a.x > b.x + 1.0
+        }
+        d.tick(mut s, 1500)
+    }
+}

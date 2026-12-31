@@ -96,13 +96,13 @@ fn pill(s: St, mut v: ui.View<Msg>, pal: Pal, all: Vec<Shelf>, tides: [Wash; 2],
     let landed = smooth(0.7, 1.0, p)
     v.stack("pill", ui.Box { h: .Fill, style: v.style(ui.Style { opacity: ui.clamp01(a) }) }) { mut v =>
         capsule(mut v, pal, tides, blend(from.address, to.body, f.cap), f.cap)
-        for h in all { pill_rows(s, mut v, pal, to.count, h, f.out) }
+        for h in all { pill_rows(s, mut v, pal, to.count, h) }
         let grips = Nest {
             side: blend(from.side, to.side, p), back: blend(from.back, to.back, p), ahead: blend(from.ahead, to.again, p), again: blend(from.again, to.again, p)
             address: blend(from.address, to.face, p), plus: blend(from.plus, to.plus, p), count: blend(from.count, to.count, p)
         }
         tools(s, mut v, pal, grips, p)
-        for h in all { pill_pins(s, mut v, pal, to, h, group, f.out) }
+        for h in all { pill_pins(s, mut v, pal, to, h, group) }
         placed(mut v, "face", grips.address) { mut v => address(s, mut v, pal, p) }
         placed(mut v, "plus", grips.plus) { mut v =>
             v.stack("lone", ui.Box { h: .Fill, style: lone }) { mut v => tool_in(mut v, "New tab", .Plus, 8.0, ICON, pal, pal.soft, .BarOpen { edit: false }) }
@@ -150,7 +150,7 @@ priv fn flight(a: ui.Rect, b: ui.Rect, over: f32, up: f32) -> ui.Rect {
 }
 
 /// The icons of the rows that can be seen, on their way into the counter at `to`.
-priv fn pill_rows(s: St, mut v: ui.View<Msg>, pal: Pal, to: ui.Rect, h: Shelf, out: bool) {
+priv fn pill_rows(s: St, mut v: ui.View<Msg>, pal: Pal, to: ui.Rect, h: Shelf) {
     for q in h.seats {
         let .Some(i) = s.find(q.id) else { continue }
         let t = s.tabs[i]
@@ -159,8 +159,7 @@ priv fn pill_rows(s: St, mut v: ui.View<Msg>, pal: Pal, to: ui.Rect, h: Shelf, o
         if t.pinned || a <= 0.004 { continue }
         let r = flight(icon_in(h.spot(q, s.side_w), q.tile).offset(h.off * s.side_w, shelf_y()), ui.Rect.new(to.x + (to.w - ICON) * 0.5, to.y + (to.h - ICON) * 0.5, ICON, ICON),
             std.f32.pow(x, 1.7), 1.0 - std.f32.pow(1.0 - x, 1.5))
-        // Once it is back in the sidebar it goes at once, or it would be there twice.
-        v.col_at("row", t.id, ui.Box { style: v.style(ui.Style { opacity: ui.clamp01(a), fade_exit: out && h.fades }), ..stand(r) }) { mut v =>
+        v.col_at("row", t.id, ui.Box { style: v.style(ui.Style { opacity: ui.clamp01(a) }), ..stand(r) }) { mut v =>
             v.decorative()
             v.stack("at", ui.Box { w: fixed(r.w), h: fixed(r.h), style: v.style(ui.Style { scale: mix(1.0, 0.6, x) }) }) { mut v => badge(mut v, "b", t, r.w, pal) }
         }
@@ -168,8 +167,11 @@ priv fn pill_rows(s: St, mut v: ui.View<Msg>, pal: Pal, to: ui.Rect, h: Shelf, o
 }
 
 /// The pins of one space, from tile to icon. In the pill they pass to the side as the shelf does.
-priv fn pill_pins(s: St, mut v: ui.View<Msg>, pal: Pal, p: Pill, h: Shelf, group: f32, out: bool) {
+priv fn pill_pins(s: St, mut v: ui.View<Msg>, pal: Pal, p: Pill, h: Shelf, group: f32) {
     let ids = s.pin_ids(s.spaces[h.at].id)
+    // One that is unpinned fades. Not when they all go: back into the sidebar, away under one that looks in, or aside with
+    // their space.
+    let fades = !s.side_on && !s.peek && h.off == 0.0
     for k in 0..pins_shown(ids.len(), s.win.w, on_mac()) {
         let .Some(i) = s.find(ids[k]) else { continue }
         let .Some(n) = h.seats.find_index({ q => q.id == ids[k] }) else { continue }
@@ -182,7 +184,7 @@ priv fn pill_pins(s: St, mut v: ui.View<Msg>, pal: Pal, p: Pill, h: Shelf, group
         let a = std.f32.min(h.still(), 1.0 - (pins_wide(1) + x - group) / 16.0) * (1.0 - q.air * (1.0 - up))
         let spot = h.spot(q, s.side_w)
         let r = flight(spot.offset(h.off * s.side_w, shelf_y()), p.pin(0).offset(x + h.off * 24.0, 0.0), q.over, q.up)
-        let st = v.style(ui.Style { opacity: ui.clamp01(a), fade_exit: out && h.fades })
+        let st = v.style(ui.Style { opacity: ui.clamp01(a), fade_exit: fades })
         v.col_at("pin", t.id, ui.Box { style: st, ..stand(r) }) { mut v =>
             v.stack("at", ui.Box { w: fixed(r.w), h: fixed(r.h) }) { mut v =>
                 let lit = s.spaces[h.at].at == t.id || s.spaces[h.at].beside == t.id
