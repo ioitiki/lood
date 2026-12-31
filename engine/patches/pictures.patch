@@ -45,7 +45,7 @@
 +}
 --- a/fonts/plan.blood
 +++ b/fonts/plan.blood
-@@ -331,7 +331,7 @@
+@@ -376,7 +376,7 @@
  
  /// Features whose place in a word decides who gets them; asking for them on a page changes nothing.
  priv fn is_positional(t: u32) -> bool {

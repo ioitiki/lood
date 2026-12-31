@@ -7,9 +7,9 @@ pub struct Tab {
     nav: Option<Nav> = .None
     frames: Map<u32, FrameNav> = Map.new()
     /// `<meta>` refreshes that wait for their time, by document.
-    wishes: Map<u32, (u64, str)> = Map.new()
+    wishes: Map<u32, (u64, str, web.NavigationSource)> = Map.new()
     /// Those of the page that is kept for a way back, and since when it is.
-    parked: Map<u32, (u64, str)> = Map.new()
+    parked: Map<u32, (u64, str, web.NavigationSource)> = Map.new()
     parked_at: u64 = 0
     /// Windows a script opened and hasn't sent anywhere yet, and since when.
     windows: Map<u32, u64> = Map.new()

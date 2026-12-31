@@ -133,7 +133,7 @@
              for f in mut out { f.v = v.clone() }
 --- a/css/compute.blood
 +++ b/css/compute.blood
-@@ -406,7 +406,8 @@
+@@ -413,7 +413,8 @@
          if read_field(data.props, p) is .Some(Val.Global(k)) {
              let inherit = k == kw.INHERIT || (k != kw.INITIAL && PROP_FLAGS[p] & 1 != 0)
              if inherit && own_business(p) { data.asks_parent = true; if !root { st.asked.insert(parent) } }
@@ -143,7 +143,7 @@
              write_field(mut data.props, p, move v)
          }
      }
-@@ -501,6 +502,10 @@
+@@ -508,6 +509,10 @@
      if read_field(data.props,prop.TEXT_UNDERLINE_OFFSET) is .Some(offset) {
          b.decoration.offset = dimension(mut st,offset)
      } else if !root { b.decoration.offset = st.pool[parent].decoration.offset }
@@ -221,7 +221,7 @@
      /// Disable when the loader already owns inline styles (including disabled sheets).
      pub discover_shadow_styles: bool = true
      priv synthetic: u64 = 0
-@@ -113,6 +114,11 @@
+@@ -115,6 +116,11 @@
      classes: Map<str, Vec<Ref>>
      tags: Map<str, Vec<Ref>>
      other: Vec<Ref> = []
@@ -233,7 +233,7 @@
  }
  // Keep filters out of the hit list: it is sorted and copied for sharing.
  @derive(Copy, Eq)
-@@ -234,12 +240,8 @@
+@@ -236,13 +242,8 @@
  
  /// Give back what an engine that is never used again holds.
  pub fn Engine.release(mut e: Engine) {
@@ -243,16 +243,77 @@
 -    e.registrations.clear()
 -    e.script_regs.clear()
 -    e.index = empty_index()
+-    e.host_stamp = 0
 +    let media = e.media
 +    e = Engine.deferred(media)
  }
  
- /// User preference sheets sit between UA and author for normal declarations.
-@@ -335,6 +337,11 @@
+ /// Whether the engine is in a state where newly appended rules can be indexed
+@@ -268,6 +269,9 @@
+     let queries: Map<str, bool> = Map.new()
+     let features: Map<str, bool> = Map.new()
+     let base_rule_idx = e.sheets[sheet_idx].rules.len().to_u32()
++    // The rules of a shadow tree have an index of their own, which takes the place of the other meanwhile.
++    let own = tree_index(e.trees, e.sheets[sheet_idx].tree, sheet_idx)
++    if own is .Some(at) { swap_index(mut e, at) }
+     let k: u32 = 0
+     for rule in move new_rules {
+         let active = true
+@@ -277,12 +281,13 @@
+         }
+         let rule_idx = base_rule_idx + k
+         if active {
+-            index_rule(mut e, rule, 2, sheet_idx, rule_idx, rule_idx, std.u32.MAX)
++            index_rule(mut e, rule, 2, sheet_idx, rule_idx, rule_idx, std.u32.MAX, own.is_some())
+         }
+         note_appended_rule(mut e, cascade_index, rule, active)
+         e.sheets[sheet_idx].rules.push(move rule)
+         k += 1
+     }
++    if own is .Some(at) { swap_index(mut e, at) }
+     for at in move new_at_rules {
+         e.sheets[sheet_idx].at_rules.push(move at)
+     }
+@@ -365,7 +370,7 @@
+ 
+ /// Index one active rule into `e.index` and record all of its invalidation dependencies.
+ /// Shared by `reindex` and `Engine.append_rules` so both paths stay identical.
+-priv fn index_rule(mut e: Engine, rule: Rule, origin: u8, sheet_idx: u32, rule_idx: u32, block_id: u32, layer_id: u32) {
++priv fn index_rule(mut e: Engine, rule: Rule, origin: u8, sheet_idx: u32, rule_idx: u32, block_id: u32, layer_id: u32, inner: bool = false) {
+     // The root of a scope is an ancestor or the element itself, like any other prefix.
+     for scope in rule.scopes {
+         for sel in scope.start.items { scope_reach(mut e, sel, rule.selectors) }
+@@ -409,9 +414,15 @@
+             direct: !conditional && bucket_match(sel, c), bloom: required(sel, false), subject: subject_mask(c) }
+         if crosses(c, kw.SLOTTED) || crosses(c, kw.PART) {
+             r.projected = true
+-            r.bloom = Needs {}; r.subject = 0
+-            e.index.other.push(r)
+-        } else if c.id != "" { index_named(mut e.index.ids, if e.quirks { to_lower(c.id) } else { c.id.clone() }, r) }
++            r.bloom = Needs {}; r.subject = slotted_mask(c)
++            if crosses(c, kw.SLOTTED) { e.trees.slotted = true; e.index.slotted.push(r) } else { e.trees.parts = true; e.index.parts.push(r) }
++            continue
++        }
++        if inner {
++            if host_test(c) || (!rule.scopes.is_empty() && sel.anchored) { e.index.hosts.push(r) }
++            if host { continue }
++        }
++        if c.id != "" { index_named(mut e.index.ids, if e.quirks { to_lower(c.id) } else { c.id.clone() }, r) }
+         else if !c.classes.is_empty() { index_named(mut e.index.classes, if e.quirks { to_lower(c.classes[0]) } else { c.classes[0].clone() }, r) }
+         else if c.tag != "" {
+             e.index.tags.push_entry(c.tag.clone(), r)
+@@ -426,6 +437,7 @@
+     let features:Map<str,bool> = Map.new()
+     e.prepare_ua()
+     e.index = empty_index()
++    e.trees = empty_trees()
+     e.host_stamp = 0
+     e.watches.clear()
+     e.reads.clear()
+@@ -442,6 +454,10 @@
      let layers = layer_ranks(e.sheets,e.author_start)
      let reg_ranks: Map<str,u32> = Map.new()
      let vars = !e.reader || reader_vars(e)
-+    let trees = empty_trees()
 +    // By the sheet that holds the rules: their index, where it is the same for every tree.
 +    let shared: Map<u32,u32> = Map.new()
 +    let shady = false
@@ -260,7 +321,7 @@
      for i in 0..e.sheets.len() {
          let origin: u8 = if i == 0 { 0 } else if i < e.author_start { 1 } else { 2 }
  
-@@ -367,6 +374,16 @@
+@@ -474,6 +490,16 @@
                  install_registration(mut e.registrations, move reg)
              }
          }
@@ -268,49 +329,28 @@
 +        let outside = empty_index()
 +        if inner {
 +            let keeper = holder(e.sheets,i.to_u32(),e.author_start)
-+            if shared.lookup(keeper) is .Some(at) { add_tree_sheet(mut trees,sh.tree,i.to_u32(),at); continue }
-+            let at = trees.indexes.len().to_u32()
-+            add_tree_sheet(mut trees,sh.tree,i.to_u32(),at)
++            if shared.lookup(keeper) is .Some(at) { add_tree_sheet(mut e.trees,sh.tree,i.to_u32(),at); continue }
++            let at = e.trees.indexes.len().to_u32()
++            add_tree_sheet(mut e.trees,sh.tree,i.to_u32(),at)
 +            if !has_layers(held) { shared.insert(keeper,at) }
-+            outside = std.mem.replace(mut idx,empty_index())
++            outside = std.mem.replace(mut e.index,empty_index())
 +        }
          // Distinct selectors can introduce identical declaration blocks
          // (common in generated utility CSS). Share their identity within
          // one sheet only, so URL bases and tree scopes cannot differ.
-@@ -438,9 +455,15 @@
-                     direct:!conditional && bucket_match(sel,c), bloom:required(sel,false), subject:subject_mask(c) }
-                 if crosses(c, kw.SLOTTED) || crosses(c, kw.PART) {
-                     r.projected = true
--                    r.bloom = Needs {}; r.subject = 0
--                    idx.other.push(r)
--                } else if c.id != "" { index_named(mut idx.ids,if e.quirks { to_lower(c.id) } else { c.id.clone() }, r) }
-+                    r.bloom = Needs {}; r.subject = slotted_mask(c)
-+                    if crosses(c, kw.SLOTTED) { trees.slotted = true; idx.slotted.push(r) } else { trees.parts = true; idx.parts.push(r) }
-+                    continue
-+                }
-+                if inner {
-+                    if host_test(c) || (!rule.scopes.is_empty() && sel.anchored) { idx.hosts.push(r) }
-+                    if host { continue }
-+                }
-+                if c.id != "" { index_named(mut idx.ids,if e.quirks { to_lower(c.id) } else { c.id.clone() }, r) }
-                 else if !c.classes.is_empty() { index_named(mut idx.classes,if e.quirks { to_lower(c.classes[0]) } else { c.classes[0].clone() }, r) }
-                 else if c.tag != "" {
-                     idx.tags.push_entry(c.tag.clone(),r)
-@@ -449,10 +472,13 @@
-                 else { idx.other.push(r) }
+@@ -502,8 +528,10 @@
+                     else { layers.get(layer_key(sh,i,e.author_start,rule.layer_name)) ?? std.u32.MAX }
+                 previous = j
              }
+-            index_rule(mut e, rule, origin, i.to_u32(), j.to_u32(), block_id, layer_id)
++            index_rule(mut e, rule, origin, i.to_u32(), j.to_u32(), block_id, layer_id, inner)
          }
-+        if inner { trees.indexes.push(std.mem.replace(mut idx,move outside)) }
-+        else if i == 0 && shady { trees.ua = idx.clone() }
++        if inner { e.trees.indexes.push(std.mem.replace(mut e.index,move outside)) }
++        else if i == 0 && shady { e.trees.ua = e.index.clone() }
      }
      for reg in e.script_regs { install_registration(mut e.registrations, reg.clone()) }
      e.last_media = e.media
-     e.index = move idx
-+    e.trees = move trees
-     e.layers = move layers
-     e.dirty = true
-     e.sheets_only = false
-@@ -460,18 +486,20 @@
+@@ -514,18 +542,20 @@
      e.print_names.clear()
      for i in 0..e.sheets.len() { e.print_names.push(i) }
  }
@@ -333,7 +373,7 @@
          if candidate.direct {
              let sh = e.sheets[candidate.hit.r.sheet]
              if candidate.hit.r.origin == 0 || sh.tree == tree || (sh.tree.is_none() && tree == d.root) { hits.push(candidate.hit) }
-@@ -511,7 +539,7 @@
+@@ -565,7 +595,7 @@
              while element.is_some() && !(d.at(element).kind is .Element) { element = d.at(element).next }
              if element.is_some() { anchor = element }
          }
@@ -612,9 +652,82 @@
 +priv const ALL_PSEUDOS: [Pseudo; 26] = [Pseudo.None, Pseudo.Before, Pseudo.After, Pseudo.Marker, Pseudo.FirstLine, Pseudo.FirstLetter, Pseudo.Placeholder, Pseudo.Selection, Pseudo.Backdrop, Pseudo.FileSelectorButton, Pseudo.DetailsContent, Pseudo.Scrollbar,
 +    Pseudo.SliderTrack, Pseudo.SliderThumb, Pseudo.ProgressBar, Pseudo.ProgressValue, Pseudo.MeterBar, Pseudo.MeterBest, Pseudo.MeterFair, Pseudo.MeterWorst, Pseudo.SwatchRoom, Pseudo.Swatch, Pseudo.SearchCross, Pseudo.Spinner, Pseudo.PickerIcon, Pseudo.DateFields]
  priv fn asked_style(st: Styles, n: base.NodeId, p: Pseudo) -> u32 { if st.asked_for.is_empty() { NO_STYLE } else { st.asked_for.lookup((n.ix, p)) ?? NO_STYLE } }
+--- a/css/lood_tree_rules_tests.blood
++++ b/css/lood_tree_rules_tests.blood
+@@ -0,0 +1,70 @@
++/// Rules that come later go into the index of the tree their sheet is in.
++namespace css
++
++priv struct Shady { doc: dom.Document, outer: base.NodeId, host: base.NodeId, inner: base.NodeId, shown: base.NodeId, tree: base.NodeId }
++/// A `p` in the document, a host with a `p` in its tree, and a `b` that a slot shows.
++priv fn shady() -> Shady {
++    let d = dom.Document.new()
++    let outer = d.create_element("p")
++    let host = d.create_element("div")
++    d.append(d.root, outer)
++    d.append(d.root, host)
++    let shown = d.create_element("b")
++    d.append(host, shown)
++    let tree = d.create_shadow(host, 0)
++    let inner = d.create_element("p")
++    d.set_attr(inner, d.atoms.intern("part"), "label")
++    d.append(tree, inner)
++    d.append(tree, d.create_element("slot"))
++    Shady { doc: move d, outer, host, inner, shown, tree }
++}
++
++/// Whether the styles are those that a walk over the whole document gives.
++priv fn as_anew(mut e: Engine, mut s: Shady, st: Styles) -> bool {
++    let whole = e.style_all(mut s.doc)
++    for n in [s.outer, s.host, s.inner, s.shown] {
++        for name in ["width", "height", "margin-left"] {
++            if computed_text(st, n, .None, name) != computed_text(whole, n, .None, name) { return false }
++        }
++    }
++    true
++}
++
++test "rules added to a sheet of a shadow tree reach the tree, its host and what its slots show" {
++    let s = shady()
++    let sh = parse_sheet("p { width: 1px }", "")
++    sh.in_tree(s.tree)
++    let e = Engine.new(Media { width: 800.0, height: 600.0 })
++    e.discover_shadow_styles = false
++    e.set_sheets([parse_sheet("p { height: 2px }", ""), move sh])
++    let st = e.style_all(mut s.doc)
++    s.doc.log_mutations = true
++    assert e.can_append_sheet(1)
++    let more = parse_sheet("p { width: 3px } :host { width: 4px } ::slotted(b) { margin-left: 5px }", "")
++    e.append_rules(1, move more.rules, move more.at_rules)
++    e.restyle(mut s.doc, mut st)
++    assert computed_text(st, s.inner, .None, "width") == "3px"
++    assert computed_text(st, s.host, .None, "width") == "4px"
++    assert computed_text(st, s.shown, .None, "margin-left") == "5px"
++    assert computed_text(st, s.outer, .None, "width") == "auto"
++    assert computed_text(st, s.outer, .None, "height") == "2px"
++    assert as_anew(mut e, mut s, st)
++}
++
++test "rules added to a sheet of the document stay out of shadow trees, but for parts" {
++    let s = shady()
++    let sh = parse_sheet("p { width: 1px }", "")
++    sh.in_tree(s.tree)
++    let e = Engine.new(Media { width: 800.0, height: 600.0 })
++    e.discover_shadow_styles = false
++    e.set_sheets([parse_sheet("p { height: 2px }", ""), move sh])
++    let st = e.style_all(mut s.doc)
++    s.doc.log_mutations = true
++    let more = parse_sheet("p { width: 6px } div::part(label) { margin-left: 7px }", "")
++    e.append_rules(0, move more.rules, move more.at_rules)
++    e.restyle(mut s.doc, mut st)
++    assert computed_text(st, s.outer, .None, "width") == "6px"
++    assert computed_text(st, s.inner, .None, "width") == "1px"
++    assert computed_text(st, s.inner, .None, "margin-left") == "7px"
++    assert as_anew(mut e, mut s, st)
++}
 --- a/css/match.blood
 +++ b/css/match.blood
-@@ -236,7 +236,7 @@
+@@ -334,7 +334,7 @@
          kw.MODAL => el.flags & dom.F_MODAL != 0
          kw.FULLSCREEN | kw.WEBKIT_FULL_SCREEN => el.flags & dom.F_FULLSCREEN != 0
          kw.CHECKED | kw.DEFAULT => checked(d, n, k == kw.DEFAULT)
@@ -686,7 +799,7 @@
 +}
 --- a/css/selector.blood
 +++ b/css/selector.blood
-@@ -171,6 +171,7 @@
+@@ -176,6 +176,7 @@
              kw.SELECTION => .Selection
              kw.BACKDROP => .Backdrop
              kw.FILE_SELECTOR_BUTTON | kw.WEBKIT_FILE_UPLOAD_BUTTON => .FileSelectorButton
@@ -694,7 +807,7 @@
              // Any other name with this prefix is valid, so that the rest of a list counts, and matches nothing.
              _ if to_lower(tok_text(s, start - 1)).starts_with("-webkit-") && k != kw.WEBKIT_AUTOFILL => .Vendor
              _ => return .None
-@@ -178,7 +179,8 @@
+@@ -183,7 +184,8 @@
          sel.spec += 1
          return .Some(true)
      }
@@ -704,7 +817,7 @@
          // States of a part that isn't drawn on its own here, such as a scroll bar's.
          if double || func || !word_in("horizontal vertical start end increment decrement single-button double-button no-button corner-present window-inactive hover active focus enabled disabled", to_lower(tok_text(s, start - 1))) { return .None }
          sel.pseudo = .Vendor
-@@ -306,7 +308,7 @@
+@@ -313,7 +315,7 @@
              i += 1
          } else if i < end && is_delim(s, i, '*') { c.universal = true; i += 1 }
          while i < end && !(s.toks[i].kind is .Ws) && !(s.toks[i].ch is '>' | '+' | '~') {
@@ -792,7 +905,7 @@
      if t.esc { return kw_find(unescape(s.text, t.from.to_u64(), t.to.to_u64())) }
 --- a/css/tree_rules.blood
 +++ b/css/tree_rules.blood
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,99 @@
 +/// The rules of sheets in shadow trees, by tree. With all of them in one index an element would be compared with
 +/// the rules of every tree of the page.
 +namespace css
@@ -814,6 +927,18 @@
 +    let i = t.sheets.ensure_default(tree.ix)
 +    let slots = t.sheets.values_view_mut()
 +    slots[i].push((sheet,index))
++}
++
++/// Which index the sheet has in its shadow tree. None for a sheet of the document.
++priv fn tree_index(t: TreeRules, tree: base.NodeId, sheet: u32) -> Option<u32> {
++    if tree.is_none() { return .None }
++    let .Some(own) = t.sheets.get_view(tree.ix) else { return .None }
++    for x in own.view_of() { if x.0 == sheet { return .Some(x.1) } }
++    .None
++}
++priv fn swap_index(mut e: Engine, at: u32) {
++    let own = std.mem.replace(mut e.trees.indexes[at],empty_index())
++    e.trees.indexes[at] = std.mem.replace(mut e.index,move own)
 +}
 +
 +/// The rank of a layer depends on the tree.
@@ -949,7 +1074,7 @@
  }
  /// Room for every node of the document.
  priv fn grow(mut st: Styles, doc: dom.Document) {
-@@ -416,7 +418,9 @@
+@@ -427,7 +429,9 @@
  /// everything can. `alone`: end at `top` and tell what those below it have to know.
  priv fn style_tree(e: Engine, mut doc: dom.Document, mut st: Styles, mut plan: Plan, top: base.NodeId, depth: u32, all: bool, alone: bool = false) -> u8 {
      if depth > 32 { return NOTHING }
@@ -960,7 +1085,7 @@
      let n = top
      let before_top = st.of_node[top.ix]
      let rem_before = if st.root_face != NO_STYLE { st.texts[st.root_face].size } else { -1.0f32 }
-@@ -439,17 +443,19 @@
+@@ -450,17 +454,19 @@
      // A folded quirks-mode name need not be interned at the same case.
      let large = all && (top == doc.root || doc.at(top).parent == doc.root) && doc.nodes.len() >= 256
      let remaining:u64 = if !e.quirks && large { 2048 } else { 0 }
@@ -984,7 +1109,7 @@
      if top == doc.root {
          let estimate = std.num.min(doc.nodes.len(), std.num.min((e.index.classes.len() + e.index.ids.len()) * 4 + 16, 8192))
          cache.reserve(estimate)
-@@ -465,8 +471,7 @@
+@@ -476,8 +482,7 @@
          }
          a = doc.at(a).parent
      }
@@ -994,7 +1119,7 @@
          let _ = mark_element(mut initial,doc,doc.at(host))
      }
      masks.push(initial)
-@@ -503,7 +508,7 @@
+@@ -514,7 +519,7 @@
          if visit {
              hits.clear()
              let el = doc.at(n)
@@ -1003,7 +1128,7 @@
              // The next frame, or the end of an animation. No rule has to be asked for that.
              let quick = plan.frame && !all && within.is_none() &&
                  st.under[n.ix] == family_of(st,parent) && st.base_prints.contains(n.ix)
-@@ -528,13 +533,13 @@
+@@ -539,13 +544,13 @@
                  masks.push(child)
              } else { subject = own_bits(doc,doc.at(n)) }
              collect(e, doc, n, universal, tree, masks[level], subject, ordinal, st, mut hits, mut left, mut work)
@@ -1019,7 +1144,7 @@
                              keep.push(ref)
                          }
                      }
-@@ -544,10 +549,11 @@
+@@ -555,10 +560,11 @@
                      collect(e, doc, n, fewer.view_of(), tree, masks[level], subject, ordinal, st, mut hits, mut left, mut work)
                  } else { collect(e, doc, n, rs.view_of(), tree, masks[level], subject, ordinal, st, mut hits, mut left, mut work) }
              }
@@ -1033,7 +1158,7 @@
              }
              // Equal img attributes can have different source hints.
              let share = !(el.name == base.atom.IMG && doc.is_element(el.parent,base.atom.PICTURE))
-@@ -611,7 +617,7 @@
+@@ -622,7 +628,7 @@
              let shared = rest
              // Check the actual matches (including structural state), not just the hash.
              if !same && shared == NO_STYLE && share && cache.get_view(hash) is .Some(old) && parent == old.parent && place == old.place && same_cascade(hits,old.hits) && equivalent(el, doc.at(old.node), old.saw_attr) {
@@ -1042,7 +1167,7 @@
                  shared = st.of_node[old.node.ix]
                  let exact = st.resolved[shared].asks_parent
                  if old.saw_attr != print.all_attrs || exact != print.exact {
-@@ -620,7 +626,7 @@
+@@ -631,7 +637,7 @@
              }
              if !same && shared == NO_STYLE && share && !print.all_attrs && !print.exact && st.made.get_view((print.a,print.b)) is .Some(old) {
                  shared = old.id
@@ -1051,7 +1176,7 @@
              }
              if same {
                  if st.resolved[earlier].query_box { list_container(mut st,n) }
-@@ -700,7 +706,7 @@
+@@ -711,7 +717,7 @@
                      kept += 1
                  }
                  hits.truncate(kept)
@@ -1060,7 +1185,7 @@
                  for p in pseudos {
                      let ix = NO_STYLE
                      if !moving && starting.is_empty() {
-@@ -719,7 +725,7 @@
+@@ -730,7 +736,7 @@
                          if !starting.is_empty() { starting_style(e, mut doc, mut st, n, p, id, ix, starting, root_size) }
                          if move rest is .Some(r) { ix = animated(e, mut doc, n, hits, p, mut st, ix, move r, root_size, false) }
                      }
@@ -1069,7 +1194,7 @@
                      if save || pseudos.len() > 1 { entry.pseudos.push((p, ix)) }
                  }
                  if share {
-@@ -877,6 +883,20 @@
+@@ -888,6 +894,20 @@
      }
  }
  
@@ -1090,7 +1215,7 @@
  /// Carry out a plan.
  priv fn walk(mut e:Engine, mut doc:dom.Document, mut styles:Styles, mut plan:Plan) {
      grow(mut styles,doc)
-@@ -886,16 +906,22 @@
+@@ -897,16 +917,22 @@
      let order:Vec<(u32,base.NodeId)> = []
      for n in plan.alone {
          let depth:u32 = 0
@@ -1118,7 +1243,7 @@
  /// Forget the styles of elements that a walk over everything didn't meet.
 --- a/dom/dom.blood
 +++ b/dom/dom.blood
-@@ -78,6 +78,8 @@
+@@ -80,6 +80,8 @@
  pub const F_FOCUS: u32 = 32
  /// Focused without a visible focus indication (mouse or focusVisible:false).
  pub const F_NO_RING: u32 = 0x2000_0000
@@ -1127,16 +1252,16 @@
  pub const F_ACTIVE: u32 = 64
  pub const F_CHECKED: u32 = 128
  pub const F_CHECKED_DIRTY: u32 = 256
-@@ -180,6 +182,8 @@
+@@ -182,6 +184,8 @@
      pub shadows: u32 = 0
      /// Elements whose `style` attribute a policy keeps from counting.
      pub unstyled: Set<u32> = Set.new()
 +    /// Elements whose `style` attribute scripts wrote one property at a time, which no policy minds.
 +    pub scripted: Set<u32> = Set.new()
+     /// Small direct-mapped cache of parsed `class` attribute token lists, lazily initialized.
+     priv class_cache: Vec<ClassCache> = []
  }
- 
- /// An HTML document with only its document node.
-@@ -189,6 +193,13 @@
+@@ -201,6 +205,13 @@
      d
  }
  
@@ -1150,7 +1275,7 @@
  @inline
  pub fn Document.at(d: Document, n: base.NodeId) -> view Node { d.nodes[n.ix] }
  
-@@ -438,7 +449,8 @@
+@@ -536,7 +547,8 @@
  }
  
  pub fn Document.is_element(d: Document, n: base.NodeId, name: base.Atom) -> bool {

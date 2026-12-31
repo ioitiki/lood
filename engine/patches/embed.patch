@@ -227,7 +227,7 @@
      pub scripts: Scripts = Scripts {}
      /// The debugger of this document's target needs script source records.
      pub debug_evals: bool = false
-@@ -188,6 +192,8 @@
+@@ -189,6 +193,8 @@
      /// `allow-top-navigation`.
      boxed: bool = false
      no_top: bool = false
@@ -236,7 +236,7 @@
      pub opaque_origin: bool = false
      pub context: u32 = NO_SLOT
      /// Of a popup's blank document: the document that opened it, whose origin it has.
-@@ -225,6 +231,8 @@
+@@ -226,6 +232,8 @@
      scroll_due: Option<base.Point> = .None
      /// A reload restore that was clamped while late content is still settling.
      scroll_pending: Option<base.Point> = .None
@@ -244,8 +244,8 @@
 +    aimed: bool = false
      /// It hears `beforeunload` or `unload` now, and has heard that it goes: win_unload.blood.
      /// `javascript:` addresses it was sent to.
-     script_urls: Vec<str> = []
-@@ -325,6 +333,8 @@
+     script_urls: Vec<(str, NavigationSource)> = []
+@@ -329,6 +337,8 @@
      pub scroll: base.Point = base.Point { x: 0.0, y: 0.0 }
      /// Counts style passes, and the one whose images were last looked for.
      pub style_pass: u64 = 0
@@ -254,7 +254,7 @@
      /// Continuous document versions already checked by a synchronous
      /// style read without any effective tree change.
      priv inert_start: u64 = 0
-@@ -334,6 +344,12 @@
+@@ -338,6 +348,12 @@
      priv swarms: Map<Kin, Swarm> = Map.new()
      pub selected_range: Option<AbstractRange> = .None
      pub style_images_at: u64 = 0
@@ -267,7 +267,7 @@
      /// Nodes with `content-visibility: auto` that are near what shows. Whether all are, for a picture of the whole page.
      pub sections: Set<u32> = Set.new()
      pub sections_all: bool = false
-@@ -487,6 +503,15 @@
+@@ -493,6 +509,15 @@
      pub css_pictures: bool = false
      pub pictures: paint.Images
      pub paint_cache: paint.Cache
@@ -283,7 +283,7 @@
      pub db: fonts.FontDb
      pub font: FontState
      /// Events that came while something waited for others: handled first.
-@@ -562,6 +587,7 @@
+@@ -568,6 +593,7 @@
      }
      h.at = ix
      h.db.enter_document(ix)
@@ -293,7 +293,7 @@
  /// Change the view of document `ix` without entering it.
 --- a/engine/web/host_lend.blood
 +++ b/engine/web/host_lend.blood
-@@ -46,6 +46,13 @@
+@@ -48,6 +48,13 @@
      std.mem.swap(mut a.css_pictures, mut b.css_pictures)
      std.mem.swap(mut a.pictures, mut b.pictures)
      std.mem.swap(mut a.paint_cache, mut b.paint_cache)
@@ -356,20 +356,24 @@
      after_task(mut p.runtimes[h.ix])
      p.runtimes[h.ix].safepoint()
      return_peers(mut p, h.realm)
-@@ -278,10 +302,8 @@
+@@ -278,11 +302,11 @@
  
  /// Where a script asked the document `doc` to go, and forget it. A `<meta>` refresh waits its time.
- pub fn Page.take_refresh(mut p: Page, doc: u32) -> Option<(f64, str)> {
+ pub fn Page.take_refresh(mut p: Page, doc: u32) -> Option<(f64, str, NavigationSource)> {
 -    let back = p.host.at
 -    p.host.enter(doc)
--    let r = std.mem.replace(mut p.host.view.refresh, Option<(f64, str)>.None)
+-    let r = std.mem.take(mut p.host.view.refresh)
+-    if r is .Some(queued) { p.host.view.initiator = queued.2.doc }
 -    p.host.enter(back)
-+    let r: Option<(f64, str)> = .None
-+    p.host.view_at(doc) { v => { r = std.mem.replace(mut v.refresh, Option<(f64, str)>.None) } }
++    let r: Option<(f64, str, NavigationSource)> = .None
++    p.host.view_at(doc) { v => {
++        r = std.mem.take(mut v.refresh)
++        if r is .Some(queued) { v.initiator = queued.2.doc }
++    } }
      r
  }
  
-@@ -289,6 +311,8 @@
+@@ -290,6 +314,8 @@
  /// an attachment or failed request must not destroy the previous document.
  pub fn Page.commit_frame(mut p: Page, doc: u32, id: net.ReqId, referrer: str, move head: net.Head, start_ns: u64) -> u32 {
      if doc == 0 || doc >= p.host.documents() { return doc }
@@ -378,7 +382,7 @@
      let back = p.host.at
      let gone: Vec<u64> = []
      p.host.loads.for_each { id, l => if l.doc == doc { gone.push(id) } }
-@@ -321,6 +345,8 @@
+@@ -322,6 +348,8 @@
  /// Resolve a single link, never a path supplied by a remote client.
  priv fn zone_file(mut p: Page, name: str) -> Option<Vec<u8>> {
      if p.read_file("/usr/share/zoneinfo/$name") is .Some(data) { return .Some(data.clone()) }
@@ -387,7 +391,7 @@
      let index = p.read_file("/usr/share/zoneinfo/tzdata.zi") ?? return .None
      if index.len() > 1048576 { return .None }
      let text = std.text.from_utf8_lossy(index)
-@@ -625,7 +651,9 @@
+@@ -626,7 +654,9 @@
          let message = if a.argc == 0 { "" } else { rt.to_text(rt.arg(a, 0))? }
          let fallback = if kind != "prompt" || a.argc < 2 { "" } else { rt.to_text(rt.arg(a, 1))? }
          // A page on its way out gets no answer, as in Chrome.
@@ -400,7 +404,7 @@
              1 => js.Value.bool(d.accepted)
 --- a/engine/web/page.blood
 +++ b/engine/web/page.blood
-@@ -129,6 +129,7 @@
+@@ -130,6 +130,7 @@
          if p.host.o.replay_io { p.host.scheduler.network_burst = true }
          p.host.on_event(move ev)
          let _ = script_tasks(mut p)
@@ -408,7 +412,7 @@
          return true
      }
      p.host.scheduler.network_burst = false
-@@ -164,6 +165,7 @@
+@@ -165,6 +166,7 @@
      if move incoming is .Some(ev) {
          p.host.on_event(move ev)
          let _ = script_tasks(mut p)
@@ -416,7 +420,7 @@
          true
      } else {
          if p.host.tools.outside { p.host.tools.wake = wake }
-@@ -171,6 +173,17 @@
+@@ -172,6 +174,17 @@
      }
  }
  
@@ -436,9 +440,9 @@
  
 --- a/engine/web/page_render.blood
 +++ b/engine/web/page_render.blood
-@@ -104,6 +104,9 @@
+@@ -108,6 +108,9 @@
          if alone { tick(mut h, true) }
-         let retained_pool = styles_changed(mut h, before, whole)
+         let retained_pool = styles_changed(mut h, before, whole && !incremental)
          if alone && !h.cssom.anims.is_empty() { begin_pending(mut h) }
 +        // With scripts they begin with the next frame. No task may be left to ask for one, while the page still waits
 +        // for a picture.
@@ -446,7 +450,7 @@
          if quiet && h.view.styles.size_parents.is_empty() && h.view.styles.epoch == before.epoch &&
              rebind(mut h, before.of_node, before.pseudos) {
              // Not one box comes out different.
-@@ -150,7 +153,16 @@
+@@ -154,7 +157,16 @@
      let t1 = now()
      if h.view.style_pass != passes { h.work.styles += 1; h.work.style_ns += t1 - t0 }
      let dirty = h.view.layout_dirty
@@ -464,7 +468,7 @@
      if dirty && !h.view.layout_dirty {
          h.work.layouts += 1
          h.work.layout_ns += now() - t1
-@@ -164,6 +176,7 @@
+@@ -168,6 +180,7 @@
      if !h.view.layout_dirty { return true }
      let absent = target.is_some() && h.o.layout_mode is .Demand | .Batch && no_box(h,target)
      if absent && !h.o.check_layout { return false }
@@ -472,7 +476,7 @@
      h.paint_cache.forget_scene()
      if h.view.inline_reads.candidate != layout.NONE { h.view.inline_reads = InlineReads {} }
      h.fonts_ready()
-@@ -338,7 +351,7 @@
+@@ -342,7 +355,7 @@
      let back = h.at
      // Parents come before their frames, so frames have their size by now.
      for d in 0..h.documents() {
@@ -481,7 +485,7 @@
          h.enter(d)
          if h.view.phase is .Failed | .Empty | .Requested { continue }
          if style_images(mut h) { any = true }
-@@ -355,7 +368,11 @@
+@@ -359,7 +372,11 @@
          h.layout_for("resources")
          h.size_frames()
          if lazy_images(mut h) { any = true }
@@ -494,7 +498,7 @@
          let _ = h.load_missing_fonts()
          if h.load_wanted_fonts() { any = true }
      }
-@@ -590,9 +607,12 @@
+@@ -594,9 +611,12 @@
  
  /// Shared by the screen and paged paint devices after layout.
  pub fn Host.prepare_pictures(mut h: Host, clip: base.Rect) {
@@ -508,7 +512,7 @@
      h.clock.start()
      h.pictures.by_node.clear()
      // Like frame pictures these belong to one document. Keep authored
-@@ -610,7 +630,8 @@
+@@ -614,7 +634,8 @@
          } else if h.doc.is_element(n,base.atom.INPUT) {
              let kind = input_type(h.doc,n)
              if input_default_mode(kind) || kind == "file" { continue }
@@ -518,7 +522,7 @@
              if kind == "password" {
                  let masked = ""
                  for _ in value.chars() { masked.push("•") }
-@@ -621,13 +642,15 @@
+@@ -625,13 +646,15 @@
      }
      let shown: Vec<(u32, u32)> = []
      let density: Map<u32,f32> = Map.new()
@@ -535,7 +539,7 @@
      h.view.sprites.for_each { node,ix =>
          if ix < h.images.len() && h.images[ix].sprite_ok && h.images[ix].svg && h.pictures.find(h.images[ix].name()) is .Some(at) {
              shown.push((node,at))
-@@ -641,12 +664,18 @@
+@@ -645,12 +668,18 @@
  
  /// Paint the frames of the current document that show in `clip`, each into a picture of its own.
  priv fn paint_frames(mut h: Host, clip: base.Rect) {
@@ -557,7 +561,7 @@
          }
      }
      let me = h.at
-@@ -669,6 +698,7 @@
+@@ -673,6 +702,7 @@
          }
          let map = if sad { failure_picture(area.w, area.h, h.o.scale) } else { h.paint(area, base.TRANSPARENT) }
          h.enter(me)
@@ -565,7 +569,7 @@
          if h.view.frame_pictures.lookup(todo[i].0) is .Some(at) {
              h.pictures.items[at] = .Pixels(move map)
          } else {
-@@ -677,6 +707,7 @@
+@@ -681,6 +711,7 @@
              h.view.frame_pictures.insert(todo[i].0, at)
          }
      }
@@ -573,7 +577,7 @@
  }
  
  /// Forget the page and its frames, keeping system fonts and options: the start of a navigation.
-@@ -788,10 +819,24 @@
+@@ -792,10 +823,24 @@
      }
  }
  
@@ -598,7 +602,7 @@
      let handle = h.dom.selection.range
      let selected = h.view.selected_range
      if handle.is_some() && handle.ix < h.slots.abstract_range.at.len() { selected = .Some(h.slots.abstract_range.at[handle.ix]) }
-@@ -831,7 +876,7 @@
+@@ -835,7 +880,7 @@
      let back = p.host.at
      let resized: Vec<u32> = []
      for d in 0u32..p.host.documents() {
@@ -607,7 +611,7 @@
          p.host.enter(d)
          if !(p.host.view.phase is .Interactive | .Complete) || p.host.view.size.w <= 0.0 { continue }
          if p.host.view.frames.is_empty() { p.host.ensure_style(); continue }
-@@ -845,6 +890,8 @@
+@@ -849,6 +894,8 @@
      // Pictures and fonts that only styles name are asked for once something would show them.
      if p.host.view.phase is .Interactive | .Complete { let _ = p.host.start_late_loads() }
      p.host.enter(back)

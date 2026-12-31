@@ -1,6 +1,6 @@
 --- a/engine/js/intl_number.blood
 +++ b/engine/js/intl_number.blood
-@@ -160,7 +160,7 @@
+@@ -172,7 +172,7 @@
          let display = ic(c,"currencyDisplay")
          if display == "name" {
              let names = ic_names(c.id).split("|")
@@ -9,7 +9,7 @@
              ic_add(mut out,"literal"," ")
              ic_add(mut out,"currency",symbol)
          } else {
-@@ -173,7 +173,7 @@
+@@ -185,7 +185,7 @@
              accounting = minus && ic(c,"currencySign") == "accounting"
          }
      } else if style == "unit" {
@@ -133,7 +133,7 @@
  
 --- a/engine/web/page_settle.blood
 +++ b/engine/web/page_settle.blood
-@@ -327,8 +327,8 @@
+@@ -326,8 +326,8 @@
  /// Never call into page JS to find this out.
  priv fn traffic_observer(rt: js.Runtime) -> bool {
      if rt.host.events.hears("resourcetimingbufferfull") { return true }

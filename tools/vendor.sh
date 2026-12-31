@@ -11,12 +11,12 @@ what=${1:-all}; case $what in all|engine|window) ;; *) echo "unknown: $what" >&2
 shopt -s nullglob
 
 engine_url=https://github.com/context-dot-dev/blood-browser
-engine_rev=fd4887d2df48e83064c142f948ff26bc97c452b9
+engine_rev=f0302b6f00984a7d9acc06bffe0abf56ca9d5ffa
 blood_url=https://github.com/anomalyco/blood
 blood_rev=37743b769c9addf5c6ed0357caede6d6e8979992 # v0.0.21
 ui_rev=635fdfc3b31d20361847ba01d5da6d3fd8193937 # v0.0.27, as in shell/package.lock
 
-engine_pkgs=(avif base css dom engine extract fonts html layout net netio paint print raster tls12 unorm vp8 webcrypto webgl)
+engine_pkgs=(avif base css dom engine extract fonts html jsjit layout net netio paint print raster tls12 unorm vp8 webcrypto webgl)
 blood_pkgs=(brotli color http image md ansi regex schedule tls verify xml)
 
 fetch() { # name url rev

@@ -70,7 +70,7 @@
 +}
 --- a/engine/web/html_submit.blood
 +++ b/engine/web/html_submit.blood
-@@ -236,22 +236,22 @@
+@@ -239,21 +239,21 @@
          let query = std.text.from_utf8(body.0) ?? ""
          req.url = "${action[..stop]}?$query${action[end..]}"
      }
@@ -84,7 +84,6 @@
          if rt.host.view.no_popups || !rt.host.o.scripts || rt.host.tops.len() >= MAX_WINDOWS { return }
          let rel = lower(ha(rt.host.doc, form, "rel"))
          let quiet = has_word(rel, "noreferrer")
-         if quiet { req.referer_policy = "no-referrer" }
 -        let linked = has_word(rel, "opener") && !quiet && !has_word(rel, "noopener")
 +        let linked = (has_word(rel, "opener") || !blank) && !quiet && !has_word(rel, "noopener")
          let size = frame_view(rt.host, frame_top(rt.host, rt.host.at)).size
@@ -95,13 +94,13 @@
      }
 -    let frame = form_frame(rt.host,form,button)
 -    if frame != NO_SLOT {
--        if req.method != "POST" && decides_itself(rt.host, frame) { let to = req.url.clone(); send_to(mut rt.host, frame, to) } else { form_to_frame(mut rt.host,frame,move req) }
+-        if req.method != "POST" && decides_itself(rt.host, frame) { let to = req.url.clone(); let policy = req.referer_policy.clone(); send_to(mut rt.host, frame, to, policy) } else { form_to_frame(mut rt.host,frame,move req) }
 -        return
 -    }
      if nav_object(rt).is_some() {
-         let form_data = if method == "post" { let h = FormData_new(mut rt, form, button) catch { js.Throw { .. } => return }; wrap_form_data(mut rt, h) } else { js.NULL }
-         let ask = NavAsk { kind: if req.url == rt.host.doc.url || !rt.host.view.load_over { .Replace } else { .Push }, url: req.url.clone(), user: validate, source: if button.is_some() { button } else { form }, form: form_data }
-@@ -270,7 +270,7 @@
+         let form_data = if method == "post" {
+             // Snapshot the submitted entries; a second construction would redispatch formdata.
+@@ -277,7 +277,7 @@
      if doc != NO_SLOT { send_script_url(mut rt.host, doc, action) }
  }
  /// A form that a script submits before the page has loaded leaves no step in the history.
@@ -136,7 +135,7 @@
  }
 --- a/engine/web/page_cache.blood
 +++ b/engine/web/page_cache.blood
-@@ -83,6 +83,8 @@
+@@ -87,6 +87,8 @@
      fresh.font.enabled = p.host.o.visuals
      let how = p.host.view.arrival
      let from = p.host.doc.url.clone()
@@ -145,7 +144,7 @@
      mark_cached(mut p.host, loader)
      switch_host(mut p.host, mut fresh)
      p.host.journals = fresh.journals.clone()
-@@ -94,10 +96,12 @@
+@@ -98,10 +100,12 @@
      true
  }
  
@@ -160,7 +159,7 @@
      let old: view PageOptions = p.frozen[0].host.o
      let o: view PageOptions = p.host.o
      old.width == o.width && old.height == o.height && old.scale == o.scale && old.dark == o.dark && old.scripts == o.scripts &&
-@@ -108,6 +112,7 @@
+@@ -112,6 +116,7 @@
  pub fn Page.restore_history(mut p: Page, leaving: str, save: bool) -> bool {
      let .Ok(old) = move (try p.frozen.pop_linear()) else { return false }
      let Frozen { host, heaps, since, .. } = move old
@@ -168,7 +167,7 @@
      if !save { reset_page(mut p) }
      if save { mark_cached(mut p.host, leaving) }
      resume_journal(mut p.host, mut host, save)
-@@ -131,7 +136,10 @@
+@@ -135,7 +140,10 @@
          if frame_view(p.host,doc).retired || frame_view(p.host,doc).scripts.realm == NO_SLOT { continue }
          if p.open_heap(doc) is .Some(h) {
              p.runtimes[h.ix].set_deadline(deadline_in(1000))
@@ -181,7 +180,7 @@
      }
 --- a/engine/web/url_legacy.blood
 +++ b/engine/web/url_legacy.blood
-@@ -178,20 +178,25 @@
+@@ -181,20 +181,25 @@
      legacy_index(mut h,label)
  }
  
@@ -209,7 +208,7 @@
 +priv fn send_form(mut h: Host, doc: u32, move req: net.Request) {
 +    let window = h.window_of(doc)
 +    if is_unloading(h, doc) || window == h.window_of(h.at) && !may_send(h, h.at, context_of(h, doc), window) { return }
-+    if req.method != "POST" && decides_itself(h, doc) { let to = req.url.clone(); send_to(mut h, doc, to); return }
++    if req.method != "POST" && decides_itself(h, doc) { let to = req.url.clone(); let policy = req.referer_policy.clone(); send_to(mut h, doc, to, policy); return }
 +    if frame_view(h, doc).parent == h.at { form_to_frame(mut h, doc, move req); return }
 +    let from = h.at
 +    h.html_api.nav_doc = doc
@@ -704,17 +703,16 @@
      put_journal(mut frozen, 0, move j)
 --- a/engine/web/win_popup.blood
 +++ b/engine/web/win_popup.blood
-@@ -109,8 +109,8 @@
+@@ -110,7 +110,7 @@
      h.o.scripts && v.scripts.realm != NO_SLOT && !v.sandbox_scripts && !v.retired && !v.blank
  }
- priv fn send_to(mut h: Host, doc: u32, url: str) {
+ priv fn send_to(mut h: Host, doc: u32, url: str, referer_policy: str) {
 -    if is_unloading(h, doc) { return }
-     let from = h.at
-+    if is_unloading(h, doc) || h.window_of(doc) == h.window_of(from) && !may_send(h, from, context_of(h, doc), h.window_of(doc)) { return }
++    if is_unloading(h, doc) || h.window_of(doc) == h.window_of(h.at) && !may_send(h, h.at, context_of(h, doc), h.window_of(doc)) { return }
+     let source = NavigationSource { doc: h.at, url: h.doc.url.clone(), policy: base.own(referer_policy) }
      let itself = decides_itself(h, doc)
      h.view_at(doc) { v =>
-         v.script_urls.clear()
-@@ -374,7 +374,7 @@
+@@ -386,7 +386,7 @@
  pub fn Page.fresh_document(mut p: Page, url: str) {
      let context = p.host.window_of(p.host.at)
      let leaver = p.host.at
@@ -723,7 +721,7 @@
      farewell(mut p, leaver)
      let others = 0u32
      for t in p.host.tops { if !t.closed && t.context != context { others += 1 } }
-@@ -398,7 +398,7 @@
+@@ -411,7 +411,7 @@
  /// Start the window that shows the current document from scratch, for `url`. Any other window goes.
  priv fn restart_window(mut p: Page, url: str) {
      let leaver = p.host.at
@@ -732,7 +730,7 @@
      farewell(mut p, leaver)
      let window = p.host.window_of(p.host.at)
      let how = p.host.view.arrival
-@@ -478,6 +478,8 @@
+@@ -491,6 +491,8 @@
  }
  
  priv fn hollow(mut p: Page, d: u32) {
@@ -740,8 +738,8 @@
 +    for f in family(p.host, d) { if f != d { end_document(mut p.host, f) } }
      // An answer still on its way names its script or sheet by a place in lists that are about to go.
      let late: Vec<u64> = []
-     p.host.loads.for_each { id, l => if l.doc == d && !(l.what is .FontFile(_) | .FontIndex) { late.push(id) } }
-@@ -496,8 +498,7 @@
+     // Nor can a document still on its way into one of its frames be checked against it, or shown.
+@@ -513,8 +515,7 @@
          p.host.free_heaps.push(realm)
      }
      let url = p.host.parked[d].doc.url.clone()
@@ -753,7 +751,7 @@
          v.retired = true
 --- a/engine/web/win_unload.blood
 +++ b/engine/web/win_unload.blood
-@@ -85,6 +85,7 @@
+@@ -86,6 +86,7 @@
  
  priv fn end_document(mut h: Host, doc: u32) {
      h.view_at(doc) { v => { v.retired = true; v.refresh = .None; v.declared = .None } }

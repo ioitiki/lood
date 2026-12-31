@@ -1111,8 +1111,8 @@
 -    while n.is_some() && !(html_tag(rt.host.doc, n) is "a" | "area" && rt.host.doc.has_attr(n, base.atom.HREF)) { n = rt.host.doc.at(n).parent }
 +    while n.is_some() && !(html_tag(rt.host.doc, n) is "a" | "area" && rt.host.doc.has_attr(n, base.atom.HREF)) { n = shown_parent(rt.host, n) }
      if n.is_none() || !rt.host.tools.on { return }
-     if rt.host.resolve(ha(rt.host.doc, n, "href")) is .Some(url) { if url.starts_with("http") { open_apart(mut rt.host, url, false, "", true) } }
- }
+     if rt.host.resolve(ha(rt.host.doc, n, "href")) is .Some(url) {
+         if url.starts_with("http") {
 --- a/engine/web/event_target.blood
 +++ b/engine/web/event_target.blood
 @@ -125,6 +125,7 @@
@@ -3161,17 +3161,15 @@
  }
  pub fn Page.user_gesture(mut p: Page) { activate(mut p.host) }
  priv fn user_active(h: Host) -> bool { h.html_api.activated != 0 && now() - h.html_api.activated < 5_000_000_000 }
-@@ -560,11 +570,8 @@
+@@ -560,10 +570,7 @@
          let form = std.mem.take(mut p.host.html_api.navigation)
          if form is .Some(r) { return .Some(r.clone()) }
      }
 -    let back = p.host.at
 -    p.host.enter(doc)
 -    let ix = p.host.view.scripts.realm
--    let from = p.host.doc.url.clone()
 -    p.host.enter(back)
 +    let ix = frame_view(p.host, doc).scripts.realm
-+    let from = frame_tree(p.host, doc).url.clone()
      if ix == NO_SLOT || ix >= p.runtimes.len_linear() { return .None }
      let nav = std.mem.replace(mut p.runtimes[ix].host.events.navigation, .None)
      let .Some(pair) = nav else { return .None }

@@ -283,8 +283,8 @@ fn replace(mut t: Tab, mut p: web.Page, url: str, loader: str, how: web.Arrival)
     t.frames = Map.new()
     // A `<meta>` refresh waits with the page it is in, and what it still had to wait is left.
     let now = std.perf.now_ns()
-    let wishes: Map<u32, (u64, str)> = Map.new()
-    if restored { t.parked.for_each { d, w => wishes.insert(d, (w.0.saturating_add(now - t.parked_at), w.1.clone())) } }
+    let wishes: Map<u32, (u64, str, web.NavigationSource)> = Map.new()
+    if restored { t.parked.for_each { d, w => wishes.insert(d, (w.0.saturating_add(now - t.parked_at), w.1.clone(), w.2.clone())) } }
     if parked { t.parked = t.wishes.clone(); t.parked_at = now } else if restored { t.parked = Map.new() }
     t.wishes = move wishes
     t.asked = 0
@@ -341,6 +341,19 @@ fn carry(mut next: net.Request, old: net.Request, status: u16) {
     }
 }
 
+/// What the next hop of a redirect may tell of where we come from: no more than this one could, by the policy of the
+/// answer if it has one.
+fn carry_referrer(mut next: net.Request, old: net.Request, head: net.Head) {
+    next.referer_source = referrer_of(old, head)
+    let policy = net.response_referrer_policy(head.headers)
+    next.referer_policy = if policy.is_empty() { old.referer_policy.clone() } else { move policy }
+}
+
+/// What the server heard of where we come from. The page that comes may know no more.
+fn referrer_of(req: net.Request, head: net.Head) -> str {
+    if head.navigation_referrer is .Some(v) { v.clone() } else { net.inspector_referer(req) }
+}
+
 /// The answer to the navigation: show it, follow it, or stay.
 fn arrived(mut t: Tab, mut p: web.Page, head: net.Head) {
     let .Some(nav) = t.nav.clone() else { return }
@@ -354,6 +367,7 @@ fn arrived(mut t: Tab, mut p: web.Page, head: net.Head) {
         if nav.req.url.contains("#") && !to.contains("#") { to.push(nav.req.url[nav.req.url.find("#") ?? 0..]) }
         let req = net.Request { url: move to, dest: .Document, mode: .Navigate, stream: true, referrer: nav.req.referrer.clone(), redirect: .Manual }
         carry(mut req, nav.req, head.status)
+        carry_referrer(mut req, nav.req, head)
         let id = p.host.start_control_navigation(req.clone())
         t.nav = .Some(Nav { raw: id.raw, req: move req, hops: nav.hops + 1, start_ns: nav.start_ns, typed: nav.typed, how: nav.how, step: nav.step })
         return
@@ -386,7 +400,7 @@ fn arrived(mut t: Tab, mut p: web.Page, head: net.Head) {
     t.parkable = head.status == 200
     t.begun = nav.start_ns
     p.host.view.phase = .Requested
-    p.host.view.referrer = nav.req.referrer.clone()
+    p.host.view.referrer = referrer_of(nav.req, head)
     p.host.doc.url = nav.req.url.clone()
     p.host.commit_control_navigation(nav.raw)
     p.host.timing_control_navigation(nav.raw, net.Request { url: nav.req.url.clone(), dest: .Document, mode: .Navigate }, nav.start_ns)
@@ -479,18 +493,16 @@ fn wishes(mut t: Tab, mut p: web.Page) {
             start_frame(mut t, mut p, d, req.clone())
             continue
         }
-        if p.take_refresh(d) is .Some(r) { t.wishes.insert(d, (web.deadline_in((r.0 * 1000.0).to_u64()), r.1.clone())) }
+        if p.take_refresh(d) is .Some(r) { t.wishes.insert(d, (web.deadline_in((r.0 * 1000.0).to_u64()), r.1.clone(), r.2.clone())) }
         let .Some(w) = t.wishes.lookup(d) else { continue }
         if std.perf.now_ns() < w.0 { continue }
         let _ = t.wishes.remove(d)
-        p.host.enter(d)
-        let from = p.host.doc.url.clone()
         p.host.enter(p.top)
-        let req = net.Request { url: w.1.clone(), dest: .Document, mode: .Navigate, stream: true, referrer: move from }
+        let req = net.Request { url: w.1.clone(), dest: .Document, mode: .Navigate, stream: true, referrer: w.2.url.clone(), referer_policy: w.2.policy.clone() }
         if d == p.top {
             if t.waits_for_window() { p.host.view.arrival = .Auto; continue }
             if p.host.view.arrival is .Traverse { step_to(mut t, mut p, w.1, false); return }
-            if same_but_fragment(req.referrer, req.url) && !(p.host.view.arrival is .Reload | .Traverse) && to_fragment(mut p, req.url) { continue }
+            if same_but_fragment(p.host.doc.url, req.url) && !(p.host.view.arrival is .Reload | .Traverse) && to_fragment(mut p, req.url) { continue }
             start(mut t, mut p, move req, false)
             return
         }
@@ -530,7 +542,7 @@ fn start_frame(mut t: Tab, mut p: web.Page, doc: u32, move req: net.Request) {
     req.dest = .Frame
     req.mode = .Navigate
     req.stream = true
-    let from = req.referrer.clone()
+    let from = net.inspector_referer(req)
     let start_ns = std.perf.now_ns()
     p.host.enter(p.top)
     let id = p.host.start_control_navigation(move req)
