@@ -139,6 +139,7 @@ fn grid(s: St, mut v: ui.View<Msg>, pal: Pal, all: Vec<Shelf>, x: f32, top: f32,
     // Never quite nothing, or its keys would not be heard.
     let seen = v.style(ui.Style { opacity: std.f32.clamp(o, UNSEEN, 1.0) })
     v.stack("grid", ui.Box { h: .Fill, pad: ui.Insets { left: x, top, right: PAD, bottom: PAD }, style: seen }) { mut v =>
+        // On its way out it is only a picture, and the pointer is the page's.
         if s.grid.on { grid_catch(mut v) } else { v.decorative() }
         for h in all { grid_space(s, mut v, pal, h, room, s.grid.on && o == 1.0) }
     }
@@ -192,7 +193,7 @@ priv fn grid_space(s: St, mut v: ui.View<Msg>, pal: Pal, h: Shelf, room: ui.Size
         let fades = still && h.off == 0.0 && id != 0
         let st = v.style(ui.Style { clip_children: true, fade_exit: fades, transition: if fades { .Curve(LEAVE) } else { .Inherit } })
         v.col_at(key, id, ui.Box { style: st, ..stand(ui.Rect.new(r.x, r.y, r.w, r.h + TILE_NAME)) }) { mut v =>
-            if s.find(id) is .Some(i) { tile(mut v, pal, s.tabs[i], r, sp.at == id || sp.beside == id, hot, grown) } else { plus_tile(mut v, pal, r, grown) }
+            if s.find(id) is .Some(i) { tile(mut v, pal, s.tabs[i], r, sp.at == id || sp.beside == id, s.grid.on, hot, grown) } else { plus_tile(mut v, pal, r, s.grid.on, grown) }
         }
         if here && id == s.grid.pick { ring = (r, grown) }
     }
@@ -208,15 +209,18 @@ priv fn grid_space(s: St, mut v: ui.View<Msg>, pal: Pal, h: Shelf, room: ui.Size
 /// How large a tile is under the pointer.
 priv const TILE_GROWN: f32 = 1.02
 
-/// Picture and name of a tab. `on`: it is on show. `grown`: how far it is under the pointer, `hot`, or on its way from there.
-priv fn tile(mut v: ui.View<Msg>, pal: Pal, t: Tab, r: ui.Rect, on: bool, hot: bool, grown: f32) {
+/// Picture and name of a tab. `on`: it is on show. `live`: it answers the pointer. `grown`: how far it is
+/// under the pointer, `hot`, or on its way from there.
+priv fn tile(mut v: ui.View<Msg>, pal: Pal, t: Tab, r: ui.Rect, on: bool, live: bool, hot: bool, grown: f32) {
     let sheet = v.style(ui.Style {
         radius: TILE_ROUND, clip_children: true, scale: mix(1.0, TILE_GROWN, grown), gradient: .Some(ui.Gradient { from: pal.blank, to: pal.blank_low, vertical: true })
         shadow_blur: 26.0, shadow_dy: 7.0, shadow_alpha: mix(0.16, 0.42, pal.dark)
     })
     v.stack("at", ui.Box { w: fixed(r.w), h: fixed(r.h), style: sheet }) { mut v =>
         tile_page(mut v, pal, t, r.w)
-        v.button_box("hit", t.name(), .Fill, .Fill, v.style(bare_button(TILE_ROUND, ui.Color.clear(), ui.Color.clear())), .Pick { id: t.id })
+        if live { v.button_box("hit", t.name(), .Fill, .Fill, v.style(bare_button(TILE_ROUND, ui.Color.clear(), ui.Color.clear())), .Pick { id: t.id }) }
+        // In the button's place, or that would stay behind.
+        else { v.rect("hit", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) }) }
         if hot || grown > 0.01 {
             placed(mut v, "x", ui.Rect.new(r.w - 32.0, 8.0, 24.0, 24.0)) { mut v =>
                 if !hot { v.decorative() }
@@ -224,12 +228,13 @@ priv fn tile(mut v: ui.View<Msg>, pal: Pal, t: Tab, r: ui.Rect, on: bool, hot: b
                     font: font(0.0, 0), corners: .Capsule, pad: ui.Insets.zero(), bg: .Some(pal.sheet), hover_bg: .Some(ask_ghost(pal, 0.12)), pressed_bg: .Some(ask_ghost(pal, 0.22))
                     border_w: 1.0, border: .Some(pal.sheet_line), opacity: grown
                 })
-                v.button_box("hit", if t.pinned { "Put to sleep" } else { "Close tab" }, .Fill, .Fill, knob, .Close { id: t.id })
+                if live { v.button_box("hit", if t.pinned { "Put to sleep" } else { "Close tab" }, .Fill, .Fill, knob, .Close { id: t.id }) }
+                else { v.rect("hit", ui.Box { h: .Fill, style: knob }) }
                 v.row("face", ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { opacity: grown }) }) { mut v => v.decorative(); icon(mut v, "i", .Close, 14.0, pal.ink) }
             }
         }
     }
-    tile_presses(mut v, t.id)
+    if live { tile_presses(mut v, t.id) }
     let face = font(12.5, FACE_MED)
     let note = if t.ask.open { 15.0 } else { 0.0 }
     let w = std.f32.ceil(std.f32.min(v.measure_text(t.name(), face) * 1.03 + 1.0, r.w - 21.0 - note))
@@ -238,8 +243,7 @@ priv fn tile(mut v: ui.View<Msg>, pal: Pal, t: Tab, r: ui.Rect, on: bool, hot: b
         v.text_box("t", t.name(), fixed(w), .Hug, v.style(text_style(12.5, FACE_MED, if on { pal.ink } else { pal.soft })))
         if t.ask.open { ask_dot(mut v, pal) }
     }
-    v.on_click(.Pick { id: t.id })
-    tile_presses(mut v, t.id)
+    if live { v.on_click(.Pick { id: t.id }); tile_presses(mut v, t.id) }
 }
 
 /// The row below a picture for something `w` wide, which begins on a whole point in the middle of it.
@@ -265,15 +269,15 @@ priv fn tile_page(mut v: ui.View<Msg>, pal: Pal, t: Tab, w: f32) {
     }
 }
 
-priv fn plus_tile(mut v: ui.View<Msg>, pal: Pal, r: ui.Rect, grown: f32) {
+priv fn plus_tile(mut v: ui.View<Msg>, pal: Pal, r: ui.Rect, live: bool, grown: f32) {
     v.stack("at", ui.Box { w: fixed(r.w), h: fixed(r.h), style: v.style(ui.Style { scale: mix(1.0, TILE_GROWN, grown) }) }) { mut v =>
         let st = v.style(ui.Style { bg: .Some(pal.well), ..bare_button(TILE_ROUND, pal.hover, pal.lit) })
-        v.button_box("hit", "New tab", .Fill, .Fill, st, .BarOpen { edit: false })
+        if live { v.button_box("hit", "New tab", .Fill, .Fill, st, .BarOpen { edit: false }) }
+        else { v.rect("hit", ui.Box { h: .Fill, style: v.style(ui.Style { radius: TILE_ROUND, bg: .Some(ui.Color.mix_srgb(pal.well, pal.hover, grown)) }) }) }
         v.row("face", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.decorative(); icon(mut v, "i", .Plus, 22.0, pal.soft) }
     }
-    tile_presses(mut v, 0)
+    if live { tile_presses(mut v, 0) }
     let w = std.f32.ceil(v.measure_text("New tab", font(12.5, FACE_MED)) * 1.03 + 1.0)
     v.row("name", tile_foot(r, w)) { mut v => word(mut v, "t", "New tab", 12.5, FACE_MED, pal.soft) }
-    v.on_click(.BarOpen { edit: false })
-    tile_presses(mut v, 0)
+    if live { v.on_click(.BarOpen { edit: false }); tile_presses(mut v, 0) }
 }

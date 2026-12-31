@@ -806,6 +806,12 @@ priv fn keys_told(s: St) -> u64 {
     n
 }
 
+/// Where in its page a button went down.
+priv fn pressed_at(s: St, id: u64) -> Option<(f32, f32)> {
+    for o in s.orders { if o is .Say { tab, cmd, .. } && tab == id && cmd.op == "down" { return .Some((cmd.x, cmd.y)) } }
+    .None
+}
+
 test "as large as fits, and no larger than 440" {
     let room = ui.Size { w: 1424.0, h: 852.0 }
     for x in [(2u64, 2u64, 440.0f32), (5, 3, 440.0), (12, 4, 329.5), (30, 6, 213.67)] {
@@ -1031,6 +1037,46 @@ test "no tile answers the pointer while its space passes by under it" {
     assert seen == 0
     d.tick(mut s, 1000)
     assert d.scene.rect_of(x) is .Some(_)
+}
+
+test "the moment all tabs closes the pointer is the page's" {
+    let wrong = ""
+    for way in ["Escape", "Enter", "click"] {
+        for ms in [16u64, 150] {
+            for place in ["tile", "name", "+", "×"] {
+                for press in ["left", "middle", "right", "wheel"] {
+                    let (s, d, rows) = spread()
+                    let (r, plus) = (d.tile(rows[1]), d.tile(0))
+                    let (x, y) = match place {
+                        "tile" => (r.x + 60.0, r.y + 60.0), "name" => (r.x + r.w * 0.5, r.bottom() + 16.0)
+                        "+" => (plus.x + 60.0, plus.y + 60.0), _ => (r.right() - 20.0, r.y + 20.0)
+                    }
+                    d.point(mut s, x, y)
+                    d.tick(mut s, 1000)
+                    match way {
+                        "Escape" => d.key(mut s, .Escape)
+                        "Enter" => { d.key(mut s, .Left); d.key(mut s, .Enter) }
+                        _ => d.click_in(mut s, d.tile(rows[3]))
+                    }
+                    let id = if way == "Escape" { rows[4] } else { rows[3] }
+                    let n = s.tabs.len()
+                    d.tick(mut s, ms)
+                    s.orders.clear()
+                    d.point(mut s, x + 1.0, y)
+                    let shape = s.over == id
+                    match press {
+                        "left" => d.click(mut s, x, y), "middle" => d.press(mut s, x, y, 2), "right" => d.press(mut s, x, y, 1)
+                        _ => d.send_in(mut s, .Wheel { x, y, dy: 24.0 })
+                    }
+                    let at = if press == "wheel" { Option<(f32, f32)>.Some((s.wheel.x, s.wheel.y)) } else { pressed_at(s, id) }
+                    let a = s.area()
+                    let told = at is .Some(p) && (p.0 - x + a.x).abs() < 0.1 && (p.1 - y + a.y).abs() < 0.1 && (press != "wheel" || s.wheel.tab == id)
+                    if !shape || !told || s.focused() != id || s.tabs.len() != n || s.menu is .Some(_) || s.bar.open || s.grid.on { wrong = "$wrong $way/$ms/$place/$press" }
+                }
+            }
+        }
+    }
+    assert wrong == ""
 }
 
 test "all tabs comes to rest" {
