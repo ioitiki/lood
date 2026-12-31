@@ -251,7 +251,10 @@ pub enum Msg {
     Nothing
     Win { info: ui.WindowInfo }
     Tick
+    /// Shows the sidebar, or hides it.
     Side
+    /// The same, with some of it to be seen looking in: that is to stay.
+    Stay
     Peek { on: bool }
     SideDrag { ev: ui.DragEvent }
     ShareDrag { ev: ui.DragEvent }

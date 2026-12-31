@@ -59,10 +59,10 @@ fn act_words(a: Act) -> str {
     ""
 }
 
-fn act_msg(a: Act) -> Msg {
+fn St.act_msg(s: St, a: Act) -> Msg {
     match a {
         .Split => .Split { id: 0 }, .Theme => .Theme, .Space => .NewSpace, .CopyUrl => .CopyUrl, .Pin => .PinThis, .Reload => .Reload
-        .CloseTab => .CloseThis, .Reopen => .Reopen, .Sidebar => .Side
+        .CloseTab => .CloseThis, .Reopen => .Reopen, .Sidebar => if s.peek { .Stay } else { .Side }
     }
 }
 
@@ -148,7 +148,7 @@ fn bar_go(mut s: St, mut cmds: ui.Cmds<Msg>) {
         .Go { url } | .Past { url, .. } => bar_visit(mut s, url, edit)
         .Ask { query } => bar_visit(mut s, search_url(query), edit)
         .Open { id } => s.show(id)
-        .Act { act } => cmds.send(act_msg(act))
+        .Act { act } => cmds.send(s.act_msg(act))
     }
     s.bar.hits = hits
     to_page(s, mut cmds)

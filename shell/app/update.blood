@@ -51,6 +51,7 @@ priv fn act(mut s: St, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     if !small && !(msg is .ToastOver { .. } | .Win { .. }) { s.shut_choice() }
     if !small && !(msg is .ToastOver { .. } | .Win { .. } | .NameDone { .. }) || msg is .FindOpen | .FindFocus { .. } { s.keep_name() }
     if !small && !(msg is .ToastOver { .. } | .Win { .. }) { s.soon = .None; s.drop_stroke() }
+    let stays = msg is .Stay
     match move msg {
         .Nothing => {}
         .Tick => {
@@ -62,9 +63,9 @@ priv fn act(mut s: St, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if info.w != s.win.w || info.h != s.win.h { s.said.open = false }
             s.win = info
         }
-        .Side => {
+        .Side | .Stay => {
             s.side_on = !s.side_on
-            s.docks = s.side_on && s.peek
+            s.docks = s.side_on && stays
             s.dock_at = s.now
             s.peek = false
             // Whatever is being dragged there goes with it, and nothing says so.

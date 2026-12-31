@@ -1081,7 +1081,7 @@ test "the sidebar that looks in stays where it is when it is told to" {
     assert s.side_on && !s.docks
     send(mut s, .Side)
     send(mut s, .Peek { on: true })
-    send(mut s, .Side)
+    send(mut s, .Stay)
     assert s.side_on && s.docks && !s.peek
     send(mut s, .Side)
     assert !s.docks
@@ -1699,7 +1699,7 @@ test "a tab taken while the sidebar comes to rest or goes" {
     send(mut s, .TabDrag { id: ids[1], ev: drag(.Start, 60.0, 320.0, 0.0, 300.0) })
     assert s.drag is .None
     send(mut s, .Peek { on: true })
-    send(mut s, .Side)
+    send(mut s, .Stay)
     assert s.docks
     // While one is held the sidebar isn't exchanged for the other.
     send(mut s, .TabDrag { id: ids[1], ev: drag(.Start, 60.0, 320.0, 0.0, 300.0) })

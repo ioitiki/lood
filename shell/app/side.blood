@@ -23,11 +23,11 @@ fn nest(w: f32, low: f32, mac: bool) -> Nest {
 }
 
 /// `w` wide. The same thing whether it stands beside the page or looks in over it. `out`: what flies between it and the
-/// pill is drawn by the pill now, and only has its place here.
-fn side(s: St, mut v: ui.View<Msg>, pal: Pal, w: f32, shelves: Vec<Shelf>, tides: [Wash; 2], out: bool) {
+/// pill is drawn by the pill now, and only has its place here. `k`: how far a sidebar looks in.
+fn side(s: St, mut v: ui.View<Msg>, pal: Pal, w: f32, shelves: Vec<Shelf>, tides: [Wash; 2], out: bool, k: f32) {
     let n = nest(w, 0.0, on_mac())
     v.stack("tools", ui.Box { h: fixed(shelf_y()), style: v.style(ui.Style { opacity: if out { 0.0 } else { 1.0 } }) }) { mut v =>
-        tools(s, mut v, pal, n, 0.0)
+        tools(s, mut v, pal, n, 0.0, k)
         placed(mut v, "address", n.address) { mut v =>
             let body = v.style(ui.Style { radius: 10.0, clip_children: true, bg: .Some(pal.well) })
             v.stack("well", ui.Box { h: .Fill, style: body }) { mut v =>
@@ -50,14 +50,15 @@ fn side(s: St, mut v: ui.View<Msg>, pal: Pal, w: f32, shelves: Vec<Shelf>, tides
     foot(s, mut v, pal)
 }
 
-/// The buttons of the page and of the sidebar itself. `p`: how far they are in the pill, where there is none for forward.
-fn tools(s: St, mut v: ui.View<Msg>, pal: Pal, n: Nest, p: f32) {
+/// The buttons of the page and of the sidebar itself. `p`: how far they are in the pill, where there is none for forward,
+/// `k`: how far a sidebar looks in.
+fn tools(s: St, mut v: ui.View<Msg>, pal: Pal, n: Nest, p: f32, k: f32) {
     let t = s.focused_ix()
     let back = match t { .Some(i) => s.tabs[i].can_back, .None => false }
     let forward = match t { .Some(i) => s.tabs[i].can_forward, .None => false }
     let busy = match t { .Some(i) => s.tabs[i].loading, .None => false }
     let (radius, glyph) = (mix(TOOL * 0.28, 8.0, p), mix(TOOL * 0.56, 16.0, p))
-    placed(mut v, "side", n.side) { mut v => tool_in(mut v, if p > 0.5 { "Show sidebar" } else { "Hide sidebar" }, .Side, radius, glyph, pal, pal.soft, .Side) }
+    placed(mut v, "side", n.side) { mut v => tool_in(mut v, if p > 0.5 { "Show sidebar" } else { "Hide sidebar" }, .Side, radius, glyph, pal, pal.soft, side_msg(s, k)) }
     placed(mut v, "back", n.back) { mut v => tool_in(mut v, "Back", .Back, radius, glyph, pal, if back { pal.ink } else { dim(pal) }, .Back) }
     let a = left_of(p)
     if a > 0.004 {

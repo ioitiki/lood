@@ -10,12 +10,12 @@ fn draw(s: St, mut v: ui.View<Msg>) {
     let pal = palette(ca, cb, ui.clamp01(dark))
     let back = v.style(ui.Style { gradient: .Some(ui.Gradient { from: pal.top, to: pal.low, vertical: true }) })
     v.stack("root", ui.Box { h: .Fill, style: back }) { mut v =>
-        shortcuts(mut v)
         let glow = v.style(ui.Style { gradient: .Some(ui.Gradient { from: pal.glow, to: pal.glow.with_alpha(0.0) }) })
         v.rect("glow", ui.Box { w: fixed(glow_w(s)), h: .Fill, style: glow })
         v.decorative()
         let open = v.spring("side", if s.side_on { 100.0 } else { 0.0 }, GLIDE) / 100.0
         let k = peeks(s, mut v)
+        shortcuts(mut v, side_msg(s, k))
         let f = folds(s, mut v, k)
         let all = shelves(s, mut v, if s.side_on { !s.docks } else { k == 1.0 }, f)
         let out = f.flies(all)
@@ -23,12 +23,11 @@ fn draw(s: St, mut v: ui.View<Msg>) {
         let x = PAD + (s.side_w - PAD) * open
         let left = left_of(f.p)
         if k < 0.5 && left > 0.004 {
-            shifted(mut v, "side", s.side_w, -26.0 * f.p, { mut v => side(s, mut v, pal, s.side_w, all, tides, out) }, left)
+            shifted(mut v, "side", s.side_w, -26.0 * f.p, { mut v => side(s, mut v, pal, s.side_w, all, tides, out, k) }, left)
         }
         area(s, mut v, pal, x)
         if s.side_on { divider(mut v, pal, "edge", s.side_w - PAD, PAD, { ev => .Some(Msg.SideDrag { ev }) }) }
-        // A sidebar that looks in has all of this itself.
-        if out { pill(s, mut v, pal, all, tides, f, 1.0 - smooth(0.0, 0.5, k)) }
+        if out { pill(s, mut v, pal, all, tides, f, k) }
         look_in(s, mut v, pal, all, tides, k, 1.0 - open)
         link_mark(s, mut v, pal, x)
         choice(s, mut v, pal, x)
@@ -57,6 +56,12 @@ priv fn peeks(s: St, mut v: ui.View<Msg>) -> f32 {
     v.spring("peek", if on { 100.0 } else { 0.0 }, GLIDE) / 100.0
 }
 
+/// Whether there is anything to be seen of a sidebar that is `k` in.
+priv fn in_sight(k: f32) -> bool { k >= 0.004 }
+
+/// What shows and hides the sidebar. Only what draws it knows how much of it still looks in once it was told to go.
+fn side_msg(s: St, k: f32) -> Msg { if !s.side_on && in_sight(k) { .Stay } else { .Side } }
+
 /// While the sidebar is hidden, the pointer at the window's edge calls it in over the page. `k`: how far it is in,
 /// `loose`: how far it is from its place beside the page.
 priv fn look_in(s: St, mut v: ui.View<Msg>, pal: Pal, all: Vec<Shelf>, tides: [Wash; 2], k: f32, loose: f32) {
@@ -66,7 +71,7 @@ priv fn look_in(s: St, mut v: ui.View<Msg>, pal: Pal, all: Vec<Shelf>, tides: [W
         v.on_input_masked(ui.InputMask.of(.Move)) { move e => match e.kind { .Move => .Send(Msg.Peek { on: true }), _ => .Pass } }
         v.on_click(.Nothing)
     }
-    if k < 0.004 { return }
+    if !in_sight(k) { return }
     let w = s.side_w
     let over = v.style(ui.Style { overlay: true, blocks_input: false })
     v.stack("peek", ui.Box { h: .Fill, style: over }) { mut v =>
@@ -91,7 +96,7 @@ priv fn look_in(s: St, mut v: ui.View<Msg>, pal: Pal, all: Vec<Shelf>, tides: [W
                     v.decorative()
                     v.rect("hold", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
                     v.on_click(.Nothing)
-                    v.col("side", ui.Box { h: .Fill }) { mut v => side(s, mut v, pal, w, all, tides, false) }
+                    v.col("side", ui.Box { h: .Fill }) { mut v => side(s, mut v, pal, w, all, tides, false, k) }
                 }
                 // On its way out it lies over the edge that would call it back.
                 v.on_input_masked(ui.InputMask.of(.Move)) { move e => match e.kind { .Move => if s.peek || s.side_on { .Pass } else { .Send(Msg.Peek { on: true }) }, _ => .Pass } }
@@ -104,14 +109,14 @@ priv fn look_in(s: St, mut v: ui.View<Msg>, pal: Pal, all: Vec<Shelf>, tides: [W
 priv fn ctrl() -> ui.Mods { ui.Mods { cmd: true } }
 priv fn ctrl_shift() -> ui.Mods { ui.Mods { cmd: true, shift: true } }
 
-priv fn shortcuts(mut v: ui.View<Msg>) {
+priv fn shortcuts(mut v: ui.View<Msg>, move turn: Msg) {
     v.key(.Char { ch: 't' }, ctrl(), .BarOpen { edit: false })
     v.key(.Char { ch: 'l' }, ctrl(), .BarOpen { edit: true })
     v.key(.Char { ch: 'k' }, ctrl(), .BarOpen { edit: false })
     v.key(.Char { ch: 't' }, ctrl_shift(), .Reopen)
     v.key(.Char { ch: 'w' }, ctrl(), .CloseThis)
-    v.key(.Char { ch: 'b' }, ctrl(), .Side)
-    v.key(.Char { ch: 's' }, ctrl(), .Side)
+    v.key(.Char { ch: 'b' }, ctrl(), turn.clone())
+    v.key(.Char { ch: 's' }, ctrl(), turn)
     v.key(.Char { ch: 'r' }, ctrl(), .Reload)
     v.key(.F { n: 5 }, ui.Mods {}, .Reload)
     v.key(.Char { ch: 'd' }, ctrl(), .PinThis)

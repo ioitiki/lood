@@ -82,8 +82,10 @@ fn St.calls(s: St, space: u64) -> bool {
     false
 }
 
-/// Everything in the pill, wherever it is on its way there from the sidebar. `a`: how far it can be seen.
-fn pill(s: St, mut v: ui.View<Msg>, pal: Pal, all: Vec<Shelf>, tides: [Wash; 2], f: Fold, a: f32) {
+/// Everything in the pill, wherever it is on its way there from the sidebar. `over`: how far in the sidebar is
+/// that looks in, which has all of this itself.
+fn pill(s: St, mut v: ui.View<Msg>, pal: Pal, all: Vec<Shelf>, tides: [Wash; 2], f: Fold, over: f32) {
+    let a = 1.0 - smooth(0.0, 0.5, over)
     if a <= 0.004 { return }
     let group = v.spring("pins", pins_wide(pins_shown(s.pin_ids(s.here()).len(), s.win.w, on_mac())), GLIDE)
     let to = pill_at(s.win.w, group, on_mac())
@@ -101,7 +103,7 @@ fn pill(s: St, mut v: ui.View<Msg>, pal: Pal, all: Vec<Shelf>, tides: [Wash; 2],
             side: blend(from.side, to.side, p), back: blend(from.back, to.back, p), ahead: blend(from.ahead, to.again, p), again: blend(from.again, to.again, p)
             address: blend(from.address, to.face, p), plus: blend(from.plus, to.plus, p), count: blend(from.count, to.count, p)
         }
-        tools(s, mut v, pal, grips, p)
+        tools(s, mut v, pal, grips, p, over)
         for h in all { pill_pins(s, mut v, pal, to, h, group) }
         placed(mut v, "face", grips.address) { mut v => address(s, mut v, pal, p) }
         placed(mut v, "plus", grips.plus) { mut v =>
