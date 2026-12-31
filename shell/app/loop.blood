@@ -222,6 +222,8 @@ priv fn alarms(s: St, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     if s.unsettled() { sh.at("size", now_later(s), .Tick) }
     if s.save_at != 0 { sh.at("save", s.save_at, .Tick) }
     if s.refocus || s.word != "" { sh.at("focus", now_later(s), .Tick) }
+    // Or a key long after would still find the time of the last turn, in which it was too early.
+    for t in s.tabs { if t.ask.open && t.ask.seen && s.now < t.ask.due { sh.at("ask-${t.id}", t.ask.due, .Tick) } }
     if s.said.open { sh.at("said", s.said.at + SAY_NS, .Tick) }
     if s.tip != "" && s.now < s.tip_at + TIP_NS { sh.at("tip", s.tip_at + TIP_NS, .Tick) }
     let blink = s.blink_due()

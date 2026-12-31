@@ -764,10 +764,97 @@ test "a page's question is answered with Enter, Escape or a click, once" {
     send(mut s, .Page { id, ev: key(.Enter) })
     assert told(s, id, "answer") is .Some(c) && !c.on && c.seq == 3
     hear(mut s, id, asked("alert", 4))
+    // Nor is the second of two clicks.
     send(mut s, .Answer { id, how: .Yes })
+    assert s.asking(id)
+    s.now += HASTE_NS
+    send(mut s, .Answer { id, how: .Yes })
+    assert !s.asking(id)
     let n = s.orders.len()
     send(mut s, .Answer { id, how: .Yes })
     assert s.orders.len() == n
+}
+
+/// A page that asked long ago, where nobody could see it, and then rest: no turn has told the time since.
+priv fn asked_unseen(kind: str, grid: bool) -> (St, u64) {
+    let (s, ids) = with_tabs(2)
+    s.now = 1_000_000_000
+    if grid { send(mut s, .Grid) } else { send(mut s, .Pick { id: ids[0] }) }
+    hear(mut s, ids[1], asked(kind, 1))
+    s.settle()
+    (s, ids[1])
+}
+/// The window's turn after a message, `ms` later than the one before.
+priv fn turn(mut s: St, ms: u64) { s.now += ms * 1_000_000; s.settle() }
+
+test "a question is answered only once it could be seen for a while" {
+    for grid in [true, false] {
+        for how in 0..4u64 {
+            let (s, id) = asked_unseen("confirm", grid)
+            let answer = match how { 0 => Msg.Page { id, ev: key(.Enter) }, 1 => Msg.Page { id, ev: key(.Escape) }, 2 => Msg.Answer { id, how: .Yes }, _ => Msg.AskKey { id, yes: false } }
+            // Two in one turn, five seconds after the last.
+            send(mut s, if !grid { Msg.Pick { id } } else if how % 2 == 0 { Msg.GridGo } else { Msg.GridShut })
+            assert s.on_show(id) && !s.grid.on
+            send(mut s, answer.clone())
+            assert s.asking(id)
+            turn(mut s, 5000)
+            send(mut s, answer.clone())
+            assert s.asking(id)
+            turn(mut s, 100)
+            send(mut s, answer.clone())
+            assert s.asking(id)
+            // Later than for one that has only just come: it is still on its way up.
+            turn(mut s, 350)
+            send(mut s, answer.clone())
+            assert s.asking(id)
+            turn(mut s, 150)
+            send(mut s, answer.clone())
+            assert !s.asking(id) && told(s, id, "answer") is .Some(c) && c.on == (how % 2 == 0)
+        }
+    }
+}
+
+test "whichever way a question comes into view, it waits" {
+    for k in 0..5u64 {
+        let (s, id) = asked_unseen("confirm", k < 2)
+        match k {
+            0 => send(mut s, .Grid)
+            1 => send(mut s, .Split { id: 0 })
+            2 => send(mut s, .Split { id })
+            3 => send(mut s, .Step { by: 1 })
+            _ => { send(mut s, .ToSpace { at: 1 }); s.spaces[0].at = id; turn(mut s, 1000); send(mut s, .ToSpace { at: 0 }) }
+        }
+        assert s.on_show(id) && !s.grid.on
+        turn(mut s, 5000)
+        turn(mut s, 100)
+        send(mut s, .Answer { id, how: .Yes })
+        assert s.asking(id)
+        turn(mut s, 500)
+        send(mut s, .Answer { id, how: .Yes })
+        assert !s.asking(id)
+    }
+}
+
+test "and one that goes out of sight waits anew" {
+    let (s, ids) = with_tabs(1)
+    let id = ids[0]
+    s.now = 1_000_000_000
+    hear(mut s, id, asked("prompt", 1))
+    turn(mut s, 5000)
+    // There and back in one turn.
+    send(mut s, .Grid)
+    send(mut s, .Grid)
+    send(mut s, .AskKey { id, yes: true })
+    assert s.asking(id)
+    turn(mut s, 100)
+    // What moves between the answers and what is typed is no answer.
+    send(mut s, .AskStep { id, by: -1 })
+    assert s.tabs[s.find(id) ?? 0].ask.pick == .No
+    send(mut s, .AskKey { id, yes: true })
+    assert s.asking(id)
+    turn(mut s, 500)
+    send(mut s, .AskKey { id, yes: true })
+    assert !s.asking(id)
 }
 
 test "a key held down answers nothing" {
@@ -790,6 +877,7 @@ test "a prompt gives back what stands in its field" {
     assert told(s, id, "answer") is .Some(c) && c.on && c.text == "Garden"
     // Cancel says nothing of what was typed.
     hear(mut s, id, asked("prompt", 8))
+    s.now += HASTE_NS
     send(mut s, .Answer { id, how: .No })
     assert told(s, id, "answer") is .Some(c) && !c.on && c.text == ""
 }
@@ -803,6 +891,7 @@ test "a page that asks again can be silenced" {
     send(mut s, .Page { id, ev: key(.Escape) })
     assert told(s, id, "answer") is .Some(c) && !c.hush
     hear(mut s, id, Note { on: true, ..asked("alert", 2) })
+    s.now += HASTE_NS
     send(mut s, .Answer { id, how: .Hush })
     assert told(s, id, "answer") is .Some(c) && c.hush && !c.on
 }

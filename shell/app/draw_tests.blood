@@ -951,6 +951,32 @@ test "a question of the page waits until all tabs is closed" {
     assert !s.grid.on && s.asking(rows[4])
 }
 
+test "a click where the answer is does nothing before the question can be seen" {
+    for grid in [true, false] {
+        let (s, d, rows) = five()
+        if !grid { s.show(rows[0]) }
+        d.tell(mut s, if grid { .Grid } else { .Nothing })
+        hear(mut s, rows[2], Note { op: "ask", kind: "confirm", seq: 1, text: "Delete all?", url: "https://row2.com/" })
+        s.settle()
+        d.tick(mut s, 5000)
+        d.tell(mut s, if grid { .GridShut } else { .Pick { id: rows[2] } })
+        s.settle()
+        let ok = s.page_key().child("ask").child("place").child("sheet").child("ways").child("yes").child("hit")
+        for ms in [0u64, 100] {
+            d.tick(mut s, ms)
+            s.settle()
+            let r = d.scene.rect_of(ok) ?? ui.Rect.zero()
+            assert r.w > 20.0
+            d.click_in(mut s, r)
+            assert s.asking(rows[2])
+        }
+        d.tick(mut s, 500)
+        s.settle()
+        d.click_in(mut s, d.scene.rect_of(ok) ?? ui.Rect.zero())
+        assert !s.asking(rows[2])
+    }
+}
+
 test "the wheel turns it, and what scrolls out is cut off" {
     let s = first_state()
     for i in 0..60u64 { s.open_url("https://row$i.com/", false) }

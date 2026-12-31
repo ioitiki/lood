@@ -651,6 +651,7 @@ fn St.anchor(mut s: St) {
 /// changing goes out every other frame at most, or a page would spend its time on layouts nobody sees.
 fn St.settle(mut s: St) {
     s.follow()
+    s.see_asks()
     s.keep_finds()
     if s.choice.open && !s.on_show(s.choice.tab) { s.shut_choice() }
     if s.said.open && !s.on_show(s.said.tab) { s.said.open = false }
@@ -699,6 +700,7 @@ fn St.follow(mut s: St) {
     if s.docks && s.drag is .None && s.naming is .None && s.now >= s.dock_at + DOCK_NS { s.docks = false }
     s.bring_into_view()
     s.keep_grid()
+    s.unsee_asks()
     if s.menu is .Some(m) {
         let rows = menu_rows(s, m)
         s.menu_was = .Some(m.clone())

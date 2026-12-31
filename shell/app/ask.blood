@@ -14,7 +14,9 @@ pub struct Ask {
     again: bool = false
     /// Nobody has answered yet. After that it only fades.
     open: bool = false
-    since: u64 = 0
+    /// It can be seen, and from when on it takes an answer.
+    seen: bool = false
+    due: u64 = 0
     field: ui.TextField = ui.TextField {}
     /// What Enter does, and whether someone has moved that with a key.
     pick: Reply = .Yes
@@ -24,11 +26,28 @@ pub struct Ask {
 @derive(Copy, Eq)
 pub enum Reply { Yes, No, Hush }
 
-/// A key that was meant for the page must not answer what has only just come up.
+/// A key or a click that was meant for something else must not answer what has only just come up.
 const HASTE_NS: u64 = 350_000_000
+/// One that was there before its page came on show needs so long until its sheet begins to come up.
+const RISE_NS: u64 = 150_000_000
 priv const MOST_ASKED: u64 = 6000
 
 fn St.asking(s: St, id: u64) -> bool { match s.find(id) { .Some(i) => s.tabs[i].ask.open, .None => false } }
+
+priv fn St.ask_in_view(s: St, id: u64) -> bool { s.on_show(id) && !s.grid.on }
+
+/// What went out of sight for a moment has to be seen anew.
+fn St.unsee_asks(mut s: St) { for i in 0..s.tabs.len() { if !s.ask_in_view(s.tabs[i].id) { s.tabs[i].ask.seen = false } } }
+
+/// Only where the clock is fresh: an update has the time of the turn before, which may be long ago.
+fn St.see_asks(mut s: St) {
+    for i in 0..s.tabs.len() {
+        let a: view Ask = s.tabs[i].ask
+        if !a.open || a.seen || !s.ask_in_view(s.tabs[i].id) { continue }
+        s.tabs[i].ask.seen = true
+        s.tabs[i].ask.due = s.now + HASTE_NS + RISE_NS
+    }
+}
 
 /// The page asks, or a question is over without an answer.
 fn hear_ask(mut s: St, i: u64, n: Note) {
@@ -49,7 +68,7 @@ fn hear_ask(mut s: St, i: u64, n: Note) {
     let from = if n.url == "" || n.url.starts_with("about:") { own } else { host_of(n.url) }
     let guest = if n.at != 0 && from != own { from.clone() } else { "" }
     s.tabs[i].ask = Ask {
-        id: n.seq, kind: n.kind.clone(), text: cut(n.text.trim(), MOST_ASKED), again: n.on, open: true, since: s.now, field
+        id: n.seq, kind: n.kind.clone(), text: cut(n.text.trim(), MOST_ASKED), again: n.on, open: true, seen: s.ask_in_view(id), due: s.now + HASTE_NS, field
         site: if n.at != 0 { own } else { from }, guest
     }
     if id == s.focused() { s.refocus = true }
@@ -57,7 +76,7 @@ fn hear_ask(mut s: St, i: u64, n: Note) {
 
 fn St.answer(mut s: St, id: u64, how: Reply) {
     let .Some(i) = s.find(id) else { return }
-    if !s.tabs[i].ask.open { return }
+    if !s.tabs[i].ask.open || !s.tabs[i].ask.seen || s.now < s.tabs[i].ask.due { return }
     s.tabs[i].ask.open = false
     s.tabs[i].touched = s.now
     let a = s.tabs[i].ask
@@ -86,7 +105,6 @@ fn St.ask_step(mut s: St, id: u64, by: i64) {
 /// Enter and Escape, wherever the keyboard is in it.
 fn St.ask_key(mut s: St, id: u64, yes: bool) {
     let .Some(i) = s.find(id) else { return }
-    if s.now < s.tabs[i].ask.since + HASTE_NS { return }
     let a = s.tabs[i].ask
     // There is nothing to say no to.
     let no: Reply = if a.kind == "alert" { .Yes } else { .No }
