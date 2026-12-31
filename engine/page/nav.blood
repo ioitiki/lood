@@ -226,6 +226,10 @@ fn start(mut t: Tab, mut p: web.Page, move req: net.Request, typed: bool) {
         let url = req.url.clone()
         let fresh = t.next_loader()
         replace(mut t, mut p, url, fresh, how)
+        // There is no answer to take them from: the page knows of where we come from what a server would hear, and what
+        // is asked for from it keeps to the same.
+        p.host.view.referrer = web.document_referrer_policy(req.referrer, url, req.referer_policy)
+        p.host.view.referer_policy = req.referer_policy.clone()
         let _ = p.host.set_content("", url)
         t.fresh = true
         return

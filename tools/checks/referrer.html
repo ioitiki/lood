@@ -1,0 +1,40 @@
+<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="plain.css"><script src="report.js"></script>
+<a id="next" class="at" style="left:20px;top:20px">Next</a>
+<script>
+// Every step goes to the next one in another way, and the last one tells what all of them heard. What the server
+// heard is written in by tools/page-checks.mjs.
+const here = new URLSearchParams(location.search), step = +here.get('step')
+const short = (url) => url.replace(location.origin, '') || 'none'
+const known = JSON.parse(sessionStorage.all ?? '{}')
+const heard = (name) => { known[name] = `${short('HEARD')} ${short(document.referrer)}` }
+const to = (path, query) => `${path}?${new URLSearchParams(query)}`
+const hop = (policy, target) => to('/hop', { policy, target })
+const go = (url, rel = '') => addEventListener('load', () => { next.href = url; next.rel = rel; next.click() })
+
+if (here.has('frame')) {
+  if (step === 1) go(hop('origin', '/referrer.html?frame&step=2'))
+  heard('frame' + step)
+  parent.postMessage(known, '*')
+} else {
+  if (step > 0) heard(['redirect', 'silent', 'noreferrer', 'twice', 'refresh'][step - 1])
+  sessionStorage.all = JSON.stringify(known)
+  if (step === 0) go(hop('', '/referrer.html?step=1'))
+  if (step === 1) go(hop('no-referrer', '/referrer.html?step=2'))
+  if (step === 2) go(hop('', '/referrer.html?step=3'), 'noreferrer')
+  // The second hop would tell everything, but heard no more than the origin itself.
+  if (step === 3) go(hop('origin', hop('unsafe-url', '/referrer.html?step=4&policy=no-referrer')))
+  if (step === 4) document.write('<meta http-equiv="refresh" content="0;url=/referrer.html?step=5&policy=no-referrer">')
+  if (step === 5) last()
+}
+
+async function last() {
+  for (const [name, value] of Object.entries(known)) saw(name, value)
+  addEventListener('message', (e) => { for (const [name, value] of Object.entries(e.data)) saw(name, value) })
+  const icon = to('/icon', { page: Math.random() })
+  document.head.insertAdjacentHTML('beforeend', `<link rel="icon" href="${icon}">`)
+  const frame = '<iframe src="/referrer.html?frame&step=1"></iframe>'
+  addEventListener('load', () => document.body.insertAdjacentHTML('beforeend', frame))
+  // This is answered when the icon has been asked for.
+  saw('icon', short(await (await fetch(icon.replace('icon', 'icon-heard'))).text()))
+}
+</script>

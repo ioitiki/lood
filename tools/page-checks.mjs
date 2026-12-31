@@ -81,6 +81,14 @@ const checks = [
       said: [/ open \{"url":"http:[^"]*\/history-next.html"\}/] },
   },
   {
+    // What the server heard of where we come from, and what the page that came knows of it.
+    name: 'referrer', page: 'referrer.html', picture: false, steps: [],
+    expect: { saw: {
+      redirect: '/referrer.html /referrer.html', silent: 'none none', noreferrer: 'none none', twice: '/ /',
+      refresh: 'none none', frame1: 'none none', frame2: '/ /', icon: 'none',
+    } },
+  },
+  {
     name: 'find', page: 'find.html', picture: true,
     steps: ['find:needle', 'find:needle', 'find:needle', 'until:far=true'],
     expect: { saw: { far: true, page: 'ready' }, said: [/ found \{"seq":3,"at":1\}/, / found \{"seq":3,"at":2\}/,
@@ -298,6 +306,7 @@ const types = {
   html: 'text/html; charset=utf-8', js: 'text/javascript', css: 'text/css', ttf: 'font/ttf', woff2: 'font/woff2',
   png: 'image/png', jpg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', avif: 'image/avif', svg: 'image/svg+xml',
 }
+const icons = new Map() // By the address of an icon: the referrer it was asked for with, or who waits to hear that.
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1')
   const answer = (code, type, body) => { res.writeHead(code, { 'Content-Type': type }); res.end(body) }
@@ -318,8 +327,28 @@ const server = http.createServer(async (req, res) => {
       const was = ${text}
       saw('method', was.method); saw('query', was.query); saw('body', was.body)</script>`)
   }
+  const policy = url.searchParams.get('policy')
+  if (policy) res.setHeader('Referrer-Policy', policy)
+  if (url.pathname === '/hop') {
+    res.writeHead(302, { Location: url.searchParams.get('target') })
+    return res.end()
+  }
+  const referrer = req.headers.referer ?? ''
+  if (url.pathname === '/icon') {
+    const asker = icons.get(url.search)
+    icons.set(url.search, referrer)
+    if (asker?.writeHead) { asker.writeHead(200, { 'Content-Type': 'text/plain' }); asker.end(referrer) }
+    return answer(404, 'text/plain', 'no icon')
+  }
+  if (url.pathname === '/icon-heard') {
+    if (icons.has(url.search)) return answer(200, 'text/plain', icons.get(url.search))
+    return icons.set(url.search, res)
+  }
   const file = path.join(pages, path.basename(url.pathname))
   if (!fs.existsSync(file) || !path.extname(file)) return answer(404, 'text/plain', 'not here')
+  if (url.pathname === '/referrer.html') {
+    return answer(200, types.html, fs.readFileSync(file, 'utf8').replace("'HEARD'", JSON.stringify(referrer)))
+  }
   answer(200, types[path.extname(file).slice(1)], fs.readFileSync(file))
 })
 

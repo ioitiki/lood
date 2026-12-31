@@ -38,7 +38,8 @@ fn want_icon(mut t: Tab, mut p: web.Page) {
     t.icon_url = from.clone()
     t.icon_body = std.bytes.Bytes.new()
     p.host.io.tap.bodies = true
-    let id = p.host.io.start(net.Request { url: move from, dest: .Image, stream: true, referrer: p.host.doc.url.clone() })
+    // Not through the document's own requests, so the page's wish about what its address tells goes along here.
+    let id = p.host.io.start(net.Request { url: move from, dest: .Image, stream: true, referrer: p.host.doc.url.clone(), referer_policy: p.host.view.referer_policy.clone() })
     t.icon_req = id.raw
 }
 
