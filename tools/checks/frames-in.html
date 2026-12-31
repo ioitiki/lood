@@ -1,4 +1,6 @@
 <!doctype html><meta charset="utf-8"><body data-name="inner" style="margin:0;background:#30a040">
 <script>
-addEventListener('message', (e) => parent.postMessage({ from: 'site', got: e.data, where: e.origin === location.origin }, e.origin))
+addEventListener('message', (e) => {
+  parent.postMessage({ from: 'site', got: e.data, where: e.origin === location.origin }, e.origin)
+})
 </script>

@@ -16,7 +16,12 @@
 <div class="at" id="media" style="left:20px;top:200px"></div>
 <script>
 const look = (e) => getComputedStyle(e).backgroundColor.replace(/rgba?|[() ]/g, '')
-const all = () => { saw('has', `${look(has)} ${look(without)}`); saw('container', look(document.getElementById('in'))); saw('media', look(media)); saw('body', look(document.body)) }
+const all = () => {
+  saw('has', `${look(has)} ${look(without)}`)
+  saw('container', look(document.getElementById('in')))
+  saw('media', look(media))
+  saw('body', look(document.body))
+}
 all()
 tick.onchange = all
 matchMedia('(prefers-color-scheme: dark)').onchange = (e) => { saw('dark', e.matches); all() }

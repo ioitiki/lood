@@ -8,7 +8,8 @@
 //             pictures are only ever compared between two programs on the same one, never with stored files.
 // NAME        only these checks
 //
-// Exits with 1 when anything fails. What the probe said and the pictures of what failed are kept; the answer tells where.
+// Exits with 1 when anything fails. What the probe said and the pictures of what failed are kept; the answer tells
+// where.
 import http from 'node:http'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -149,6 +150,8 @@ const checks = [
         '390,105': '#d03030',
         '36,236': '#d03030', '88,236': '#30a040', '140,236': '#1f3fdf', '180,226': '#30a040', '200,226': '#3050c0',
         '610,130': '#3050c0',
+        // The photo, shown at a tenth and at a third of its size.
+        '73,349': '#dc6545', '97,358': '#f08e85', '365,335': '#187e70', '370,496': '#e77b54',
       },
     },
   },
@@ -219,7 +222,8 @@ for (let i = 2; i < process.argv.length; i++) {
   else names.push(a)
 }
 for (const n of names) {
-  if (!checks.some((c) => c.name === n)) stop(`no check is called ${n}. There are: ${checks.map((c) => c.name).join(' ')}`)
+  if (checks.some((c) => c.name === n)) continue
+  stop(`no check is called ${n}. There are: ${checks.map((c) => c.name).join(' ')}`)
 }
 for (const bin of [opt.bin, opt.against]) {
   if (bin && !fs.statSync(bin, { throwIfNoEntry: false })?.isFile()) stop(`there is no program ${bin}`)
@@ -260,19 +264,25 @@ const server = http.createServer(async (req, res) => {
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'lood-checks-'))
 const probes = new Set()
 let keep = false
+// A probe and its page program are a group of processes of their own. The page has the same pipe for what it says, so
+// one that hangs would keep us waiting even when its probe has gone.
+function end(probe) {
+  try { process.kill(-probe.pid, 'SIGKILL') } catch { /* It has ended by itself. */ }
+}
 process.on('exit', () => {
-  for (const p of probes) p.kill()
+  for (const p of probes) end(p)
   if (!keep) fs.rmSync(scratch, { recursive: true, force: true })
 })
-for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => process.exit(130))
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => process.exit(130))
 
+const wantsPicture = (check) => check.picture || !!check.expect.colours
 const titleOf = (saw) => Object.keys(saw).sort().map((k) => `${k}=${saw[k]}`).join(' | ')
 
 async function play(check, bin, side) {
   const dir = path.join(scratch, `${check.name}-${side}`)
   fs.mkdirSync(path.join(dir, 'tmp'), { recursive: true })
-  const { saw, colours } = check.expect
-  const shot = check.picture || colours ? path.join(dir, 'picture.png') : ''
+  const { saw } = check.expect
+  const shot = wantsPicture(check) ? path.join(dir, 'picture.png') : ''
   const steps = [...check.steps]
   if (saw) steps.push(`until:${titleOf(saw)}`)
   if (saw || shot) steps.push('settle', 'title')
@@ -285,28 +295,30 @@ async function play(check, bin, side) {
     // was only patched on the way there with a whole one, and tells when they differ.
     env: { ...process.env, XDG_CACHE_HOME: path.join(dir, 'cache'), TMPDIR: path.join(dir, 'tmp'), LOOD_CHECK: '1' },
     stdio: ['ignore', 'pipe', 'pipe'],
+    detached: true,
   })
   probes.add(probe)
-  let said = '', faults = ''
+  let said = '', faults = '', overdue = false
   probe.stdout.setEncoding('utf8').on('data', (d) => { said += d })
   probe.stderr.setEncoding('utf8').on('data', (d) => { faults += d })
-  const late = setTimeout(() => { faults += 'The probe took over a minute and was ended.\n'; probe.kill() }, 60000)
-  await new Promise((r) => probe.on('close', r))
+  const late = setTimeout(() => { overdue = true; end(probe) }, 60000)
+  const code = await new Promise((r) => probe.on('close', r))
   clearTimeout(late)
   probes.delete(probe)
   fs.rmSync(path.join(dir, 'cache'), { recursive: true, force: true })
   fs.rmSync(path.join(dir, 'tmp'), { recursive: true, force: true })
   fs.writeFileSync(path.join(dir, 'said.txt'), said + faults)
   const picture = shot && fs.existsSync(shot) ? readPng(shot) : null
-  return { dir, picture, wrong: judge(check, said, faults, picture) }
+  return { dir, picture, wrong: judge(check, { said, faults, overdue, code, picture }) }
 }
 
-function judge(check, said, faults, picture) {
+function judge(check, { said, faults, overdue, code, picture }) {
   const { saw, said: lines = [], colours = {} } = check.expect
   const wrong = []
-  const patched = faults.match(/^check: .*DIFFERENT.*$/gm)
+  const patched = faults.match(/^check: .*(DIFFERENT| is not ).*$/gm)
   if (patched) wrong.push(`${patched.length} patched pictures aren't what painting everything gives: ${patched[0]}`)
-  if (faults.includes('The probe took')) wrong.push('it took over a minute')
+  if (overdue) wrong.push('it took over a minute and was ended')
+  else if (code !== 0) wrong.push(`the probe broke off with exit code ${code}`)
   const stuck = /^\S+ ((TIMEOUT|BAD|FAULT|unknown|page has exited).*)$/m.exec(said)
   if (stuck) wrong.push(`the probe says: ${stuck[1]}`)
   if (saw) {
@@ -326,12 +338,14 @@ function judge(check, said, faults, picture) {
     if (at < 0) { wrong.push(`not said${from ? ' after the line before' : ''}: ${line}`); break }
     from += at + 1
   }
+  if (wantsPicture(check) && !picture) return [...wrong, 'there is no picture']
   for (const [xy, colour] of Object.entries(colours)) {
     const [x, y] = xy.split(',').map(Number)
-    const got = picture ? [...picture.px.subarray((y * picture.w + x) * 4, (y * picture.w + x) * 4 + 3)] : []
+    const at = (y * picture.w + x) * 4
+    const got = picture.px.subarray(at, at + 3)
     const want = [1, 3, 5].map((i) => parseInt(colour.slice(i, i + 2), 16))
-    const there = got.length ? '#' + Buffer.from(got).toString('hex') : 'no picture'
-    if (!got.length || want.some((v, i) => Math.abs(v - got[i]) > 10)) wrong.push(`at ${xy}: ${there} instead of ${colour}`)
+    if (want.every((v, i) => Math.abs(v - got[i]) <= 10)) continue
+    wrong.push(`at ${xy}: #${got.toString('hex')} instead of ${colour}`)
   }
   return wrong
 }

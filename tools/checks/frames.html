@@ -1,7 +1,8 @@
 <!doctype html><meta charset="utf-8"><link rel="stylesheet" href="plain.css"><script src="report.js"></script>
 <iframe class="at" id="site" src="frames-in.html" style="left:20px;top:20px;width:300px;height:100px;border:0"></iframe>
 <iframe class="at" id="doc" style="left:340px;top:20px;width:300px;height:100px;border:0"
-  srcdoc="<body style='margin:0;background:#e0c020'><input id=i style='position:absolute;left:10px;top:10px;width:200px'><script>
+  srcdoc="<body style='margin:0;background:#e0c020'>
+  <input id=i style='position:absolute;left:10px;top:10px;width:200px'><script>
     onmessage = (e) => e.source.postMessage({ from: 'srcdoc', got: e.data, where: location.href }, '*')
     i.oninput = () => parent.postMessage({ from: 'typed', got: i.value }, '*')
   </script>"></iframe>

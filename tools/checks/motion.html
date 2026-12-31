@@ -1,7 +1,11 @@
 <!doctype html><meta charset="utf-8"><link rel="stylesheet" href="plain.css"><script src="report.js"></script>
 <style>
   .at { width: 80px; height: 40px; background: #3050c0 }
-  @keyframes go { from { transform: none; background: #d03030 } 50% { opacity: .2 } to { transform: translateX(300px); background: #30a040 } }
+  @keyframes go {
+    from { transform: none; background: #d03030 }
+    50% { opacity: .2 }
+    to { transform: translateX(300px); background: #30a040 }
+  }
   #anim { animation: go .3s linear 2 alternate-reverse forwards }
   #turn { transition: left .3s ease, background .3s }
   #turn.over { left: 320px !important; background: #e0c020 }

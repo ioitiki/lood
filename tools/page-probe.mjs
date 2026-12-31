@@ -238,7 +238,11 @@ async function step(s) {
       const [n, dy = 24] = arg.split(':').map(Number)
       const p0 = pics, began = performance.now(), times = []
       let last = began, ahead = 0
-      const watch = () => { const t = performance.now(); times.push(t - last); last = t; if (pic.seq >>> 31) ahead++; onPicture.push(watch) }
+      const watch = () => {
+        const t = performance.now(); times.push(t - last); last = t
+        if (pic.seq >>> 31) ahead++
+        onPicture.push(watch)
+      }
       onPicture.push(watch)
       for (let i = 0; i < n; i++) {
         send({ op: 'wheel', x: pointer.x, y: pointer.y, dx: 0, dy })
@@ -246,7 +250,8 @@ async function step(s) {
       }
       const took = performance.now() - began
       onPicture = onPicture.filter((f) => f !== watch)
-      say(`flood: ${pics - p0} pictures in ${ms(took)} ms = ${((pics - p0) * 1000 / took).toFixed(0)}/s, ${ahead} painted ahead, gaps ${stats(times)}`)
+      const came = pics - p0, rate = (came * 1000 / took).toFixed(0)
+      say(`flood: ${came} pictures in ${ms(took)} ms = ${rate}/s, ${ahead} painted ahead, gaps ${stats(times)}`)
       break
     }
     case 'move': [pointer.x, pointer.y] = arg.split(',').map(Number); send({ op: 'move', ...pointer }); await sleep(120); break
@@ -316,7 +321,11 @@ async function step(s) {
     }
     case 'pick': if (await until('a menu', () => list, 3000)) { send({ op: 'pick', seq: list, at: +arg }); list = 0; await sleep(150) } break
     case 'title': await sleep(100); say('title', JSON.stringify(state.title)); break
-    case 'until': if (!await until(`the title ${JSON.stringify(arg)}`, () => state.title?.includes(arg))) say('the title is', JSON.stringify(state.title)); break
+    case 'until': {
+      const there = await until(`the title ${JSON.stringify(arg)}`, () => state.title?.includes(arg))
+      if (!there) say('the title is', JSON.stringify(state.title))
+      break
+    }
     case 'shot': png(path.resolve(opt.out, arg || 'shot.png'), pic); break
     case 'icon': if (icon) png(path.resolve(opt.out, arg || 'icon.png'), icon); else say('no icon'); break
     case 'thumb': if (thumb) png(path.resolve(opt.out, arg || 'thumb.png'), thumb); else say('no thumbnail'); break

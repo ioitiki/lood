@@ -8,11 +8,14 @@
   #bar { position: sticky; top: 10px; height: 30px; margin: 300px 0 0 20px; width: 440px; background: #3050c0 }
 </style>
 <div class="at" id="list"><h4>One</h4><p>a<p>b<p>c<p>d<h4>Two</h4><p>e<p>f<p>g<p>h</div>
-<div class="at" id="snap"><div style="background:#d03030"></div><div style="background:#e0c020"></div><div style="background:#3050c0"></div></div>
+<div class="at" id="snap">
+  <div style="background:#d03030"></div><div style="background:#e0c020"></div><div style="background:#3050c0"></div>
+</div>
 <div id="bar"></div><div style="height:3000px"></div>
 <script>
-list.onscrollend = () => saw('list', `${list.scrollTop} sticky ${list.firstChild.getBoundingClientRect().top} page ${scrollY}`)
+const topOf = (e) => e.getBoundingClientRect().top
+list.onscrollend = () => saw('list', `${list.scrollTop} sticky ${topOf(list.firstChild)} page ${scrollY}`)
 snap.onscrollend = () => saw('snap', snap.scrollTop)
-document.onscrollend = () => saw('page', `${scrollY} sticky ${bar.getBoundingClientRect().top}`)
+document.onscrollend = () => saw('page', `${scrollY} sticky ${topOf(bar)}`)
 saw('page', 'ready')
 </script>
