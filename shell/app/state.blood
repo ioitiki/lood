@@ -601,12 +601,12 @@ fn St.close(mut s: St, id: u64) {
     if picked { s.grid_bring() }
 }
 
-/// The tab to go to when `id` closes: the one below, else the one above. Sleeping pins don't count.
+/// The tab to go to when `id` closes: the one below, else the one above. Pins that sleep unseen don't count.
 priv fn neighbour(order: Vec<u64>, id: u64, s: St) -> u64 {
     let at: u64 = 0
     for i in 0..order.len() { if order[i] == id { at = i } }
-    for i in at + 1..order.len() { if s.awake(order[i]) { return order[i] } }
-    for i in 0..at { if s.awake(order[at - 1 - i]) { return order[at - 1 - i] } }
+    for i in at + 1..order.len() { if s.has_tile(order[i]) { return order[i] } }
+    for i in 0..at { if s.has_tile(order[at - 1 - i]) { return order[at - 1 - i] } }
     0
 }
 

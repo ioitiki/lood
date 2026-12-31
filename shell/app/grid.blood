@@ -21,8 +21,14 @@ priv const TILE_SMALL: f32 = 0.86
 /// The tabs that have a tile, in the order of Ctrl Tab.
 fn St.tiles(s: St, space: u64) -> Vec<u64> {
     let v: Vec<u64> = []
-    for id in s.walk_of(space) { if s.awake(id) { v.push(id) } }
+    for id in s.walk_of(space) { if s.has_tile(id) { v.push(id) } }
     v
+}
+
+/// One that is on show in its space has one also when its page is gone or hasn't been started yet.
+fn St.has_tile(s: St, id: u64) -> bool {
+    let .Some(i) = s.find(id) else { return false }
+    s.awake(id) || s.space_ix(s.tabs[i].space) is .Some(k) && (s.spaces[k].at == id || s.spaces[k].beside == id)
 }
 
 /// The size of one tile's picture and where the first is, from the area's corner. `tall`: how high all of them are.

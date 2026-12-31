@@ -1264,6 +1264,35 @@ test "the page the keyboard is in never leaves the tree" {
     assert gone == 0
 }
 
+test "a pinned page that crashed flies too, and nothing is missing in its place" {
+    for beside in [false, true] {
+        let (s, d, rows) = five()
+        let pin = s.pin_ids(1)[1]
+        d.tell(mut s, if beside { .Split { id: pin } } else { .Pick { id: pin } })
+        let i = s.find(pin) ?? 0
+        s.tabs[i].live = false
+        s.tabs[i].loading = false
+        s.tabs[i].error = "This page crashed"
+        d.tell(mut s, .Nothing)
+        d.tick(mut s, 2000)
+        let home = d.scene.rect_of(s.page_key()) ?? ui.Rect.zero()
+        d.tell(mut s, .Grid)
+        assert s.grid.pick == pin && off_by(d.tile(pin), home) < 0.5
+        assert d.watch(mut s, grid_tiles([pin]), 90) < 110.0
+        assert off_by(d.tile(pin), cell_of(s, 0)) < 0.01
+        d.tell(mut s, .GridShut)
+        let last = d.tile(pin)
+        for _i in 0..90u64 {
+            d.tick(mut s, 16)
+            if d.scene.rect_of(grid_key()) is .None { break }
+            assert off_by(d.tile(pin), last) < 110.0
+            last = d.tile(pin)
+        }
+        assert off_by(last, home) < 0.5 && d.scene.rect_of(s.page_key()) == .Some(home) && d.air(s.page_key().child("all")) == 1.0
+        assert s.focused() == pin && s.tiles(1).len() == rows.len() + 1
+    }
+}
+
 test "it comes to rest" {
     let (s, d, rows) = five()
     // A text cursor blinks for a while, but not under all tabs.

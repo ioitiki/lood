@@ -69,7 +69,7 @@ fn pill_at(w: f32, group: f32, mac: bool) -> Pill {
 
 fn Pill.pin(p: Pill, k: u64) -> ui.Rect { p.side.offset(94.0 + PIN_STEP * k.to_f32(), 0.0) }
 
-/// How many tabs of a space are open: its rows, and the pins that are awake.
+/// How many tabs of a space are open: its rows, and the pins that are awake or on show.
 fn St.count(s: St, space: u64) -> u64 { s.tiles(space).len() }
 
 /// Whether a row that is not on show asks something.
