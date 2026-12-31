@@ -185,7 +185,7 @@ test "hiding the sidebar moves the page without a jump" {
 test "a click on the button hides the sidebar" {
     let s = first_state()
     let d = desk(mut s, 1200.0, 800.0)
-    d.click(mut s, 23.0, 23.0)
+    d.click_in(mut s, d.scene.rect_of(side_key().child("tools").child("side").child("at")) ?? ui.Rect.zero())
     assert !s.side_on
 }
 
@@ -326,6 +326,17 @@ test "a page that asks shows in the pill" {
     assert s.calls(s.here())
     s.tabs[old].ask.open = false
     s.tabs[s.find(s.pin_ids(s.here())[0]) ?? 0].ask.open = true
+    assert !s.calls(s.here())
+    // A pin without room there counts as a row does.
+    for i in 0..9u64 { let _ = s.add_tab("https://pin$i.com/", "", s.here(), true) }
+    s.win = ui.WindowInfo { w: 640.0, h: 420.0 }
+    let (pins, room) = (s.pin_ids(s.here()), pins_shown(13, 640.0, on_mac()))
+    assert room < 13
+    s.tabs[s.find(pins[room - 1]) ?? 0].ask.open = true
+    assert !s.calls(s.here())
+    s.tabs[s.find(pins[room]) ?? 0].ask.open = true
+    assert s.calls(s.here())
+    s.win.w = 1400.0
     assert !s.calls(s.here())
 }
 
@@ -925,6 +936,12 @@ test "the page keeps the keyboard" {
     assert keys_told(s) == 0 && s.grid.pick == rows[3]
     d.key(mut s, .Up)
     assert s.grid.pick == rows[0]
+    d.key(mut s, .Tab)
+    assert s.grid.pick == rows[1]
+    for _i in 0..2u64 { d.key(mut s, .Tab, ui.Mods { shift: true }) }
+    assert s.grid.pick == rows[0]
+    for _i in 0..8u64 { d.key(mut s, .Tab) }
+    assert keys_told(s) == 0 && s.grid.pick == 0
     d.key(mut s, .Escape)
     assert !s.grid.on
     d.send_in(mut s, .Commit { text: "x" })
@@ -1045,6 +1062,25 @@ test "all tabs leaves nothing behind, but a tile that closes fades" {
         assert d.ghosts() > 0
         assert d.haunted(mut s, 100) > 0 && d.ghosts() == 0
     }
+}
+
+
+test "a tile that closes fades as soon as all tabs is as good as open" {
+    let late: u64 = 0
+    for n in 1..60u64 {
+        let (s, d, rows) = five()
+        d.tell(mut s, .Grid)
+        for _i in 0..n { d.tick(mut s, 16) }
+        // How much of the way is left, or how far it has gone beyond.
+        let left = off_by(d.tile(rows[2]), cell_of(s, 2)) / off_by(s.area(), cell_of(s, 2))
+        if left > 0.0009 { continue }
+        if left > 0.00001 { late += 1 }
+        s.tabs.retain { t => t.id != rows[1] }
+        d.hear(mut s, 16)
+        // Not the row in the sidebar.
+        assert d.ghosts(s.area().x) > 0
+    }
+    assert late > 0
 }
 
 test "no tile answers the pointer while its space passes by under it" {
@@ -1467,15 +1503,16 @@ test "the dark never shows through a page whose picture comes on the way" {
         s.tabs[i].img = ui.ImageId.external(n)
         s.tabs[i].iw = 948.0
         s.tabs[i].ih = 784.0
-        let last: f32 = 0.0
+        let (last, most): (f32, f32) = (0.0, 0.0)
         let at = grid_tile(rows[4])
         for _i in 0..90u64 {
             d.tick(mut s, 16)
             if d.scene.rect_of(at) is .None { break }
             // How much of the light there is, of the small picture and of the large one's ground over it.
             let whole = 1.0 - (1.0 - d.air(at.child("small"))) * (1.0 - d.air(at.child("ground")))
-            assert whole > last - 0.01
+            assert whole > most - 0.01
             last = whole
+            most = std.f32.max(most, whole)
         }
         assert last > 0.9
     }

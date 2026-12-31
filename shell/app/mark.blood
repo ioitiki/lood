@@ -167,6 +167,22 @@ fn St.pen_for(s: St) -> Writing {
     if still { .Once } else { .No }
 }
 
+/// Whether it is to do something else from now on. Under all tabs nobody sees that: it is painted once they close.
+fn St.pen_turn(mut s: St) -> bool {
+    let pen = s.pen_for()
+    if pen is .No { s.pen = pen; s.pen_moves = false; return false }
+    if pen == s.pen { return false }
+    s.pen_from = if s.pen is .Once { pen_onward(s.pen_from, s.now) } else { s.now }
+    s.pen_since = s.now
+    s.pen = pen
+    if !s.grid.on { return true }
+    s.pen_moves = true
+    false
+}
+
+/// Whether the next frame has more of it.
+fn St.pen_due(s: St) -> bool { s.pen_moves && !s.grid.on }
+
 /// Whether there is nothing of the page to see yet, but there will be.
 fn Tab.awaited(t: Tab) -> bool { t.img.is_none() && (t.error == "" || t.loading) }
 

@@ -65,10 +65,12 @@ priv fn act(mut s: St, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if info.w != s.win.w || info.h != s.win.h || !info.focused { s.shut_choice() }
             if info.w != s.win.w || info.h != s.win.h { s.said.open = false }
             let turned = info.w != s.win.w || info.h != s.win.h
+            let near = s.ring_in_view()
             s.win = info
-            if turned { s.grid_bring() }
+            if turned && near { s.grid_bring() }
         }
         .Side | .Stay => {
+            let near = s.ring_in_view()
             s.side_on = !s.side_on
             s.docks = s.side_on && stays
             s.dock_at = s.now
@@ -76,7 +78,7 @@ priv fn act(mut s: St, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             // Whatever is being dragged there goes with it, and nothing says so.
             s.drag = .None
             s.resizing = false
-            s.grid_bring()
+            if near { s.grid_bring() }
             to_page(s, mut cmds)
         }
         .Peek { on } => if s.peek != on && s.drag is .None && s.menu is .None && s.naming is .None { s.peek = on }

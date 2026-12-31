@@ -72,9 +72,12 @@ fn Pill.pin(p: Pill, k: u64) -> ui.Rect { p.side.offset(94.0 + PIN_STEP * k.to_f
 /// How many tabs of a space are open: its rows, and the pins that are awake or on show.
 fn St.count(s: St, space: u64) -> u64 { s.tiles(space).len() }
 
-/// Whether a row that is not on show asks something.
+/// Whether a tab asks something that is not on show and has no place of its own in the pill.
 fn St.calls(s: St, space: u64) -> bool {
-    for id in s.row_ids(space) { if s.asking(id) && !s.on_show(id) { return true } }
+    let pins = s.pin_ids(space)
+    let ids = s.row_ids(space)
+    for k in pins_shown(pins.len(), s.win.w, on_mac())..pins.len() { ids.push(pins[k]) }
+    for id in ids { if s.asking(id) && !s.on_show(id) { return true } }
     false
 }
 

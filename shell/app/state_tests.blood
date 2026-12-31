@@ -578,6 +578,43 @@ test "the pen writes where a page is awaited, and once on a start page" {
     assert s.pen_for() == .Once
 }
 
+test "the pen stands still under all tabs, and goes on as if it hadn't" {
+    let (s, _) = with_tabs(1)
+    s.now = 1_000_000_000
+    let from = s.now
+    assert s.pen_turn() && s.pen == .Again && s.pen_from == from
+    s.pen_moves = true
+    assert s.pen_due()
+    send(mut s, .Grid)
+    s.now += 5_000_000_000
+    assert !s.pen_turn() && !s.pen_due()
+    send(mut s, .GridShut)
+    assert !s.pen_turn() && s.pen_due() && s.pen_from == from
+    // A mark that was written before is not written anew.
+    s.now += 1_000_000_000
+    send(mut s, .CloseThis)
+    assert s.pen_turn() && s.pen == .Once
+    s.pen_moves = false
+    let put = s.pen_from
+    send(mut s, .Grid)
+    s.now += 5_000_000_000
+    assert !s.pen_turn() && !s.pen_due()
+    send(mut s, .GridShut)
+    assert !s.pen_turn() && !s.pen_due() && s.pen_from == put
+    // What began meanwhile has gone on unseen, and has to be painted once.
+    send(mut s, .ToSpace { at: 1 })
+    s.open_url("https://a.com/", false)
+    assert s.pen_turn()
+    send(mut s, .Grid)
+    s.now += 1_000_000_000
+    send(mut s, .ToSpace { at: 0 })
+    assert !s.pen_turn() && !s.pen_due() && s.pen == .Once
+    let began = s.pen_from
+    s.now += 5_000_000_000
+    send(mut s, .GridShut)
+    assert !s.pen_turn() && s.pen_due() && s.pen_from == began
+}
+
 priv fn pressed(move kind: ui.InputKind, mods: ui.Mods) -> ui.InputEvent {
     ui.InputEvent { kind, x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, mods, time_ns: 0 }
 }
@@ -2476,6 +2513,31 @@ test "the ring is always on something" {
     for i in 2..60u64 { many.close(left[i]) }
     many.settle()
     assert many.grid.top == 0.0 && many.grid_most() == 0.0
+}
+
+test "the place someone has rolled to stays when the area changes" {
+    for side in [true, false] {
+        let (s, ids) = gridded(60)
+        s.grid.pick = ids[0]
+        send(mut s, .GridRoll { dy: -100000.0, how: .Finger })
+        send(mut s, .GridRoll { dy: 700.0, how: .Finger })
+        let top = s.grid.top
+        assert top == 700.0 && !picked_in_view(s)
+        send(mut s, if side { .Side } else { .Win { info: ui.WindowInfo { w: 1190.0, h: 780.0 } } })
+        assert s.grid.top == std.f32.min(top, s.grid_most()) && !picked_in_view(s)
+        // Not beyond the end.
+        send(mut s, .GridRoll { dy: 100000.0, how: .Finger })
+        send(mut s, .Win { info: ui.WindowInfo { w: 1900.0, h: 1200.0 } })
+        assert s.grid.top == s.grid_most()
+    }
+    // One of which a part was in view comes into view.
+    let (s, ids) = gridded(60)
+    s.grid.pick = ids[0]
+    send(mut s, .GridRoll { dy: -100000.0, how: .Finger })
+    send(mut s, .GridRoll { dy: s.lay().cell(0).bottom() - 5.0, how: .Finger })
+    assert !picked_in_view(s)
+    send(mut s, .Win { info: ui.WindowInfo { w: 1190.0, h: 780.0 } })
+    assert picked_in_view(s)
 }
 
 test "each space has its own tiles" {

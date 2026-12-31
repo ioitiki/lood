@@ -129,11 +129,22 @@ fn St.grid_start(mut s: St) {
 
 priv fn St.with_tile(s: St, id: u64) -> u64 { if s.tiles(s.here()).find_index({ x => x == id }) is .Some(_) { id } else { 0 } }
 
+/// Where what is picked is, before all of it is scrolled.
+priv fn St.picked_at(s: St) -> ui.Rect {
+    let ids = s.tiles(s.here())
+    s.lay().cell(ids.find_index({ x => x == s.grid.pick }) ?? ids.len())
+}
+
+/// Whether some of it can be seen. If not, someone has rolled away from it.
+fn St.ring_in_view(s: St) -> bool {
+    let r = s.picked_at()
+    s.grid.on && r.bottom() > s.grid.top && r.y < s.grid.top + s.area().h
+}
+
 /// Brings what is picked into view.
 fn St.grid_bring(mut s: St) {
     if !s.grid.on { return }
-    let ids = s.tiles(s.here())
-    let r = s.lay().cell(ids.find_index({ x => x == s.grid.pick }) ?? ids.len())
+    let r = s.picked_at()
     let to = std.f32.min(std.f32.max(s.grid.top, r.bottom() + TILE_NAME + TILE_EDGE - s.area().h), r.y - TILE_EDGE)
     s.rolled = .Show
     s.grid.top = std.f32.clamp(to, 0.0, s.grid_most())
@@ -185,6 +196,8 @@ priv fn grid_catch(mut v: ui.View<Msg>, room: ui.Rect) {
     v.key(.Enter, ui.Mods {}, .GridGo)
     v.key(.Left, ui.Mods {}, .GridStep { dx: -1, dy: 0 })
     v.key(.Right, ui.Mods {}, .GridStep { dx: 1, dy: 0 })
+    v.key(.Tab, ui.Mods {}, .GridStep { dx: 1, dy: 0 })
+    v.key(.Tab, ui.Mods { shift: true }, .GridStep { dx: -1, dy: 0 })
     v.key(.Up, ui.Mods {}, .GridStep { dx: 0, dy: -1 })
     v.key(.Down, ui.Mods {}, .GridStep { dx: 0, dy: 1 })
     placed(mut v, "out", room) { mut v =>
@@ -235,7 +248,7 @@ priv fn come_in(o: f32, nth: u64) -> f32 {
 priv fn grid_space(s: St, mut v: ui.View<Msg>, pal: Pal, q: Shelf, h: Halves, room: ui.Rect, o: f32) {
     let sp = s.spaces[q.at]
     let (here, key) = (q.at == s.space, sp.key())
-    let still = o == 1.0 && q.off == 0.0
+    let still = o >= 0.999 && q.off == 0.0
     let ids = s.tiles(sp.id)
     ids.push(0)
     let rest = s.lay_in(sp.id)
