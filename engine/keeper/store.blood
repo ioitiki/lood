@@ -441,24 +441,28 @@ fn Store.next(s: Store) -> u64 {
 /// Forget what a site has, or everything for "". Pages that have it in a frame hear that it is gone. True when it is
 /// gone from the disk too.
 fn Store.forget(mut s: Store, site: str) -> bool needs { std.os.Libc, std.sys.Fs } {
-    let (some, fine) = s.forget_where({ name => site == "" || is_of(name, site) })
+    // Nobody can say any more whose a file is that doesn't tell. It may be just the one that has to go.
+    let (some, fine) = s.forget_where({ name => site == "" || is_of(name, site) }, { _ => true })
     fine && (s.dir == "" || !some || (try std.os.sync_dir(s.dir)) is .Ok(_))
 }
 
 /// The same for what one origin keeps, at home and in the pages of others, when the origin itself says so. It may say
-/// that with every answer, so nobody waits for the disk.
+/// that with every answer, so nobody waits for the disk. And it can only speak for itself: of the files that don't tell
+/// whose they are only the one with its name goes, since another origin may still find what it has in its own.
 fn Store.forget_origin(mut s: Store, origin: str) needs { std.os.Libc, std.sys.Fs } {
-    let _ = s.forget_where({ name => name == origin || name.starts_with("$origin$WITHIN") })
+    let own = file_name(origin)
+    let _ = s.forget_where({ name => name == origin || name.starts_with("$origin$WITHIN") }, { file => file == own })
 }
 
-/// Whether there was anything in the folder, and whether all of it is gone from there.
-priv fn Store.forget_where(mut s: Store, goes: |str| -> bool) -> (bool, bool) needs { std.os.Libc, std.sys.Fs } {
+/// `goes` is asked with the name of what is kept, and `lost` with that of a file that doesn't tell. Answers whether
+/// there was anything in the folder, and whether all of it is gone from there.
+priv fn Store.forget_where(mut s: Store, goes: |str| -> bool, lost: |str| -> bool) -> (bool, bool)
+    needs { std.os.Libc, std.sys.Fs } {
     s.look(std.u64.MAX)
     let fine = true
     let names: Vec<str> = []
-    // Nobody can say any more whose a file is that doesn't tell. It may be just the one that has to go.
     for (name, f) in s.files.entries() {
-        if f.origin == "" || goes(f.origin) { names.push(name.clone()) }
+        if f.origin == "" && lost(name) || f.origin != "" && goes(f.origin) { names.push(name.clone()) }
     }
     for i in 0..s.shelves.len_linear() {
         let origin = s.shelves[i].origin.clone()
