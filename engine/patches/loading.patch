@@ -3445,3 +3445,29 @@
          }
      }
      let events: Vec<http.WsEvent> = []
+@@ -187,8 +207,25 @@
+     io.conn_fail(ci, .Protocol, "WebSocket disconnected")
+ }
+ 
++/// A page can't know how much of what it sends is still here, so it may send without an end. When more than this waits on
++/// a connection, that one is taken for broken.
++priv const WS_WAITING: u64 = 268_435_456
++/// What is out already is dropped once it is this much, and more than what still waits.
++priv const WS_OUT: u64 = 1_048_576
++
+ pub fn Io.ws_send(mut io: Io, id: ReqId, text: bool, bytes: Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+     let .Some(i) = io.ws_find(id) else { return }
++    let c = io.sockets[i].ci.to_u64()
++    let waits = io.conns[c].tx.len() - io.conns[c].tx_at
++    // That frees it all, and the page hears that it is over.
++    if waits > WS_WAITING { io.ws_eof(io.sockets[i].ci); return }
++    // Otherwise one that is always a little behind would keep everything it ever sent.
++    if io.conns[c].tx_at > WS_OUT && io.conns[c].tx_at > waits {
++        let rest = std.bytes.Bytes.new()
++        rest.push_bytes(io.conns[c].tx.view_range(io.conns[c].tx_at, io.conns[c].tx.len()))
++        io.conns[c].tx = move rest
++        io.conns[c].tx_at = 0
++    }
+     let mask = io.random4()
+     let r = if text { try io.sockets[i].client.send_text(std.text.from_utf8_lossy(bytes), mask) }
+         else { try io.sockets[i].client.send_binary(bytes, mask) }

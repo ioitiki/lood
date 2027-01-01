@@ -1939,6 +1939,68 @@ const checks = {
     await p.start()
     same('all is as it was', await has(await p.raw()), [signedIn, [['token', 'T1']]])
   },
+
+  // What a page sends a server that doesn't read waits in `lood-net`. A page can't know how much that is, so it is
+  // allowed a lot, but not without an end. And what the server has read doesn't stay.
+  async heaped(p) {
+    await p.start()
+    let server, got = 0, enough = 0
+    const there = net.createServer((c) => {
+      c.on('error', () => {}).once('data', (d) => {
+        const key = /sec-websocket-key: (.*)\r/i.exec(d.toString('latin1'))[1] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+        c.write(['HTTP/1.1 101 Switching Protocols', 'Upgrade: websocket', 'Connection: Upgrade',
+          `Sec-WebSocket-Accept: ${createHash('sha1').update(key).digest('base64')}`, '', ''].join('\r\n'))
+        c.on('data', (part) => { got += part.length; if (got >= enough) c.pause() })
+        c.pause()
+        server = c
+      })
+    })
+    await new Promise((r) => there.listen(0, '127.0.0.1', r))
+    const a = await p.raw(), mb = 1e6
+    await a.visit(`${p.site()}/page`)
+    const open = async (id) => {
+      a.say(KIND.wsOpen, id, { url: `ws://${p.host()}:${there.address().port}/`, protocols: [], origin: p.site(),
+        top: `${p.site()}/page`, above: [] })
+      await until('the socket to open', () => a.heard.find((f) => f.id === id))
+    }
+    // All of it has been taken in when what was said after it is answered.
+    const send = async (id, n) => {
+      const one = Buffer.alloc(14 + mb, 7) // A whole frame, so that nobody has to copy it each time.
+      one.writeUInt32LE(1 + mb, 0)
+      one[4] = KIND.wsSend
+      one.writeBigUInt64LE(BigInt(id), 5)
+      one[13] = 0 // No text.
+      for (let i = 0; i < n; i++) a.conn.write(one)
+      await a.cookie(p.site())
+    }
+    const read = async (n) => {
+      enough = got + n * mb
+      server.resume()
+      await until('the server to read', () => got >= enough)
+    }
+    const over = (id) => a.heard.filter((f) => f.id === id).length > 1
+    const size = () => (os.platform() === 'linux' ? memory(p.net) : 0)
+    const empty = size()
+    await open(900)
+    await send(900, 240)
+    holds('240 MB may wait', !over(900))
+    const most = size() - empty
+    await read(200)
+    for (let i = 0; i < 6; i++) { await send(900, 50); await read(50) }
+    holds('nothing ended', !over(900))
+    const behind = size() - empty
+    holds(`${behind.toFixed(0)} MB are in memory for 40 that wait`, behind < 300)
+    await open(901)
+    await send(901, 300)
+    await until('the page to hear that it is over', () => over(901))
+    await sleep(300)
+    const then = size() - empty
+    holds(`${then.toFixed(0)} MB are still there`, then < behind + 50)
+    same('others are answered', (await a.get(`${p.site()}/who`, { referrer: `${p.site()}/page` })).head.status, 200)
+    there.close()
+    p.note = `${most.toFixed(0)} MB for 240 that wait, ${behind.toFixed(0)} after 300 more with 40 to 90 waiting, `
+      + `${then.toFixed(0)} after the other one`
+  },
 }
 
 for (const n of names) if (!checks[n]) stop(`no check is called ${n}. There are: ${Object.keys(checks).join(' ')}`)
