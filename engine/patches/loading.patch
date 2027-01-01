@@ -440,7 +440,16 @@
  }
 --- a/netio/exchange.blood
 +++ b/netio/exchange.blood
-@@ -156,7 +156,7 @@
+@@ -75,6 +75,8 @@
+     if scheme != "http" && scheme != "https" { io.job_fail(j, .BadUrl, "URLs of type \"$scheme\" can't be fetched"); return }
+     if io.jobs[ji].url.host.is_empty() { io.job_fail(j, .BadUrl, "the URL has no host"); return }
+     let host = io.jobs[ji].url.host.clone()
++    // Before anything is judged by the address: what counts is the one that will be asked.
++    if scheme == "http" && !io.jobs[ji].issuer && io.hsts.wants(host, io.unix) { io.go_secure(j); return }
+     if !origin_allowed(io.config,io.jobs[ji].url) { io.job_fail(j,.Blocked,"Origin outside the configured allowlist"); return }
+     if io.jobs[ji].hops > 0 && io.jobs[ji].req.worker_policy is .Some(policy) && !policy.allows(io.jobs[ji].url) {
+         io.job_fail(j, .Blocked, "Worker script redirect blocked by Content Security Policy", true)
+@@ -156,7 +158,7 @@
      let g = io.jobs[j.to_u64()].group
      // A stream has no total deadline. It must still time out if the peer
      // opens a connection but never permits another stream.
@@ -449,7 +458,7 @@
      io.soon(io.jobs[j.to_u64()].idle_ns)
      io.jobs[j.to_u64()].phase = .Waiting
      io.jobs[j.to_u64()].conn = NONE
-@@ -164,9 +164,15 @@
+@@ -164,9 +166,15 @@
      io.touch(g)
  }
  
@@ -466,7 +475,7 @@
      io.soon(io.jobs[ji].idle_ns)
  }
  
-@@ -203,18 +209,18 @@
+@@ -203,18 +211,18 @@
      if req.top.is_empty() { req.referrer.clone() } else { req.top.clone() }
  }
  
@@ -494,7 +503,7 @@
  }
  
  pub fn Io.job_headers(mut io: Io, ji: u64, h2: bool) -> Vec<net.Header> {
-@@ -234,7 +240,8 @@
+@@ -234,7 +242,8 @@
      if io.sends_cookies(ji) {
          let rel = io.cookie_rel(ji)
          let nav = io.jobs[ji].req.dest == .Document && (io.jobs[ji].method == "GET" || io.jobs[ji].method == "HEAD")
@@ -504,6 +513,23 @@
      }
      if io.jobs[ji].req.cookies is .Some(own) { cookie = own.clone() }
      request_headers(HeaderInput {
+@@ -337,6 +346,7 @@
+     needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+     let ji = j.to_u64()
+     io.job_alive(ji)
++    if protocol != "cache" { io.hear_hsts(io.jobs[ji].url, headers) }
+     if io.jobs[ji].preflight {
+         match io.preflight_answer(ji, status, headers) {
+             .None => {
+@@ -524,7 +534,7 @@
+     io.job_free(j)
+ }
+ 
+-priv fn Io.job_redirect(mut io: Io, j: u32, status: u16, location: str, reason: str, headers: Vec<Header>, protocol: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
++pub fn Io.job_redirect(mut io: Io, j: u32, status: u16, location: str, reason: str, headers: Vec<Header>, protocol: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+     let ji = j.to_u64()
+     io.jobs[ji].hops += 1
+     if io.jobs[ji].hops > io.config.max_redirects { io.job_fail(j, .TooManyRedirects, "the server redirected more than ${io.config.max_redirects} times"); return }
 --- a/netio/files.blood
 +++ b/netio/files.blood
 @@ -96,9 +96,23 @@
@@ -612,9 +638,195 @@
      out.push_str("\r\n")
  }
  
+--- a/netio/hsts.blood
++++ b/netio/hsts.blood
+@@ -0,0 +1,166 @@
++/// Hosts that want nothing but https (RFC 6797, `Strict-Transport-Security`). Each tells it in an answer that came over
++/// https, for how long, and whether for all names below its own too. Until then an `http` address there is never sent:
++/// it becomes https before anything goes out, as a redirect that only we know of, which is how Chrome does it.
++///
++/// The list is in memory. Who wants to keep it takes out what changes, as with the cookies, and puts it in again later.
++namespace net
++
++/// As in Chrome nobody is believed for longer than a year at a time.
++priv const HSTS_LONGEST: i64 = 31_536_000
++priv const HSTS_HOSTS: u64 = 10_000
++priv const HSTS_KEPT: u64 = 9_000
++
++@derive(std.Json, Eq)
++pub struct HstsHost {
++    pub host: str
++    /// Unix seconds. 0 says that the host is no longer one of them.
++    pub until: i64 = 0
++    /// `includeSubDomains`.
++    pub below: bool = false
++}
++
++pub struct Hsts {
++    /// Twice the `until` of each host, and one more for `below`. A map of this type is there anyway, and a program for
++    /// the page has little room for more types.
++    priv hosts: Map<str, u64> = Map.new()
++    priv watching: bool = false
++    priv changes: Vec<HstsHost> = []
++}
++
++pub fn Hsts.new() -> Hsts { Hsts {} }
++
++/// The name a host has in the list, "" for one that can't be in it: an address of numbers, and this computer.
++priv fn hsts_name(host: str) -> str {
++    let name = if host.ends_with(".") { net.own(host[0..host.len() - 1]) } else { net.own(host) }
++    if host_ip(name) is .Some(_) || name.starts_with("[") || name == "localhost" || name.ends_with(".localhost") || name.len() > 254 { return "" }
++    name
++}
++
++/// For how long, and whether for the names below. As in Chrome a header with a mistake in it says nothing.
++priv fn hsts_rule(header: str) -> Option<(i64, bool)> {
++    let age: Option<i64> = .None
++    let below = false
++    for part in header.split(";") {
++        let d = part.trim()
++        if d.is_empty() { continue }
++        let at = d.find("=") ?? d.len()
++        let name = net.lower(d[0..at]).trim()
++        let value = if at < d.len() { net.own(d[at + 1..]).trim() } else { "" }
++        let quoted = value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"")
++        if quoted { value = net.own(value[1..value.len() - 1]) }
++        if name == "max-age" {
++            if age.is_some() { return .None }
++            let .Some(n) = seconds(value) else { return .None }
++            if n < 0 { return .None }
++            age = .Some(std.num.min(n, HSTS_LONGEST))
++        } else if name == "includesubdomains" {
++            if below || quoted || value != "" { return .None }
++            below = true
++        } else if !header_ok(Header { name, value: "" }) || (value != "" && !quoted && !header_ok(Header { name: move value, value: "" })) { return .None }
++    }
++    if age is .Some(n) { .Some((n, below)) } else { .None }
++}
++
++/// What `host` says of itself. Only for an answer over https whose certificate was good.
++pub fn Hsts.hear(mut list: Hsts, host: str, header: str, now: i64) {
++    let name = hsts_name(host)
++    let .Some((age, below)) = hsts_rule(header) else { return }
++    if name.is_empty() { return }
++    let old = list.hosts.get_cloned(name)
++    if age == 0 && old is .None { return }
++    let until = if age == 0 { 0 } else { now + age }
++    // Most hosts say it with every answer. A step that is small beside the whole is nothing new.
++    if age > 0 && old is .Some(v) && v % 2 == (if below { 1 } else { 0 }) {
++        let step = until - (v / 2).to_i64()
++        if step < 86400 && step < age / 8 && step > -(age / 8) { return }
++    }
++    let entry = HstsHost { host: move name, until, below }
++    if list.watching { list.changes.push(entry.clone()) }
++    list.put(entry, now)
++}
++
++/// An answer from the network for `u`. Only the first such header counts.
++pub fn Io.hear_hsts(mut io: Io, u: std.url.Url, headers: Vec<Header>) {
++    if io.config.insecure || !(u.scheme is "https" | "wss") { return }
++    if header_get(headers, "strict-transport-security") is .Some(v) { io.hsts.hear(u.host, v, io.unix) }
++}
++
++/// An entry from elsewhere, or that it is none any more.
++pub fn Hsts.put(mut list: Hsts, entry: HstsHost, now: i64) {
++    if entry.host.is_empty() || hsts_name(entry.host) != entry.host { return }
++    if entry.until <= now { let _ = list.hosts.remove(entry.host); return }
++    let until = std.num.min(entry.until, now + HSTS_LONGEST)
++    list.hosts.insert(entry.host.clone(), until.to_u64() * 2 + (if entry.below { 1 } else { 0 }))
++    if list.hosts.len() > HSTS_HOSTS { list.make_room() }
++}
++
++/// Those that end first go first, and with them what has ended.
++priv fn Hsts.make_room(mut list: Hsts) {
++    let order: Vec<(u64, str)> = []
++    for host in move list.hosts.keys() { order.push((list.hosts.get_cloned(host) ?? 0, host)) }
++    order.sort_by({ a, b => a.0.cmp(b.0) })
++    for i in 0..order.len() - HSTS_KEPT {
++        let _ = list.hosts.remove(order[i].1)
++        if list.watching { list.changes.push(HstsHost { host: order[i].1.clone() }) }
++    }
++}
++
++/// Whether `host` is to be asked over https only: it said so itself, or one above it did for all below.
++pub fn Hsts.wants(list: Hsts, host: str, now: i64) -> bool {
++    if list.hosts.is_empty() { return false }
++    let name = hsts_name(host)
++    let at: u64 = 0
++    while at < name.len() {
++        if list.hosts.get_cloned(net.own(name[at..])) is .Some(v) && (v / 2).to_i64() > now && (at == 0 || v % 2 == 1) { return true }
++        at = std.bytes.find_byte(name, at, name.len(), '.') + 1
++    }
++    false
++}
++
++pub fn Hsts.all(list: Hsts, now: i64) -> Vec<HstsHost> {
++    let out: Vec<HstsHost> = []
++    for host in move list.hosts.keys() {
++        let v = list.hosts.get_cloned(host) ?? 0
++        if (v / 2).to_i64() > now { out.push(HstsHost { host, until: (v / 2).to_i64(), below: v % 2 == 1 }) }
++    }
++    out
++}
++
++/// From now on what changes is remembered for `take_changes`. What `put` brings in is no news.
++pub fn Hsts.watch_changes(mut list: Hsts) { list.watching = true }
++pub fn Hsts.take_changes(mut list: Hsts) -> Vec<HstsHost> { std.mem.take(mut list.changes) }
++
++/// Forgets every host, and what was still to be told of them.
++pub fn Hsts.clear(mut list: Hsts) { list.hosts.clear(); list.changes.clear() }
++
++/// The same address with `scheme`, which is `https` or `wss`. Port 80 becomes 443, which goes without saying, and another
++/// port stays.
++priv fn secure_address(u: std.url.Url, scheme: str) -> str {
++    let host = if u.port is .Some(80) { u.host.clone() } else { url_authority(u) }
++    "$scheme://$host${url_target(u)}"
++}
++
++/// Sends a request on to the same address with https. The page finds out as it would with a redirect of the server: one
++/// that follows them gets there, one that forbids them fails, and who follows them by itself is told where to.
++pub fn Io.go_secure(mut io: Io, j: u32) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
++    let ji = j.to_u64()
++    let to = secure_address(io.jobs[ji].url, "https")
++    let headers: Vec<Header> = [Header { name: "location", value: to.clone() }, Header { name: "non-authoritative-reason", value: "HSTS" }]
++    match io.jobs[ji].req.redirect {
++        .Error => io.job_fail(j, .TooManyRedirects, "this host wants https, and the request forbids redirects")
++        .Manual => {
++            io.emit_head(ji, 307, "Internal Redirect", headers, "cache")
++            let id = io.jobs[ji].id
++            io.emit(.Done { id, bytes: [] })
++            io.job_free(j)
++        }
++        .Follow => {
++            // What the insecure address may not know of the page, the next one doesn't learn either.
++            if io.jobs[ji].page is .Some(page) {
++                let told = request_referer(io.jobs[ji].req, page, io.jobs[ji].url)
++                io.jobs[ji].req.referer_source = move told
++            }
++            io.job_redirect(j, 307, to, "Internal Redirect", headers, "cache")
++        }
++    }
++}
 --- a/netio/io.blood
 +++ b/netio/io.blood
-@@ -514,7 +514,7 @@
+@@ -118,6 +118,7 @@
+     roots_custom_ca: bool = false
+     root_checks: Vec<RootCheck>
+     jar: Jar
++    hsts: Hsts
+     cache: Cache
+     permissions: Vec<PreflightPermission> = []
+     sockets: Vec<WsState>
+@@ -267,7 +268,7 @@
+         conns: Vec.new_linear<Conn>(), free_conns: [], open: 0
+         dns: blank_dns(sip), lookups: Vec.new_linear<DnsWait>()
+         roots: [], root_checks: Vec.new_linear<RootCheck>()
+-        jar: Jar.new(), cache: Cache.new(config.cache_bytes, config.cache_dir), sockets: []
++        jar: Jar.new(), hsts: Hsts.new(), cache: Cache.new(config.cache_bytes, config.cache_dir), sockets: []
+         rng: move rng, now: std.sys.Clock.now(), unix: std.sys.Clock.wall().ns / 1_000_000_000, next: 0
+         net_in: std.bytes.Bytes.with_capacity(65_536), quit: false
+     }
+@@ -514,7 +515,7 @@
              let hit = !watch.is_empty() && unchanged(watch) && unchanged(files)
              io.emit(.Fonts { id, files: move files, watch: move watch, hit })
          }
@@ -803,6 +1015,174 @@
 +    let raw = raw_bytes(text)
 +    if raw.len() == text.len() { text } else { header_text(raw) }
  }
+--- a/netio/lood_hsts_tests.blood
++++ b/netio/lood_hsts_tests.blood
+@@ -0,0 +1,165 @@
++/// Hosts that want https only: what is heard, and what becomes of an address.
++namespace net
++
++test "a host that asks for https gets it until the time is over or it says otherwise" {
++    let list = Hsts.new()
++    assert !list.wants("a.test", 100)
++    list.hear("a.test", "max-age=1000", 100)
++    assert list.wants("a.test", 1099) && !list.wants("a.test", 1100)
++    assert list.wants("a.test.", 200) && !list.wants("www.a.test", 200) && !list.wants("test", 200) && !list.wants("aa.test", 200)
++    list.hear("b.test", "max-age=\"1000\"; includeSubDomains", 100)
++    assert list.wants("b.test", 200) && list.wants("www.b.test", 200) && list.wants("x.y.b.test", 200) && !list.wants("xb.test", 200)
++    // A name below speaks for itself only.
++    list.hear("www.b.test", "max-age=0", 200)
++    assert list.wants("www.b.test", 200)
++    list.hear("b.test", "max-age=0", 200)
++    assert !list.wants("b.test", 200) && !list.wants("www.b.test", 200)
++}
++
++test "a header with a mistake in it says nothing, as in Chrome" {
++    for bad in ["", "includeSubDomains", "max-age", "max-age=", "max-age=-1", "max-age=1x", "max-age=1000; max-age=1000", "max-age=1000, max-age=5"
++        "max-age=1000; includeSubDomains; includeSubDomains", "max-age=1000; includeSubDomains=1", "max-age=1000; a b", "max-age=1000; =x", "max-age=1000; x=a b"] {
++        let list = Hsts.new()
++        list.hear("a.test", bad, 100)
++        assert !list.wants("a.test", 100)
++    }
++    for good in ["max-age=1000", "MAX-AGE = 1000 ;;", "preload; max-age=1000; INCLUDEsubdomains; x=\"a b\"; y=z", "max-age=99999999999999999999999"] {
++        let list = Hsts.new()
++        list.hear("a.test", good, 100)
++        assert list.wants("a.test", 1099)
++        assert list.all(100).len() == 1 && list.all(100)[0].until <= 100 + 31_536_000
++    }
++}
++
++test "numbers and this computer never ask for https" {
++    let list = Hsts.new()
++    for host in ["127.0.0.1", "10.0.0.1", "[::1]", "[2001:db8::1]", "localhost", "localhost.", "app.localhost", ""] {
++        list.hear(host, "max-age=1000; includeSubDomains", 100)
++        list.put(HstsHost { host: net.own(host), until: 1000, below: true }, 100)
++        assert !list.wants(host, 100)
++    }
++    assert list.all(100).is_empty()
++}
++
++test "who keeps the list hears of what is new and nothing else" {
++    let list = Hsts.new()
++    list.hear("before.test", "max-age=1000", 100)
++    list.watch_changes()
++    list.put(HstsHost { host: "kept.test", until: 5000, below: true }, 100)
++    assert list.take_changes().is_empty() && list.wants("www.kept.test", 100)
++    list.hear("a.test", "max-age=31536000", 1000)
++    // The same with every answer is no news, a day later it is, and so is another word about the names below.
++    for i in 0i64..50 { list.hear("a.test", "max-age=31536000", 1000 + i * 1000) }
++    let first = list.take_changes()
++    assert first == [HstsHost { host: "a.test", until: 31_537_000 }]
++    list.hear("a.test", "max-age=31536000", 90_000)
++    list.hear("a.test", "max-age=31536000; includeSubDomains", 90_001)
++    list.hear("a.test", "max-age=600; includeSubDomains", 90_002)
++    list.hear("a.test", "max-age=600; includeSubDomains", 90_300)
++    list.hear("a.test", "max-age=0", 90_301)
++    list.hear("a.test", "max-age=0", 90_302)
++    let more = list.take_changes()
++    assert more.map { e => e.until } == [31_626_000, 31_626_001, 90_602, 90_900, 0] && more[1].below && more[4].host == "a.test"
++    // Written down and read again it is the same list.
++    let again = Hsts.new()
++    for e in list.all(1000) { again.put(std.json.decode<HstsHost>(std.json.encode(e))?, 1000) }
++    assert again.all(1000) == list.all(1000) && again.all(1000).len() == 2
++    list.clear()
++    assert list.all(1000).is_empty() && list.take_changes().is_empty()
++}
++
++test "the list of hosts has an end, and those that end first go first" {
++    let list = Hsts.new()
++    list.watch_changes()
++    for i in 0..10_000 { list.put(HstsHost { host: "h$i.test", until: 20_000 - i.to_i64() }, 100) }
++    assert list.all(100).len() == 10_000
++    list.hear("last.test", "max-age=100000", 100)
++    assert list.all(100).len() == 9000 && list.wants("h0.test", 100) && list.wants("last.test", 100) && !list.wants("h9999.test", 100)
++    let told = list.take_changes()
++    assert told.len() == 1002 && told[0].host == "last.test" && told[1].host == "h9999.test" && told[1].until == 0
++}
++
++test "an address keeps all but its scheme and port 80" {
++    for (from, to) in [
++        ("http://a.test/x?y=1#z", "https://a.test/x?y=1"), ("http://a.test:80/", "https://a.test/"), ("http://a.test:8080/", "https://a.test:8080/")
++        ("http://a.test", "https://a.test/"), ("http://a.test:443/", "https://a.test/")
++    ] { assert std.url.parse(secure_address(std.url.parse(from)?, "https"))?.text == to }
++    assert secure_address(std.url.parse("ws://a.test:80/live")?, "wss") == "wss://a.test/live"
++}
++
++/// Starts a request, and gives what became of its address. What it would be connected to is never asked.
++priv fn started(mut io: Io, move req: Request) -> str
++    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
++    let id = ReqId { raw: 77 }
++    io.job_start(id, move req)
++    let .Some(j) = io.ids.get_cloned(77) else { return "" }
++    let job = io.jobs[j.to_u64()].url.text.clone()
++    job.push(if io.jobs[j.to_u64()].tainted { " null" } else { "" })
++    let site = header_all(io.job_headers(j.to_u64(), false), "sec-fetch-site")
++    let cookie = header_all(io.job_headers(j.to_u64(), false), "cookie")
++    let from = header_all(io.job_headers(j.to_u64(), false), "referer")
++    io.job_fail(j, .Aborted, "seen enough")
++    "$job | $site | $cookie | $from"
++}
++
++test "an http address of a host that wants https is never asked" {
++    provide { std.sys.Host } {
++        let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
++        defer events.release()
++        let io = quiet_io(Config {}, events)?
++        defer io.close()
++        io.hsts.hear("a.test", "max-age=1000", io.unix)
++        for line in ["lax=1; SameSite=Lax", "safe=1; Secure; SameSite=None"] { io.jar.set_line(std.url.parse("https://a.test/")?, line, .Http, .Same, true, io.unix) }
++        let page = Request { url: "http://a.test:80/x?y", dest: .Document, mode: .Navigate, credentials: .Include }
++        assert started(mut io, page.clone()) == "https://a.test/x?y | none | lax=1; safe=1 | "
++        assert started(mut io, Request { url: "http://b.test/", ..page.clone() }).starts_with("http://b.test/ |")
++        // A secure page may ask for it, and the insecure address doesn't hear who asks. Then the https one doesn't either.
++        let picture = Request { url: "http://a.test:8080/p.png", dest: .Image, mode: .NoCors, credentials: .Include, referrer: "https://b.test/page" }
++        assert started(mut io, picture.clone()) == "https://a.test:8080/p.png null | cross-site | safe=1 | "
++        let plain = started(mut io, Request { url: "http://b.test/p.png", ..picture.clone() })
++        assert plain.is_empty()
++        // As after any redirect from one foreign address to another, the origin is null.
++        let data = Request { dest: .Fetch, mode: .Cors, ..picture.clone() }
++        assert started(mut io, data.clone()).starts_with("https://a.test:8080/p.png null |")
++        while events.try_recv() is .Ok(_) {}
++        assert started(mut io, Request { redirect: .Error, ..data.clone() }) == ""
++        assert events.try_recv() is .Ok(.Failed { kind: .TooManyRedirects, .. })
++        assert started(mut io, Request { redirect: .Manual, ..data.clone() }) == ""
++        let .Ok(.Head { head, .. }) = events.try_recv() else { assert false; return }
++        assert head.status == 307 && head.url == "http://a.test:8080/p.png" && !head.redirected
++        assert header_get(head.headers, "location") is .Some(to) && to == "https://a.test:8080/p.png"
++        assert events.try_recv() is .Ok(.Done { .. })
++    }
++}
++
++test "only a good certificate makes a host heard" {
++    provide { std.sys.Host } {
++        for (url, insecure, from, heard) in [
++            ("https://a.test/", false, "http/1.1", true), ("http://a.test/", false, "http/1.1", false)
++            ("https://a.test/", true, "h2", false), ("https://a.test/", false, "cache", false), ("https://127.0.0.1/", false, "h2", false)
++        ] {
++            let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
++            defer events.release()
++            let io = quiet_io(Config { insecure }, events)?
++            defer io.close()
++            let j = io.job_place(Job { id: ReqId { raw: 5 }, method: "GET", req: Request { url: net.own(url) }, url: std.url.parse(url)?, phase: .Sent })
++            let headers: Vec<Header> = [Header { name: "strict-transport-security", value: "max-age=1000" }, Header { name: "strict-transport-security", value: "max-age=0" }]
++            let _ = io.job_head(j, 200, "OK", headers, from)
++            assert (io.hsts.all(io.unix).len() == 1) == heard
++        }
++    }
++}
++
++test "a WebSocket goes to such a host with TLS" {
++    provide { std.sys.Host } {
++        let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
++        defer events.release()
++        let io = quiet_io(Config { host_rules: "MAP * 127.0.0.1" }, events)?
++        defer io.close()
++        io.hsts.hear("a.test", "max-age=1000; includeSubDomains", io.unix)
++        io.ws_open(false, ReqId { raw: 9 }, "ws://live.a.test/x", [], "http://a.test")
++        io.ws_open(false, ReqId { raw: 10 }, "ws://b.test/x", [], "http://a.test")
++        assert io.sockets.len() == 2 && io.sockets[0].url.text == "wss://live.a.test/x" && io.sockets[1].url.text == "ws://b.test/x"
++        assert io.conns[io.sockets[0].ci.to_u64()].secure && !io.conns[io.sockets[1].ci.to_u64()].secure
++    }
++}
 --- a/netio/lood_jar_tests.blood
 +++ b/netio/lood_jar_tests.blood
 @@ -0,0 +1,216 @@
@@ -1162,6 +1542,16 @@
      let out = std.bytes.Bytes.new()
      io.jobs[ji].sent = move headers
      let uploading = io.jobs[ji].req.non_replayable && !io.jobs[ji].preflight
+--- a/netio/worker_io.blood
++++ b/netio/worker_io.blood
+@@ -36,6 +36,7 @@
+     io.sockets = []
+     io.permissions = []
+     io.jar = Jar.new()
++    io.hsts = Hsts.new()
+     io.dirty = []
+     for g in mut io.groups { g.waiting = []; g.dirty = false }
+     if !save {
 --- a/netio/ws.blood
 +++ b/netio/ws.blood
 @@ -11,6 +11,8 @@
@@ -1173,7 +1563,7 @@
      nonce: [u8; 16]
      client: http.WsClient
  }
-@@ -20,7 +22,7 @@
+@@ -20,9 +22,12 @@
      .None
  }
  
@@ -1181,8 +1571,13 @@
 +pub fn Io.ws_open(mut io: Io, inspect: bool, id: ReqId, url: str, protocols: Vec<str>, origin: str, top: str = "", above: Vec<str> = [])
      needs { std.sys.Fs, std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.sys.Random } {
      let .Some(u) = (try std.url.parse(url)).ok() else { io.refuse(id, .BadUrl, "invalid WebSocket URL"); return }
++    if u.scheme == "ws" && io.hsts.wants(u.host, io.unix) {
++        if (try std.url.parse(secure_address(u, "wss"))) is .Ok(to) && u.fragment is .None { u = to.clone() }
++    }
      let secure = u.scheme == "wss"
-@@ -45,7 +47,7 @@
+     if (!secure && u.scheme != "ws") || u.host.is_empty() || u.fragment is .Some(_) || !u.userinfo.is_empty() {
+         io.refuse(id, .BadUrl, "invalid WebSocket URL")
+@@ -45,7 +50,7 @@
      let nonce: [u8; 16] = [0u8; 16]
      io.rng.take(mut nonce)
      let host = u.host.clone()
@@ -1191,7 +1586,7 @@
      let slot = io.sockets.len()
      for i in 0..slot { if !io.sockets[i].live { slot = i; break } }
      if slot == io.sockets.len() { io.sockets.push(move state) } else { io.sockets[slot] = move state }
-@@ -66,6 +68,19 @@
+@@ -66,6 +71,19 @@
      }
  }
  
@@ -1211,7 +1606,7 @@
  pub fn Io.ws_connected(mut io: Io, ci: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
      let c = ci.to_u64()
      let i = io.conns[c].ws.to_u64()
-@@ -73,9 +88,8 @@
+@@ -73,9 +91,8 @@
      let origin = io.sockets[i].origin.clone()
      let headers: Vec<(str, str)> = []
      if !origin.is_empty() { headers.push(("Origin", origin.clone())) }
@@ -1223,7 +1618,7 @@
      if !cookie.is_empty() { headers.push(("Cookie", move cookie)) }
      headers.push(("User-Agent", if io.config.user_agent.is_empty() { DEFAULT_USER_AGENT } else { io.config.user_agent.clone() }))
      ws_extra(mut headers, io.config.headers)
-@@ -96,7 +110,8 @@
+@@ -96,7 +113,8 @@
      }
      io.conns[c].deadline_ns = io.now + std.num.min(io.config.timeout_ms, 1u64 << 40) * 1000000
      io.soon(io.conns[c].deadline_ns)
@@ -1233,7 +1628,15 @@
      let _ = io.conn_flush(ci)
  }
  
-@@ -141,7 +156,8 @@
+@@ -127,6 +145,7 @@
+             let raw = ws_head_text(io.conns[c].rx, end)
+             io.emit(.WsHandshake { id, status: h.status, reason: h.reason.clone(), raw: move raw })
+         }
++        io.hear_hsts(io.sockets[i].url, h.headers)
+         if h.status != 101 {
+             io.conn_fail(ci, .Protocol, "Error during WebSocket handshake: Unexpected response code: ${h.status}")
+             return
+@@ -141,7 +160,8 @@
              io.sockets[i].client = move cl
          }
          if h.status == 101 {
