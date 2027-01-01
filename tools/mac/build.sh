@@ -7,7 +7,8 @@
 # since it is built from the engine too. The window is small and has Objective-C in it, so the Mac builds it. The Mac
 # needs Apple's command line tools and nothing else.
 # `window` leaves the page program and lood-net that are there. LOOD_AT is another folder in the home directory of the
-# Mac than `lood`, to try something without touching the app that is in use.
+# Mac than `lood`, to try something without touching the app that is in use. Tabs and sign-ins are the same in both,
+# unless LOOD_SESSION names another file when the one on trial is started.
 # The app is signed for that Mac alone; sign.sh, which comes to lie beside it, does it properly.
 set -euo pipefail
 cd "$(dirname "$0")/../.."; root=$PWD; mac=$1; what=${2:-all}; at=${LOOD_AT:-lood}

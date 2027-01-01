@@ -69,10 +69,9 @@ And the small things:
 - **Scrolling** keeps moving even while a page is busy with its own scripts.
 - **A page that crashes** takes down its tab and nothing else.
 - **Everything is still there** the next time: tabs, pins and spaces.
-- **Sign in once**, and you are signed in on every tab, the next time too, until you sign out or the site does it for
-  you. In the command bar, "Sign out of ..." is for the site you are on and "Sign out everywhere" for all of them. What
-  sites keep in `localStorage` lasts in the same way. It is all in `~/.local/state/lood/`, where other users can't look,
-  but it isn't encrypted.
+- **Sign in once**, and you are signed in on every tab, the next time too, until you choose "Sign out of ..." or "Sign
+  out everywhere" in the command bar. Cookies and `localStorage` are kept in your home folder, closed to other users but
+  not encrypted.
 
 ## Run it
 
@@ -108,7 +107,7 @@ tools/mac/build.sh you@your-mac          # leaves ~/lood/lood.app on the Mac
 
 The app is signed for that Mac only. To sign it with a Developer ID, and have Apple check it so that it opens on other
 Macs, run `~/lood/sign.sh` in Terminal on the Mac. `LOOD_AT=trial tools/mac/build.sh you@your-mac` puts it all in
-`~/trial` instead, and leaves the app you have alone.
+`~/trial` instead, and leaves the app you have alone. Both use the same tabs and sign-ins.
 
 ## Keys
 
@@ -187,7 +186,7 @@ and the pages go on. The window also needs another version of Blood than the oth
 ### Working on it
 
 `tools/build.sh window` builds only the window, which takes seconds, and `tools/build.sh net` only `lood-net`, which takes
-a minute or two. `--dev` skips optimization. `lood-net` stays for ten seconds after the last window has closed, so wait
+about a minute. `--dev` skips optimization. `lood-net` stays for ten seconds after the last window has closed, so wait
 that long before you try a new one.
 
 The engine isn't in this repository. `tools/vendor.sh` fetches it at a pinned commit into `engine/vendor/` and applies the
