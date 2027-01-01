@@ -48,9 +48,13 @@ if [ ! -x blood27/blood ]; then
   echo "$SUM  dl/$f" | shasum -a 256 -c - && tar -xzf dl/$f -C blood27 && rm dl/$f
 fi
 if [ "$WHAT" = all ]; then
+  mkdir -p linked
   for p in lood-page lood-net; do
-    (cd link/$p; a=(); while IFS= read -r l; do [ "$l" = OUT ] && l=../../$p; a+=("$l"); done < args; clang "${a[@]}")
+    (cd link/$p; a=(); while IFS= read -r l; do [ "$l" = OUT ] && l=../../linked/$p; a+=("$l"); done < args
+      clang "${a[@]}")
   done
+  # Only two of one build are sure to understand each other. Wherever this stops, `window` finds such a pair or none.
+  rm -f lood-net; mv linked/lood-page lood-page; mv linked/lood-net lood-net
 fi
 (cd shell && BLOOD_TOOLCHAIN_AUTO=0 nice ../blood27/blood build lood.main -o ../lood)
 app=lood.app.new; rm -rf $app; mkdir -p $app/Contents/MacOS $app/Contents/Resources/fonts
@@ -58,5 +62,8 @@ cp lood lood-page lood-net $app/Contents/MacOS/; cp shell/assets/fonts/* $app/Co
 cp mac/Info.plist $app/Contents/; cp mac/lood.icns $app/Contents/Resources/; cp mac/sign.sh ../sign.sh
 for p in lood-page lood-net; do codesign --force --sign - $app/Contents/MacOS/$p; done
 codesign --force --sign - $app; codesign --verify --strict $app
-rm -rf ../lood.app; mv $app ../lood.app; echo "~/$AT/lood.app is ready"
+# The one in use is deleted only when the new one is in its place.
+old=lood.app.old; if [ -e ../lood.app ]; then rm -rf $old; mv ../lood.app $old; fi
+mv $app ../lood.app || { mv $old ../lood.app; exit 1; }
+rm -rf $old; echo "~/$AT/lood.app is ready"
 MAC

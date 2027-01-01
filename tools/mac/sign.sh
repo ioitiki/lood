@@ -10,14 +10,19 @@ ID=$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Appl
 [ -n "$ID" ] || { echo "No Developer ID Application certificate in the keychain."; exit 1; }
 TEAM=${ID##*\(}; TEAM=${TEAM%\)}
 echo "Signing as: $ID"
+# A copy is signed and then takes the app's place, so that the app is as it was when a step fails.
+T=$(mktemp -d "$HERE/signing.XXXXXX"); N=$T/lood.app
+trap 'if [ -e "$A" ] || mv "$T/old.app" "$A"; then rm -rf "$T"; fi' EXIT
+cp -Rp "$A" "$N"
 # The inner programs first: the signature of the app covers them. No entitlements: none makes code while it runs.
-codesign --force --options runtime --timestamp --identifier local.lood.browser.page --sign "$ID" "$A/Contents/MacOS/lood-page"
+codesign --force --options runtime --timestamp --identifier local.lood.browser.page --sign "$ID" "$N/Contents/MacOS/lood-page"
 # An app built before there was a lood-net has none.
-if [ -e "$A/Contents/MacOS/lood-net" ]; then
-  codesign --force --options runtime --timestamp --identifier local.lood.browser.net --sign "$ID" "$A/Contents/MacOS/lood-net"
+if [ -e "$N/Contents/MacOS/lood-net" ]; then
+  codesign --force --options runtime --timestamp --identifier local.lood.browser.net --sign "$ID" "$N/Contents/MacOS/lood-net"
 fi
-codesign --force --options runtime --timestamp --sign "$ID" "$A"
-codesign --verify --strict --deep --verbose=1 "$A"
+codesign --force --options runtime --timestamp --sign "$ID" "$N"
+codesign --verify --strict --deep --verbose=1 "$N"
+mv "$A" "$T/old.app"; mv "$N" "$A"; rm -rf "$T"
 if ! xcrun notarytool history --keychain-profile lood >/dev/null 2>&1; then
   echo; echo "Signed. It is not notarized, so other Macs will still warn about it. To do that too, run this once and then this script again:"
   echo "  xcrun notarytool store-credentials lood --team-id $TEAM"; exit 0
