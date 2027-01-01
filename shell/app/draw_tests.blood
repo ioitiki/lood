@@ -1663,6 +1663,52 @@ test "under all tabs a picture that goes with a sign-out fades, and what stands 
     assert steps > 4 && d.scene.rect_of(pic) is .None && d.air(at.child("face")) > 0.99
 }
 
+test "the picture of who has signed out fades when the next page fails, and isn't there when one tries again" {
+    let assert .Some(n) = ui.ExternalSlot.new(1)
+    let (s, d, rows) = five()
+    let i = s.find(rows[2]) ?? 0
+    s.tabs[i].began = true
+    s.tabs[i].site = "row2.com"
+    s.tabs[i].img = ui.ImageId.external(n)
+    s.tabs[i].iw = 948.0
+    s.tabs[i].ih = 784.0
+    d.goes_on(mut s)
+    let sheet = s.page_key().child("all").index(rows[2])
+    let pic = sheet.child("at").child("body").child("pic")
+    assert d.air(pic) > 0.99
+    s.sign_out("row2.com")
+    s.signed_out("row2.com", .Done)
+    let way = Note { op: "state", url: "https://row2.com/", site: "row2.com", loading: true }
+    hear(mut s, rows[2], way)
+    d.goes_on(mut s)
+    assert d.air(pic) > 0.99
+    hear(mut s, rows[2], Note { loading: false, error: "no", ..way.clone() })
+    let (last, steps): (f32, u64) = (1.0, 0)
+    for _i in 0..90u64 {
+        s.settle()
+        d.tell(mut s, .Tick)
+        d.tick(mut s, 16)
+        let a = d.air(pic)
+        assert last - a < 0.35 && a <= last
+        if a > 0.01 && a < 0.99 { steps += 1 }
+        last = a
+    }
+    assert steps > 3 && d.scene.rect_of(pic) is .None && d.air(sheet.child("trouble")) > 0.99
+    hear(mut s, rows[2], way)
+    for _i in 0..60u64 {
+        s.settle()
+        d.tell(mut s, .Tick)
+        d.tick(mut s, 16)
+        assert d.scene.rect_of(pic) is .None
+    }
+    assert d.air(sheet.child("waiting")) > 0.99
+}
+
+/// Long enough for everything to come to rest.
+priv fn Desk.goes_on(mut d: Desk, mut s: St) {
+    for _i in 0..60u64 { s.settle(); d.tell(mut s, .Tick); d.tick(mut s, 16) }
+}
+
 test "a preview that loses its picture fades like any other" {
     let assert .Some(n) = ui.ExternalSlot.new(1)
     let (s, d, rows) = five()

@@ -68,6 +68,24 @@ fn St.start_held(mut s: St) {
     }
 }
 
+/// The first picture of the page that is there now.
+fn St.arrived(mut s: St, i: u64) { s.tabs[i].past = false }
+
+/// A page that has come to rest shows itself by then, if there is anything to show.
+const PAST_NS: u64 = 400_000_000
+
+/// A picture of someone who has signed out is only there so that nothing flashes until the next one comes. It goes when
+/// nobody sees it, and when none will come: the page failed, or someone stopped it. Else it would stand for the page.
+fn St.drop_past(mut s: St) {
+    for i in 0..s.tabs.len() {
+        if !s.tabs[i].past { continue }
+        let seen = s.on_show(s.tabs[i].id)
+        if seen && s.tabs[i].loading { s.tabs[i].past_by = 0; continue }
+        if s.tabs[i].past_by == 0 { s.tabs[i].past_by = s.now + PAST_NS }
+        if !seen || s.tabs[i].failed() || s.now >= s.tabs[i].past_by { s.forget_pictures(i) }
+    }
+}
+
 /// More sites than this are as good as all.
 priv const MOST_BEEN: u64 = 200
 

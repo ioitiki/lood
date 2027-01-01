@@ -2826,6 +2826,36 @@ test "once signed out, nothing shows what was there, and the page on show doesn'
     for id in ids { assert pictures_of(s, id) == "LS" }
 }
 
+test "the picture of who has signed out doesn't outlast what is awaited" {
+    for k in 0..5u64 {
+        let (s, ids) = signed_in()
+        pictured(mut s)
+        s.sign_out("site0.com")
+        let _ = answers(mut s, "site0.com", .Done)
+        let going = Note { op: "state", url: "https://www.site0.com/a", site: "site0.com", loading: true, progress: 0.2 }
+        hear(mut s, ids[2], going)
+        turn(mut s, 60_000)
+        assert pictures_of(s, ids[2]) == "L"
+        let i = s.find(ids[2]) ?? 0
+        match k {
+            0 => hear(mut s, ids[2], Note { loading: false, error: "no", ..going.clone() })
+            1 => s.ended(ids[2], "no")
+            _ => hear(mut s, ids[2], Note { loading: false, ..going.clone() })
+        }
+        s.settle()
+        // One that failed is covered at once. One that is done may still show itself, and one that was stopped doesn't.
+        assert pictures_of(s, ids[2]) == (if k < 2 { "" } else { "L" })
+        if k == 3 { s.arrived(i) }
+        if k == 4 { turn(mut s, 300); hear(mut s, ids[2], going); turn(mut s, 60_000); assert pictures_of(s, ids[2]) == "L" }
+        if k != 4 { turn(mut s, PAST_NS / 1_000_000) }
+        assert "$k ${pictures_of(s, ids[2])}" == "$k ${if k < 3 { "" } else { "L" }}"
+        // Nothing of it is there when someone tries again.
+        hear(mut s, ids[2], going)
+        s.settle()
+        assert pictures_of(s, ids[2]) == (if k < 3 { "" } else { "L" })
+    }
+}
+
 test "nor does a page that crashed or didn't load" {
     for k in 0..2u64 {
         let (s, ids) = signed_in()

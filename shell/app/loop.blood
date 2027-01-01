@@ -90,6 +90,15 @@ fn hear(mut s: St, tab: u64, n: Note) {
     }
 }
 
+/// Its process has ended by itself.
+fn St.ended(mut s: St, tab: u64, why: str) {
+    let .Some(i) = s.find(tab) else { return }
+    s.tabs[i].live = false
+    s.tabs[i].loading = false
+    s.tabs[i].error = why.clone()
+    s.rest(i)
+}
+
 /// How long after a click or a key a page may still act on it.
 const ASKED_NS: u64 = 5_000_000_000
 const MOST_TITLE: u64 = 300
@@ -132,7 +141,7 @@ priv fn hang(mut s: St, mut sh: ui.Window, tab: u64, kind: u8, body: Vec<u8>) ne
             if keeps_middle(s.tabs[i].lines, s.tabs[i].iw.to_u64(), lines, w) is .Some(yes) { s.tabs[i].middle = yes }
             s.tabs[i].lines = move lines
             s.tabs[i].img = id
-            s.tabs[i].past = false
+            s.arrived(i)
             s.tabs[i].iw = w.to_f32()
             s.tabs[i].ih = h.to_f32()
         }
@@ -231,6 +240,7 @@ priv fn alarms(s: St, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     let blink = s.blink_due()
     if blink != 0 { sh.at("blink", blink, .Tick) }
     for t in s.tabs {
+        if t.past && t.past_by != 0 { sh.at("past-${t.id}", t.past_by, .Tick) }
         if s.on_show(t.id) && t.tint != t.tint_said { sh.at("tint-${t.id}", t.tint_at + CALM_NS, .Tick) }
         if s.on_show(t.id) && t.moved_at != 0 && s.now < t.moved_at + MARK_NS { sh.at("mark-${t.id}", t.moved_at + MARK_NS, .Tick) }
     }
@@ -299,14 +309,7 @@ priv fn window_loop(mut s: St, post: Shared<Mutex<Vec<Post>>>, bell: std.sys.Wak
                     if kind == KIND_ICON && s.find(tab) is .Some(i) { keep_icon(session, host_of(s.tabs[i].url), body) }
                     let _ = r.with_window(ui.app.MAIN, { mut sh => hang(mut s, mut sh, tab, kind, body) })
                 }
-                .Gone { tab, why } => {
-                    if s.find(tab) is .Some(i) {
-                        s.tabs[i].live = false
-                        s.tabs[i].loading = false
-                        s.tabs[i].error = why
-                        s.rest(i)
-                    }
-                }
+                .Gone { tab, why } => s.ended(tab, why)
                 .Forgot { site, how } => s.signed_out(site, how)
                 .Signed { site } => s.sign_out(site, true)
                 .Unkept => s.hear_unkept()
