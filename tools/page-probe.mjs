@@ -70,6 +70,9 @@ const sleep = (n) => new Promise((r) => setTimeout(r, n))
 
 // ---- the wire
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lood-probe-'))
+// Also when it is interrupted or breaks off. The page ends by itself once nobody is at the socket.
+process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true }))
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => process.exit(130))
 const sock = path.join(dir, 's')
 let conn = null, child = null, gone = false, exit = null
 let state = {}, notes = [], pic = null, pics = 0, bytes = 0, lastPic = 0, icon = null, thumb = null
@@ -174,6 +177,15 @@ function stats(all) {
   const q = (p) => ms(s[Math.min(s.length - 1, Math.floor(s.length * p))])
   return `n=${s.length} min ${ms(s[0])} p50 ${q(0.5)} p90 ${q(0.9)} max ${ms(s.at(-1))} ms`
 }
+// Older versions of Node have none.
+const crc32 = zlib.crc32 ?? ((b) => {
+  let c = ~0
+  for (const v of b) {
+    c ^= v
+    for (let k = 0; k < 8; k++) c = c >>> 1 ^ (c & 1 && 0xedb88320)
+  }
+  return ~c >>> 0
+})
 function png(file, m) {
   const row = m.w * 4
   const raw = Buffer.alloc((row + 1) * m.h)
@@ -181,7 +193,7 @@ function png(file, m) {
   const part = (name, data) => {
     const b = Buffer.alloc(12 + data.length)
     b.writeUInt32BE(data.length, 0); b.write(name, 4, 'latin1'); data.copy(b, 8)
-    b.writeUInt32BE(zlib.crc32(b.subarray(4, 8 + data.length)), 8 + data.length)
+    b.writeUInt32BE(crc32(b.subarray(4, 8 + data.length)), 8 + data.length)
     return b
   }
   const head = Buffer.alloc(13)
@@ -434,6 +446,5 @@ server.listen(sock, async () => {
   say(`${pics} pictures, ${(bytes / 1e6).toFixed(0)} MB`)
   if (!exit) child.kill()
   server.close(); conn?.destroy()
-  fs.rmSync(dir, { recursive: true, force: true })
   process.exit(failed ? 1 : 0)
 })

@@ -185,7 +185,7 @@ both folders anew, so save what you changed in there before you pull.
 three minutes, or the ones you name. What fails because of our patches is listed in `engine/tests.known`.
 
 `node tools/page-checks.mjs` opens the pages in `tools/checks/` in the page program you built and sees that forms, history,
-styles, images and the rest still do what they should, in under a minute. With `--against PATH` it also compares the
+styles, images and the rest still do what they should, in about a minute and a half. With `--against PATH` it also compares the
 pictures with those of another build.
 
 <details>

@@ -31,8 +31,8 @@ const pages = path.join(here, 'checks')
 //           limits: numbers the probe must have printed, in this order: `of` has the number in brackets, `least` and
 //           `most` are a number or a function of what one whole picture cost in the middle, in ms
 //           never: what the page must not have said
-// timed     it is about time: it runs by itself when the others are done, a second time if it fails, and pictures
-//           aren't compared on the way
+// timed     it is about time: it runs by itself when the others are done, a second time if nothing but `limits` and
+//           `never` failed, and pictures aren't compared on the way
 // rate      `of` has a number in brackets that the probe prints: with --against it is at least `share` of the other
 //           program's
 // picture   whether --against compares the last picture
@@ -390,7 +390,7 @@ const server = http.createServer(async (req, res) => {
 // ---- one check in one program
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'lood-checks-'))
 const probes = new Set()
-let keep = false
+let keep = false, runs = 0
 // A probe and its page program are a group of processes of their own. The page has the same pipe for what it says, so
 // one that hangs would keep us waiting even when its probe has gone.
 function end(probe) {
@@ -407,7 +407,13 @@ const titleOf = (saw) => Object.keys(saw).sort().map((k) => `${k}=${saw[k]}`).jo
 
 async function play(check, bin, side) {
   const dir = path.join(scratch, `${check.name}-${side}`)
-  fs.mkdirSync(path.join(dir, 'tmp'), { recursive: true })
+  // The probe's socket is in there, and its path may have no more than 103 characters on a Mac, where the folder for
+  // temporary files alone takes 49. So this one has a short name.
+  const tmp = path.join(scratch, String(runs++))
+  // Nothing of a first try may pass for this one's.
+  fs.rmSync(dir, { recursive: true, force: true })
+  fs.mkdirSync(dir)
+  fs.mkdirSync(tmp)
   const { saw } = check.expect
   const shot = wantsPicture(check) ? path.join(dir, 'picture.png') : ''
   const steps = [...check.steps]
@@ -420,7 +426,7 @@ async function play(check, bin, side) {
     // A cache of its own: nothing is there yet, and nothing of what the user has is touched.
     // `settle` ends with a picture painted from nothing. With LOOD_CHECK the page itself compares each picture that
     // was only patched on the way there with a whole one, and tells when they differ.
-    env: { ...process.env, XDG_CACHE_HOME: path.join(dir, 'cache'), TMPDIR: path.join(dir, 'tmp'),
+    env: { ...process.env, XDG_CACHE_HOME: path.join(dir, 'cache'), TMPDIR: tmp,
       ...(check.timed ? { LOOD_TRACE: '1' } : { LOOD_CHECK: '1' }) },
     stdio: ['ignore', 'pipe', 'pipe'],
     detached: true,
@@ -434,16 +440,17 @@ async function play(check, bin, side) {
   clearTimeout(late)
   probes.delete(probe)
   fs.rmSync(path.join(dir, 'cache'), { recursive: true, force: true })
-  fs.rmSync(path.join(dir, 'tmp'), { recursive: true, force: true })
+  fs.rmSync(tmp, { recursive: true, force: true })
   fs.writeFileSync(path.join(dir, 'said.txt'), said + faults)
   const picture = shot && fs.existsSync(shot) ? readPng(shot) : null
   const rate = Number(check.expect.rate?.of.exec(said)?.[1] ?? 0)
-  return { dir, picture, rate, wrong: judge(check, { said, faults, overdue, code, picture }) }
+  return { dir, picture, rate, ...judge(check, { said, faults, overdue, code, picture }) }
 }
 
+// What is wrong, and whether all of it may be bad luck on a busy machine.
 function judge(check, { said, faults, overdue, code, picture }) {
   const { saw, said: lines = [], limits = [], never = [], colours = {} } = check.expect
-  const wrong = []
+  const wrong = [], off = []
   const patched = faults.match(/^check: .*(DIFFERENT| is not ).*$/gm)
   if (patched) wrong.push(`${patched.length} patched pictures aren't what painting everything gives: ${patched[0]}`)
   if (overdue) wrong.push('it took over a minute and was ended')
@@ -467,18 +474,18 @@ function judge(check, { said, faults, overdue, code, picture }) {
     if (at < 0) { wrong.push(`not said${from ? ' after the line before' : ''}: ${line}`); break }
     from += at + 1
   }
-  for (const line of never) if (line.test(faults)) wrong.push(`the page said: ${line.exec(faults)[0]}`)
+  for (const line of never) if (line.test(faults)) off.push(`the page said: ${line.exec(faults)[0]}`)
   from = 0
   for (const { of, least = 0, most = Infinity } of limits) {
     const m = of.exec(said.slice(from))
-    if (!m) { wrong.push(`not said${from ? ' after the number before' : ''}: ${of}`); break }
+    if (!m) { off.push(`not said${from ? ' after the number before' : ''}: ${of}`); break }
     from += m.index + 1
     const [low, high] = [least, most].map((v) => typeof v === 'function' ? v(costOf(faults)) : v)
-    if (+m[1] < low) wrong.push(`${m[1]} is less than ${low}: ${m[0].trim()}`)
-    if (+m[1] > high) wrong.push(`${m[1]} is more than ${high.toFixed(1)}: ${m[0].trim()}`)
+    if (+m[1] < low) off.push(`${m[1]} is less than ${low}: ${m[0].trim()}`)
+    if (+m[1] > high) off.push(`${m[1]} is more than ${high.toFixed(1)}: ${m[0].trim()}`)
   }
-  if (wantsPicture(check) && !picture) return [...wrong, 'there is no picture']
-  for (const [xy, colour] of Object.entries(colours)) {
+  if (wantsPicture(check) && !picture) wrong.push('there is no picture')
+  else for (const [xy, colour] of Object.entries(colours)) {
     const [x, y] = xy.split(',').map(Number)
     const at = (y * picture.w + x) * 4
     const got = picture.px.subarray(at, at + 3)
@@ -486,7 +493,7 @@ function judge(check, { said, faults, overdue, code, picture }) {
     if (want.every((v, i) => Math.abs(v - got[i]) <= 10)) continue
     wrong.push(`at ${xy}: #${got.toString('hex')} instead of ${colour}`)
   }
-  return wrong
+  return { wrong: [...wrong, ...off], unlucky: !wrong.length && off.length > 0 }
 }
 
 // What the page says each picture took it, all of it painted.
@@ -543,9 +550,11 @@ async function run(check) {
   // The other isn't the one being checked, but whoever compares the two wants to know.
   if (two) for (const w of two.wrong) lines.push(`(the other program: ${w})`)
   const failed = word === 'FAILS'
-  if (failed) { keep = true; if (!differs) lines.push(`see ${one.dir}/`) }
-  else for (const p of [one, two]) if (p) fs.rmSync(p.dir, { recursive: true, force: true })
-  return { failed, text: [`${word.padEnd(6)} ${check.name}`, ...lines.map((l) => `       ${l}`)].join('\n') }
+  if (!failed) for (const p of [one, two]) if (p) fs.rmSync(p.dir, { recursive: true, force: true })
+  // Where to look isn't said here: a second try takes the same folder.
+  const see = differs ? '' : `\n       see ${one.dir}/`
+  const text = [`${word.padEnd(6)} ${check.name}`, ...lines.map((l) => `       ${l}`)].join('\n')
+  return { failed, unlucky: one.unlucky && !differs, see, text }
 }
 
 server.listen(0, '127.0.0.1', async () => {
@@ -559,12 +568,13 @@ server.listen(0, '127.0.0.1', async () => {
       while (next < which.length) {
         const i = which[next++]
         done[i] = await run(list[i])
-        for (let t = 1; done[i].failed && t < tries; t++) {
+        // A page that crashed, or says something else than it should, did so whatever comes of another try.
+        for (let t = 1; done[i].failed && done[i].unlucky && t < tries; t++) {
           const first = done[i]
           done[i] = await run(list[i])
           done[i].text += `\n       the first try: ${first.text}`
         }
-        if (done[i].failed) failed++
+        if (done[i].failed) { failed++; keep = true; done[i].text += done[i].see }
         while (done[told]) console.log(done[told++].text)
       }
     }))
