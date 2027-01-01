@@ -33,7 +33,8 @@ const pages = path.join(here, 'checks')
 //           never: what the page must not have said
 // timed     it is about time: it runs by itself when the others are done, a second time if it fails, and pictures
 //           aren't compared on the way
-// rate      a number that the probe prints: with --against it is at least half of the other program's
+// rate      `of` has a number in brackets that the probe prints: with --against it is at least `share` of the other
+//           program's
 // picture   whether --against compares the last picture
 // known     why it is all right for now that what is expected doesn't come: it is told, and doesn't fail
 const checks = [
@@ -185,17 +186,6 @@ const checks = [
     },
   },
   {
-    // Numbers are the page's own: how many times a second something ran, or true when that is as it should be.
-    name: 'timers', page: 'timers.html', picture: false,
-    steps: ['until:messages: ', 'title', 'click:60,40'],
-    expect: { saw: { nested: true, first: true, promised: true, interval: true, message: true },
-      rate: / title "messages: (\d+)"/ },
-  },
-  {
-    name: 'idle', page: 'idle.html', picture: false, steps: [],
-    expect: { saw: { loop: true, frames: true, hundred: true, timeout: true } },
-  },
-  {
     name: 'network', page: 'network.html', picture: false,
     steps: ['until:sent=c1=v1', 'reload'],
     expect: { saw: {
@@ -283,6 +273,39 @@ const checks = [
       { of: / paste: n=10 .* p50 ([\d.]+)/, most: (cost) => 60 + 2 * cost },
       { of: / back: n=10 .* p50 ([\d.]+)/, most: (cost) => 60 + 2 * cost },
     ] },
+  },
+  {
+    // Numbers are the page's own: how many times a second something ran, or true when that is as it should be.
+    name: 'timers', page: 'timers.html', picture: false, timed: true,
+    steps: ['until:messages: ', 'title', 'click:60,40'],
+    expect: { saw: { nested: true, first: true, promised: true, interval: true, message: true },
+      rate: { of: / title "messages: (\d+)"/, share: 1 / 2 } },
+  },
+  {
+    name: 'idle', page: 'idle.html', picture: false, timed: true, steps: [],
+    expect: { saw: { loop: true, frames: true, hundred: true, timeout: true } },
+  },
+  {
+    // What waits for idle time goes on between the frames, not once in a while.
+    name: 'queue-frames', page: 'queue.html?frames', picture: false, timed: true,
+    steps: ['until:callbacks: ', 'title', 'click:60,40'],
+    expect: { saw: { queue: true }, rate: { of: / title "callbacks: (\d+)"/, share: 2 / 3 } },
+  },
+  {
+    name: 'queue-interval', page: 'queue.html?interval', picture: false, timed: true,
+    steps: ['until:callbacks: ', 'title', 'click:60,40'],
+    expect: { saw: { queue: true }, rate: { of: / title "callbacks: (\d+)"/, share: 2 / 3 } },
+  },
+  // What takes all the idle time there is takes none of what moves: 50 pictures a second.
+  {
+    name: 'idle-style', page: 'idle-motion.html', picture: false, args: ['--early'], timed: true,
+    steps: ['until:from=here on', 'cpu:5000'],
+    expect: { saw: { from: 'here on', idle: true }, limits: [{ of: / in 5000 ms, (\d+) pictures/, least: 250 }] },
+  },
+  {
+    name: 'idle-script', page: 'idle-motion.html?script', picture: false, args: ['--early'], timed: true,
+    steps: ['until:from=here on', 'cpu:5000'],
+    expect: { saw: { from: 'here on', idle: true }, limits: [{ of: / in 5000 ms, (\d+) pictures/, least: 250 }] },
   },
   {
     name: 'kill', page: 'wheel.html', picture: false,
@@ -414,7 +437,7 @@ async function play(check, bin, side) {
   fs.rmSync(path.join(dir, 'tmp'), { recursive: true, force: true })
   fs.writeFileSync(path.join(dir, 'said.txt'), said + faults)
   const picture = shot && fs.existsSync(shot) ? readPng(shot) : null
-  const rate = Number(check.expect.rate?.exec(said)?.[1] ?? 0)
+  const rate = Number(check.expect.rate?.of.exec(said)?.[1] ?? 0)
   return { dir, picture, rate, wrong: judge(check, { said, faults, overdue, code, picture }) }
 }
 
@@ -513,9 +536,9 @@ async function run(check) {
     word = 'FAILS'
     lines.push(differs, `  ${one.dir}/picture.png`, `  ${two.dir}/picture.png`)
   }
-  if (two && one.rate < two.rate / 2) {
+  if (two && one.rate < two.rate * (check.expect.rate?.share ?? 0)) {
     word = 'FAILS'
-    lines.push(`${one.rate} a second, less than half of the other program's ${two.rate}`)
+    lines.push(`${one.rate} a second are too few beside the other program's ${two.rate}`)
   }
   // The other isn't the one being checked, but whoever compares the two wants to know.
   if (two) for (const w of two.wrong) lines.push(`(the other program: ${w})`)

@@ -119,14 +119,15 @@
 +}
 --- a/engine/web/lood_pace_tests.blood
 +++ b/engine/web/lood_pace_tests.blood
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,204 @@
 +/// With `paced` idle callbacks and timers that set timers leave the page time to rest. Times are counted from below
-+/// only: a busy machine makes everything later, never sooner.
++/// only, or in idle periods: a busy machine makes everything later, never sooner.
 +namespace web
 +
++/// A page with a frame of its own site, which it knows as `frames[0]`.
 +priv fn at_rest(paced: bool) -> Page fails { std.sys.IoError } {
-+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false, paced })
-+    let _ = p.set_content("<!doctype html><body>ok", "https://example.test/")
++    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: true, paced })
++    let _ = p.set_content("<!doctype html><body><iframe srcdoc='<p>ok'></iframe>", "https://example.test/")
 +    p.wait(.Load, 5000) catch { LoadError { .. } => {} }
 +    p.host.deadline = deadline_in(30_000)
 +    p
@@ -149,11 +150,11 @@
 +
 +priv const TIMES: str = "const at=[],f=()=>{at.push(performance.now())"
 +
-+/// How many timers from the sixth on, which is the first at level 5, came sooner than four milliseconds after the one
++/// How many timers from the seventh on, which is the first at level 6, came sooner than four milliseconds after the one
 +/// before. A clock that is rounded may show a little less than four.
-+priv const SOONER: str = "at.filter((x,i)=>i>4&&x-at[i-1]<3.8).length"
++priv const SOONER: str = "at.filter((x,i)=>i>5&&x-at[i-1]<3.8).length"
 +
-+test "paced: a timer set five timers deep waits four milliseconds" {
++test "paced: a timer more than five timers deep waits four milliseconds" {
 +    let p = at_rest(true)?
 +    defer p.close()
 +    p.execute("$TIMES;if(at.length<20)setTimeout(f,0)};setTimeout(f,0)")?
@@ -175,6 +176,14 @@
 +        at.length = 0;
 +        (async () => { while (at.length < 20) { await new Promise(r => setTimeout(r)); at.push(performance.now()) } })()
 +        """)?
++    assert pump_until(mut p, "at.length==20")?
++    assert p.evaluate(SOONER)? == "0"
++}
++
++test "paced: a chain of timers that goes back and forth between two frames is one chain" {
++    let p = at_rest(true)?
++    defer p.close()
++    p.execute("$TIMES;if(at.length<20)(at.length%2?frames[0]:window).setTimeout(f,0)};setTimeout(f,0)")?
 +    assert pump_until(mut p, "at.length==20")?
 +    assert p.evaluate(SOONER)? == "0"
 +}
@@ -233,6 +242,38 @@
 +    assert p.evaluate("ran.filter(x=>typeof x=='string').join()")? == "\"n0,n1,n2\""
 +}
 +
++test "paced: a timer that comes due does not end an idle period" {
++    let p = at_rest(true)?
++    defer p.close()
++    // Each takes most of the time between two runs of the interval, so at most two fit in there.
++    p.execute("""
++        let ran = 0
++        const h = setInterval(() => {}, 2)
++        const work = () => { const until = performance.now() + 3; while (performance.now() < until); ran++ }
++        for (let i = 0; i < 40; i++) requestIdleCallback(work)
++        """)?
++    let before = p.host.scheduler.period
++    assert pump_until(mut p, "ran==40")?
++    assert p.host.scheduler.period - before < 15
++}
++
++test "paced: an idle callback that waits while its page is parked keeps its timeout" {
++    let p = at_rest(true)?
++    defer p.close()
++    p.execute("""
++        const came = []
++        for (const w of [window, frames[0]]) {
++            w.requestIdleCallback(d => came.push(!d.didTimeout && d.timeRemaining() > 0), { timeout: 2000 })
++        }
++        """)?
++    assert p.park_history("one", "https://example.test/two")
++    // Away for longer than they would have waited.
++    pump_for(mut p, 2100)
++    assert p.restore_history("two", false)
++    assert pump_until(mut p, "came.length==2")?
++    assert p.evaluate("came.join()")? == "\"true,true\""
++}
++
 +test "paced: an idle callback whose timeout has passed does not wait for a period" {
 +    let p = at_rest(true)?
 +    defer p.close()
@@ -249,19 +290,39 @@
 +    assert p.evaluate("came[0]&&came[1]==0&&came[2]>=9")? == "true"
 +}
 +
++test "paced: idle callbacks leave off for the next picture, and their time is told apart" {
++    let p = at_rest(true)?
++    defer p.close()
++    p.execute("""
++        let left = -1
++        const work = () => { const until = performance.now() + 5; while (performance.now() < until); }
++        setTimeout(work, 0)
++        """)?
++    pump_for(mut p, 60)
++    assert p.host.tools.idled == 0
++    p.host.tools.picture_due = deadline_in(20)
++    p.execute("requestIdleCallback(d => { left = d.timeRemaining(); work() })")?
++    assert pump_until(mut p, "left>=0")?
++    assert p.evaluate("left<=20")? == "true"
++    assert p.host.tools.idled >= 4_500_000
++}
++
 +test "paced: off, nothing waits" {
 +    let p = at_rest(false)?
 +    defer p.close()
 +    p.execute("$TIMES;if(at.length<300)setTimeout(f,0)};setTimeout(f,0)")?
 +    assert pump_until(mut p, "at.length==300")?
-+    assert p.evaluate("at[299]-at[0]<1200")? == "true"
++    p.execute("at.length=0;const h=setInterval(f,0)")?
++    assert pump_until(mut p, "at.length>=20")?
++    assert p.host.scheduler.alarms.any({ a => a.interval == 1_000_000 })
 +    p.execute("""
++        clearInterval(h)
 +        at.length = 0
 +        const g = () => { at.push(performance.now()); if (at.length < 100) requestIdleCallback(g) }
 +        requestIdleCallback(g)
 +        """)?
 +    assert pump_until(mut p, "at.length==100")?
-+    assert p.evaluate("at[99]-at[0]<4950")? == "true"
++    assert p.host.scheduler.period == 0
 +}
 --- a/engine/web/lood_parked_copies_tests.blood
 +++ b/engine/web/lood_parked_copies_tests.blood

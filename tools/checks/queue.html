@@ -1,0 +1,30 @@
+<!doctype html><script src="report.js"></script>
+<h1>A queue of idle callbacks beside something that goes on</h1>
+<script>
+// ?frames   beside an animation, each callback works for 2 ms
+// ?interval beside an interval of 2 ms, each works for 1 ms
+const drawing = location.search === '?frames'
+let on = true
+const draw = () => { if (on) requestAnimationFrame(draw) }
+const work = (ms) => { const until = performance.now() + ms; while (performance.now() < until); }
+const queue = () => new Promise((done) => {
+  let left = 60
+  const from = performance.now()
+  for (let i = 0; i < 60; i++) {
+    requestIdleCallback(() => { work(drawing ? 2 : 1); if (!--left) done(performance.now() - from) })
+  }
+})
+onload = async () => {
+  if (drawing) draw(); else setInterval(() => {}, 2)
+  // Other programs make it slower, never quicker: the best of five is the one that tells.
+  let least = Infinity
+  for (let i = 0; i < 5; i++) {
+    await new Promise((r) => setTimeout(r, 100))
+    least = Math.min(least, await queue())
+  }
+  on = false
+  // The probe says it for the comparison of two programs.
+  document.title = `callbacks: ${Math.round(60000 / least)}`
+  document.body.onclick = () => saw('queue', least < (drawing ? 300 : 250) || Math.round(least))
+}
+</script>

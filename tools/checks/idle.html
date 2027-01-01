@@ -33,12 +33,16 @@ onload = async () => {
   }
   saw('frames', most >= 50 || Math.round(most))
 
-  const ran = [], from = performance.now()
-  await new Promise((done) => {
-    for (let i = 0; i < 100; i++) requestIdleCallback(() => { if (ran.push(i) === 100) done() })
-  })
-  const took = performance.now() - from
-  saw('hundred', ran.every((x, i) => x === i) && took < 300 || `${Math.round(took)} ms: ${ran}`)
+  let least = Infinity, ordered = true
+  for (let i = 0; i < 3 && least >= 300; i++) {
+    const ran = [], from = performance.now()
+    await new Promise((done) => {
+      for (let i = 0; i < 100; i++) requestIdleCallback(() => { if (ran.push(i) === 100) done() })
+    })
+    least = Math.min(least, performance.now() - from)
+    ordered &&= ran.every((x, i) => x === i)
+  }
+  saw('hundred', ordered && least < 300 || `${ordered ? 'in order' : 'mixed up'}, ${Math.round(least)} ms`)
 
   // This interval is due again whenever it ends, so there is no idle time at all.
   const busy = setInterval(() => work(8), 1)

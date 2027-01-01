@@ -319,7 +319,7 @@
      std.mem.swap(mut a.backlog, mut b.backlog)
 --- a/engine/web/inspect.blood
 +++ b/engine/web/inspect.blood
-@@ -150,6 +150,24 @@
+@@ -150,6 +150,28 @@
      /// The controller waits, not the engine (`Page.pump_ready`), and until when it may.
      priv outside: bool = false
      priv wake: u64 = 0
@@ -335,6 +335,10 @@
 +    pub ended: u32 = 0
 +    /// How long scripts stood still so far, for someone to answer.
 +    pub stood: u64 = 0
++    /// How long idle callbacks have run so far, in time that nobody else wanted.
++    pub idled: u64 = 0
++    /// When the client makes its next picture of what moves or has changed: idle callbacks leave off by then. 0 for never.
++    pub picture_due: u64 = 0
 +    /// The select whose menu is wanted, and its document.
 +    pub picker: base.NodeId = base.NO_NODE
 +    pub picker_doc: u32 = 0
@@ -344,7 +348,7 @@
      /// Out to the front process, from inside a dialog.
      pub out: Option<ToolSink> = .None
  }
-@@ -243,7 +261,8 @@
+@@ -243,7 +265,8 @@
          p.host.enter(back)
          return .None
      }
@@ -354,7 +358,7 @@
      // Nothing outside of the heap holds bare values now.
      p.runtimes[0].tidy()
      p.runtimes[0].no_gc += 1
-@@ -267,6 +286,11 @@
+@@ -267,6 +290,11 @@
      p.runtimes[h.ix].tidy()
      p.runtimes[h.ix].realm = 0
      tools_jobs(mut p.runtimes[h.ix])
@@ -366,7 +370,7 @@
      after_task(mut p.runtimes[h.ix])
      p.runtimes[h.ix].safepoint()
      return_peers(mut p, h.realm)
-@@ -278,11 +302,11 @@
+@@ -278,11 +306,11 @@
  
  /// Where a script asked the document `doc` to go, and forget it. A `<meta>` refresh waits its time.
  pub fn Page.take_refresh(mut p: Page, doc: u32) -> Option<(f64, str, NavigationSource)> {
@@ -383,7 +387,7 @@
      r
  }
  
-@@ -290,6 +314,8 @@
+@@ -290,6 +318,8 @@
  /// an attachment or failed request must not destroy the previous document.
  pub fn Page.commit_frame(mut p: Page, doc: u32, id: net.ReqId, referrer: str, move head: net.Head, start_ns: u64) -> u32 {
      if doc == 0 || doc >= p.host.documents() { return doc }
@@ -392,7 +396,7 @@
      let back = p.host.at
      let gone: Vec<u64> = []
      p.host.loads.for_each { id, l => if l.doc == doc { gone.push(id) } }
-@@ -322,6 +348,8 @@
+@@ -322,6 +352,8 @@
  /// Resolve a single link, never a path supplied by a remote client.
  priv fn zone_file(mut p: Page, name: str) -> Option<Vec<u8>> {
      if p.read_file("/usr/share/zoneinfo/$name") is .Some(data) { return .Some(data.clone()) }
@@ -401,7 +405,7 @@
      let index = p.read_file("/usr/share/zoneinfo/tzdata.zi") ?? return .None
      if index.len() > 1048576 { return .None }
      let text = std.text.from_utf8_lossy(index)
-@@ -626,7 +654,9 @@
+@@ -626,7 +658,9 @@
          let message = if a.argc == 0 { "" } else { rt.to_text(rt.arg(a, 0))? }
          let fallback = if kind != "prompt" || a.argc < 2 { "" } else { rt.to_text(rt.arg(a, 1))? }
          // A page on its way out gets no answer, as in Chrome.
@@ -661,9 +665,9 @@
      js.Value.num(handle.to_f64())
  }
  
-+/// The shortest delay in ms of a timer that is `level` deep in others: what the HTML standard has against pages that
++/// The shortest delay in ms of a timer that is `level` deep in others, more than five of them: what the HTML standard has against pages that
 +/// call themselves without a rest.
-+priv fn least_delay(level: u32) -> u32 { if level >= 5 { 4 } else { 0 } }
++priv fn least_delay(level: u32) -> u32 { if level > 5 { 4 } else { 0 } }
 +
 +/// How deep the timers are that this one sets when it runs now. Its own next run is that deep as well.
 +priv fn nest_timer(mut h: Host, handle: u32) -> u32 {

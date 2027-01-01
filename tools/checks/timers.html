@@ -1,15 +1,15 @@
 <!doctype html><script src="report.js"></script>
 <h1>Timers that set timers</h1>
 <script>
-// How often `begin` got its callback called in `ms`, and the times of the first calls. `begin` is given the callback
-// and calls it again and again until it answers false.
+// How often `begin` got its callback called in `ms`, once the first ten calls are over, which may come quicker, and the
+// times of the first calls. `begin` is given the callback and calls it again and again until it answers false.
 const count = (begin, ms) => new Promise((done) => {
   const from = performance.now(), at = []
   begin(() => {
     const now = performance.now()
     at.push(now)
-    if (now - from < ms) return true
-    done({ rate: at.length / (now - from) * 1000, at: [from, ...at.slice(0, 4)] })
+    if (at.length < 11 || now - from < ms) return true
+    done({ rate: (at.length - 10) / (now - at[9]) * 1000, at: [from, ...at.slice(0, 4)] })
     return false
   })
 })

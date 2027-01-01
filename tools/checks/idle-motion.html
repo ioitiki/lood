@@ -1,0 +1,32 @@
+<!doctype html><script src="report.js"></script>
+<style>
+  #box { width: 40px; height: 40px; background: #3050c0 }
+  .slides { animation: slide 1s linear infinite alternate }
+  @keyframes slide { to { transform: translateX(600px) } }
+</style>
+<div id="box"></div>
+<script>
+// Something moves, by a style or with `?script` by a script, beside an idle loop that takes all the time it is given.
+let on = true
+if (location.search === '?script') {
+  requestAnimationFrame(function step(now) {
+    box.style.transform = `translateX(${now / 2 % 600}px)`
+    if (on) requestAnimationFrame(step)
+  })
+} else box.className = 'slides'
+const from = performance.now(), idle = [0, 0, 0, 0, 0, 0]
+requestIdleCallback(function loop(left) {
+  const began = performance.now()
+  while (left.timeRemaining() > 0);
+  const now = performance.now(), second = Math.floor((now - from) / 1000)
+  if (second < idle.length) idle[second] += now - began
+  if (on) requestIdleCallback(loop)
+})
+setTimeout(() => saw('from', 'here on'), 1000)
+// It gets its turns as well, in every second.
+setTimeout(() => {
+  on = false
+  box.className = ''
+  saw('idle', idle.every((ms) => ms >= 30) || idle.map(Math.round))
+}, 6500)
+</script>

@@ -633,6 +633,9 @@ fn turns(mut t: Tab, mut p: web.Page, fd: std.os.Fd, glass: std.sync.Mutex<Glass
         }
         let pumped = std.perf.now_ns()
         let stood = p.host.tools.stood
+        let idled = p.host.tools.idled
+        // Idle callbacks leave off in time for the next picture.
+        p.host.tools.picture_due = if !t.visible { 0 } else if t.moved { t.due(p, now) } else { std.num.min(t.reel, t.begins) }
         let wake = pump(mut t, mut p, glass, nudges)
         let more = wake == 0 && std.perf.now_ns() < lent
         while wake == 0 && std.perf.now_ns() < lent { settle(mut t, mut p, fd); wake = pump(mut t, mut p, glass, nudges) }
@@ -640,7 +643,8 @@ fn turns(mut t: Tab, mut p: web.Page, fd: std.os.Fd, glass: std.sync.Mutex<Glass
         // Waiting for someone's answer is no work.
         let worked = (std.perf.now_ns() - pumped).saturating_sub(p.host.tools.stood - stood)
         t.pump_ns += worked
-        t.busy += worked
+        // Nor do idle callbacks strain the page: they only have what is left over.
+        t.busy += worked.saturating_sub(p.host.tools.idled - idled)
         t.turned = pumped + worked
         t.pace(mut p, t.turned)
         if wake == 0 || more { t.moved = true; continue }
