@@ -24,7 +24,8 @@ const pages = path.join(here, 'checks')
 // name      what it is called on the command line and in the answer
 // page      a file in tools/checks/, with a query if it wants one
 // args      options for tools/page-probe.mjs
-// steps     its steps. They wait for what the page says (`until:`) and never for a time.
+// host      the name of this machine the page is opened with, instead of 127.0.0.1
+// steps     its steps, PORT being where this listens. They wait for what the page says (`until:`) and never for a time.
 // expect    saw: everything the page has in its title at the end, see tools/checks/report.js
 //           said: what the probe must have printed, in this order
 //           colours: what the picture has at x,y. A photo's format may be off by a little.
@@ -37,6 +38,10 @@ const pages = path.join(here, 'checks')
 //           program's
 // picture   whether --against compares the last picture
 // known     why it is all right for now that what is expected doesn't come: it is told, and doesn't fail
+const asked = (name, site, cookies, from) =>
+  new RegExp(` done "[^"]*" "${name}=${site}, ${cookies}, ${from.replaceAll('.', '\\.')}"`)
+// The page may ask for four tabs in a second.
+const askedBy = (name, press) => ['wait:260', press, 'follow', `until:${name}=`, 'back', 'until:page=ready']
 const checks = [
   {
     name: 'fields', page: 'fields.html', picture: true,
@@ -80,7 +85,7 @@ const checks = [
       'until:address=/pushed?n=7', 'back',
       'until:state=null', 'forward', 'until:state={"n":7}', 'click:40,80'],
     expect: { saw: { address: '/pushed?n=7', hash: 'none at 0', page: 'ready', state: '{"n":7}' },
-      said: [/ open \{"url":"http:[^"]*\/history-next.html"\}/] },
+      said: [/ open \{"url":"http:[^"]*\/history-next.html",/] },
   },
   {
     // What the server heard of where we come from, and what the page that came knows of it.
@@ -89,6 +94,39 @@ const checks = [
       redirect: '/referrer.html /referrer.html', silent: 'none none', noreferrer: 'none none', twice: '/ /',
       refresh: 'none none', frame1: 'none none', frame2: '/ /', icon: 'none',
     } },
+  },
+  {
+    // The same for a tab that a page asked for, and which cookies come along.
+    name: 'asked', page: 'asked.html', host: 'a.localhost', picture: false,
+    steps: ['go:http://b.localhost:PORT/asked?name=first', 'until:first=',
+      'go:http://x.a.localhost:PORT/asked?name=second', 'until:second=',
+      'go:http://a.localhost:PORT/asked.html', 'until:page=ready',
+      ...askedBy('other', 'click:40,30'), ...askedBy('near', 'click:40,60'), ...askedBy('own', 'click:40,90'),
+      ...askedBy('script', 'click:40,120'), ...askedBy('later', 'click:40,150'),
+      ...askedBy('middle', 'click:40,180:1'), ...askedBy('ctrl', 'click:40,210:0:2'),
+      ...askedBy('silent', 'click:40,240'), ...askedBy('open', 'click:40,270'), ...askedBy('hop', 'click:40,300'),
+      ...askedBy('form', 'click:40,330'), ...askedBy('frame', 'click:340,30'), ...askedBy('box', 'click:340,90'),
+      'wait:260', 'click:40,30', 'follow', 'until:other=', 'reload', 'until:other=none',
+      'go:http://b.localhost:PORT/asked?name=typed', 'until:typed='],
+    expect: { said: [
+      asked('first', 'none', 'none', 'nowhere'),
+      asked('second', 'none', 'none', 'nowhere'),
+      asked('other', 'cross-site', 'lax', 'http://a.localhost/'),
+      asked('near', 'same-site', 'lax strict', 'http://a.localhost/'),
+      asked('own', 'same-origin', 'lax strict', 'http://a.localhost/asked.html'),
+      asked('script', 'cross-site', 'lax', 'http://a.localhost/'),
+      asked('later', 'cross-site', 'lax', 'http://a.localhost/'),
+      asked('middle', 'cross-site', 'lax', 'http://a.localhost/'),
+      asked('ctrl', 'cross-site', 'lax', 'http://a.localhost/'),
+      asked('silent', 'cross-site', 'lax', 'nowhere'),
+      asked('open', 'cross-site', 'lax', 'http://a.localhost/asked.html'),
+      asked('hop', 'cross-site', 'lax', 'nowhere'),
+      asked('form', 'cross-site', 'lax', 'http://a.localhost/'),
+      asked('frame', 'cross-site', 'lax', 'http://b.localhost/'),
+      asked('box', 'cross-site', 'lax', 'nowhere'),
+      asked('other', 'none', 'lax strict', 'nowhere'),
+      asked('typed', 'none', 'lax strict', 'nowhere'),
+    ] },
   },
   {
     name: 'find', page: 'find.html', picture: true,
@@ -370,6 +408,17 @@ const server = http.createServer(async (req, res) => {
     return res.end()
   }
   const referrer = req.headers.referer ?? ''
+  if (url.pathname.startsWith('/asked')) {
+    res.setHeader('Set-Cookie', ['strict=1; SameSite=Strict', 'lax=1; SameSite=Lax'])
+  }
+  if (url.pathname === '/asked') {
+    const cookies = (req.headers.cookie ?? '').split('; ').map((c) => c.split('=')[0]).sort().join(' ')
+    const was = [req.headers['sec-fetch-site'], cookies || 'none', referrer.replace(/:\d+/, '') || 'nowhere'].join(', ')
+    return answer(200, types.html, `<!doctype html><link rel="icon" href="data:,"><script src="/report.js"></script>
+      <p>${was}</p><script>
+      const knows = document.referrer === ${JSON.stringify(referrer)} ? '' : ', but knows ' + document.referrer
+      saw(new URLSearchParams(location.search).get('name'), ${JSON.stringify(was)} + knows)</script>`)
+  }
   if (url.pathname === '/icon') {
     const asker = icons.get(url.search)
     icons.set(url.search, referrer)
@@ -417,11 +466,12 @@ async function play(check, bin, side) {
   fs.mkdirSync(tmp)
   const { saw } = check.expect
   const shot = wantsPicture(check) ? path.join(dir, 'picture.png') : ''
-  const steps = [...check.steps]
+  const { port } = server.address()
+  const steps = check.steps.map((s) => s.replace('PORT', port))
   if (saw) steps.push(`until:${titleOf(saw)}`)
   if (saw || shot) steps.push('settle', 'title')
   if (shot) steps.push('shot:picture.png')
-  const url = `http://127.0.0.1:${server.address().port}/${check.page}`
+  const url = `http://${check.host ?? '127.0.0.1'}:${port}/${check.page}`
   const options = ['--bin', bin, '--out', dir, '--timeout', '10000', ...(check.args ?? [])]
   const probe = spawn(process.execPath, [path.join(here, 'page-probe.mjs'), ...options, url, ...steps], {
     // A cache of its own: nothing is there yet, and nothing of what the user has is touched.

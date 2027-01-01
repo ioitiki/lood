@@ -17,8 +17,9 @@
 //                    showed another place
 //   pictures:TEXT    count the pictures until the title has TEXT in it; prints the rate
 //   count:MS         count the pictures of that time; prints the rate
-//   move:X,Y  click:X,Y[:BUTTON]  hold:X,Y  release  drag:X,Y,X2,Y2  type:TEXT  key:NAME  paste:TEXT  copy
+//   move:X,Y  click:X,Y[:BUTTON[:MODS]]  hold:X,Y  release  drag:X,Y,X2,Y2  type:TEXT  key:NAME  paste:TEXT  copy
 //   go:URL back forward reload stop
+//   follow           go where the page wanted a new tab, and say who asked, as the window does in the new tab
 //   size:WxH[@S]  dark:0|1  visible:0|1  find:TEXT  scroll:Y
 //   answer:yes|no|hush|=TEXT   answer the question of alert, confirm or prompt (with --asks)
 //   pick:N           choose row N of the menu of a select, -1 for none
@@ -60,7 +61,7 @@ for (let i = 2; i < process.argv.length; i++) {
   else rest.push(a)
 }
 const url = rest.shift()
-if (!url) { console.error(fs.readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 36).join('\n')); process.exit(2) }
+if (!url) { console.error(fs.readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 37).join('\n')); process.exit(2) }
 
 const t0 = performance.now()
 const ms = (n) => n.toFixed(1)
@@ -77,10 +78,10 @@ const sock = path.join(dir, 's')
 let conn = null, child = null, gone = false, exit = null
 let state = {}, notes = [], pic = null, pics = 0, bytes = 0, lastPic = 0, icon = null, thumb = null
 let onPicture = []
-let question = 0, list = 0
+let question = 0, list = 0, followed = 0
 let auto = true // answer `shown` at once
 
-const blank = { op: '', url: '', text: '', key: '', code: '', vk: 0, buttons: 0, mods: 0, seq: 0, button: 0, count: 0, x: 0, y: 0, dx: 0, dy: 0, w: 0, h: 0, scale: 1, value: 0, at: 0, on: false, hush: false }
+const blank = { op: '', url: '', from: '', site: '', policy: '', text: '', key: '', code: '', vk: 0, buttons: 0, mods: 0, seq: 0, button: 0, count: 0, x: 0, y: 0, dx: 0, dy: 0, w: 0, h: 0, scale: 1, value: 0, at: 0, on: false, hush: false }
 function send(cmd) {
   const body = Buffer.from(JSON.stringify({ ...blank, ...cmd }))
   const head = Buffer.alloc(5)
@@ -336,14 +337,14 @@ async function step(s) {
     }
     case 'move': [pointer.x, pointer.y] = arg.split(',').map(Number); send({ op: 'move', ...pointer }); await sleep(120); break
     case 'click': {
-      const [xy, b = '0'] = arg.split(':')
+      const [xy, b = '0', mods = '0'] = arg.split(':')
       ;[pointer.x, pointer.y] = xy.split(',').map(Number)
       const mask = [1, 4, 2][+b]
       send({ op: 'move', ...pointer })
       const began = performance.now()
-      send({ op: 'down', ...pointer, button: +b, buttons: mask, count: 1 })
+      send({ op: 'down', ...pointer, button: +b, buttons: mask, count: 1, mods: +mods })
       await sleep(30)
-      send({ op: 'up', ...pointer, button: +b, buttons: 0, count: 1 })
+      send({ op: 'up', ...pointer, button: +b, buttons: 0, count: 1, mods: +mods })
       await sleep(80)
       if (!opt.quiet) say(`clicked at ${pointer.x},${pointer.y} (${ms(performance.now() - began)} ms)`)
       break
@@ -374,6 +375,15 @@ async function step(s) {
     case 'paste': send({ op: 'paste', text: arg }); await sleep(150); break
     case 'copy': case 'cut': send({ op }); await until('copied', () => notes.slice(from).some((n) => n.op === 'copied'), 2000); break
     case 'go': send({ op: 'go', url: arg }); await sleep(30); break
+    case 'follow': {
+      const next = () => notes.findIndex((n, i) => i >= followed && n.op === 'open')
+      if (!await until('a new tab', () => next() >= 0, 5000)) break
+      const { url, from, site, policy } = notes[next()]
+      followed = notes.length
+      send({ op: 'go', url, from, site, policy })
+      await sleep(30)
+      break
+    }
     case 'stop': send({ op }); await sleep(200); say(`stop: ${state.loading ? 'still loading' : 'not loading'} ${state.url}`); break
     case 'back': case 'forward': case 'reload': {
       const began = performance.now(), was = pics
