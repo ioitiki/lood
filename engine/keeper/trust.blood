@@ -1,6 +1,6 @@
 /// What a page may say about itself. A page program may be in bad hands, so what can be checked is checked: which
-/// documents it has is known here, since they came through here. What can't be backed counts as foreign, it doesn't fail.
-/// This is no wall between sites that share a program. It keeps mistakes and simple attacks small.
+/// documents it has is known here, since they came through here. What can't be backed counts as foreign, it doesn't
+/// fail. This is no wall between sites that share a program. It keeps mistakes and simple attacks small.
 namespace keeper
 
 /// The sites of what was delivered over one connection, the last ones of each kind.
@@ -21,7 +21,8 @@ fn hex(bytes: [u8]) -> str {
 }
 
 /// Proof that a document of this site was delivered, for the page to show when it finds another `lood-net` here than
-/// before. Without it a page would be a stranger to its own site after a crash. Only who can read the profile can make one.
+/// before. Without it a page would be a stranger to its own site after a crash. Only who can read the profile can make
+/// one.
 fn ticket(key: [u8], kind: str, site: str) -> str {
     let seal = std.crypto.hmac_sha256(key, std.bytes.of_str("$kind $site"))
     "$kind ${hex(seal)} $site"

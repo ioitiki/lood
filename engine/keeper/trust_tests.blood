@@ -15,7 +15,8 @@ test "a ticket is good for its site and its kind, and only from here" {
 test "what a page shows of an earlier lood-net is believed when it is ours" {
     let t = Trust {}
     let good = ticket(KEY, "d", "https://a.test")
-    t.recall(KEY, link.Hello { documents: [good.clone(), ticket([7u8], "d", "https://b.test")], frames: [ticket(KEY, "f", "https://c.test"), good] })
+    t.recall(KEY, link.Hello { documents: [good.clone(), ticket([7u8], "d", "https://b.test")],
+        frames: [ticket(KEY, "f", "https://c.test"), good] })
     assert t.documents == ["https://a.test"]
     assert t.frames == ["https://c.test"]
 }
@@ -39,7 +40,8 @@ test "a request under a page that is there stays as it is" {
     let r = net.Request { url: "https://b.test/", dest: .Image, referrer: "https://a.test/p" }
     t.judge(mut r)
     assert r.top == "" && r.above.is_empty()
-    let f = net.Request { url: "https://b.test/", dest: .Xhr, referrer: "https://frame.test/", top: "https://a.test/p", above: ["https://m.test/"] }
+    let f = net.Request { url: "https://b.test/", dest: .Xhr, referrer: "https://frame.test/", top: "https://a.test/p",
+        above: ["https://m.test/"] }
     t.judge(mut f)
     assert f.top == "https://a.test/p" && f.above == ["https://m.test/"]
 }
@@ -66,9 +68,12 @@ test "a script sees cookies only where the page is" {
     let _ = t.delivered(KEY, .Document, "https://a.test/")
     let _ = t.delivered(KEY, .Frame, "https://f.test/")
     assert t.judge_cookie("https://bank.test/", "https://bank.test/", []) is .None
-    assert t.judge_cookie("https://a.test/x", "https://a.test/x", []) is .Some((top, above)) && top == "https://a.test/x" && above.is_empty()
-    assert t.judge_cookie("https://f.test/", "https://a.test/", []) is .Some((top, above)) && top == "https://a.test/" && above.is_empty()
-    assert t.judge_cookie("https://f.test/", "https://f.test/", []) is .Some((top, above)) && top == NOWHERE && above == [NOWHERE]
+    assert t.judge_cookie("https://a.test/x", "https://a.test/x", []) is .Some((top, above))
+        && top == "https://a.test/x" && above.is_empty()
+    assert t.judge_cookie("https://f.test/", "https://a.test/", []) is .Some((top, above)) && top == "https://a.test/"
+        && above.is_empty()
+    assert t.judge_cookie("https://f.test/", "https://f.test/", []) is .Some((top, above)) && top == NOWHERE
+        && above == [NOWHERE]
     assert t.judge_origin("https://a.test") == "https://a.test"
     assert t.judge_origin("https://bank.test") == "null"
 }

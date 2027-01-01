@@ -54,7 +54,9 @@ fn Line.discard(move l: Line) needs { std.os.Libc } {
 fn widen(raw: i32) needs { std.os.Libc } {
     if !(std.os.target() is .MacOs) { return }
     // SOL_SOCKET with SO_SNDBUF and SO_RCVBUF, in Apple's numbers.
-    for name in [0x1001i32, 0x1002] { let _ = try std.os.Libc.setsockopt(raw, 0xffff, name, std.os.SockOpt { value: 524_288 }, 4) }
+    for name in [0x1001i32, 0x1002] {
+        let _ = try std.os.Libc.setsockopt(raw, 0xffff, name, std.os.SockOpt { value: 524_288 }, 4)
+    }
 }
 
 /// Read what is there, but no more than a turn. 0 is the end, -1 is nothing yet.

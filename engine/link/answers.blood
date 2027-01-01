@@ -19,7 +19,8 @@ priv struct SayHead {
 }
 
 @derive(std.Json)
-priv struct SayFailed { kind: net.ErrorKind = .Connect, message: str = "", cookies: bool = false, blocked_url: str = "" }
+priv struct SayFailed { kind: net.ErrorKind = .Connect, message: str = "", cookies: bool = false,
+    blocked_url: str = "" }
 
 @derive(std.Json)
 priv struct SaySocket { protocol: str = "", code: u16 = 0, reason: str = "", clean: bool = false }
@@ -42,12 +43,17 @@ pub fn put_event(mut p: Pipe, e: net.Event, id: u64, ticket: str) {
         .Head { head, .. } => {
             let headers: Vec<net.Header> = []
             for h in head.headers {
-                if std.text.eq_ignore_ascii_case(h.name, "set-cookie") || std.text.eq_ignore_ascii_case(h.name, "set-cookie2") { continue }
+                if std.text.eq_ignore_ascii_case(h.name, "set-cookie")
+                    || std.text.eq_ignore_ascii_case(h.name, "set-cookie2") {
+                    continue
+                }
                 headers.push(net.Header { name: h.name.clone(), value: h.value.clone() })
             }
             say(mut p, .Head, id, std.json.encode(SayHead {
-                status: head.status, status_text: head.status_text.clone(), url: head.url.clone(), redirected: head.redirected, headers: move headers
-                protocol: head.protocol.clone(), opaque: head.opaque, corp_blocked: head.corp_blocked, cors: head.cors, cookies: head.cookies
+                status: head.status, status_text: head.status_text.clone(), url: head.url.clone()
+                redirected: head.redirected, headers: move headers
+                protocol: head.protocol.clone(), opaque: head.opaque, corp_blocked: head.corp_blocked, cors: head.cors
+                cookies: head.cookies
                 navigation_referrer: head.navigation_referrer.clone(), ticket: base.own(ticket)
             }))
         }
@@ -65,11 +71,14 @@ pub fn put_event(mut p: Pipe, e: net.Event, id: u64, ticket: str) {
             p.put(.WsMessage, id, [if text { 1u8 } else { 0u8 }], bytes[rest..])
         }
         .Failed { kind, message, cookies, blocked_url, .. } =>
-            say(mut p, .Failed, id, std.json.encode(SayFailed { kind, message: message.clone(), cookies, blocked_url: blocked_url.clone() }))
+            say(mut p, .Failed, id, std.json.encode(SayFailed { kind, message: message.clone(), cookies,
+                blocked_url: blocked_url.clone() }))
         .Cookies { text, .. } => say(mut p, .Cookies, id, text)
         .UploadReady(_) => say(mut p, .UploadReady, id, "")
-        .WsOpened { protocol, .. } => say(mut p, .WsOpened, id, std.json.encode(SaySocket { protocol: protocol.clone() }))
-        .WsClosed { code, reason, clean, .. } => say(mut p, .WsClosed, id, std.json.encode(SaySocket { code, reason: reason.clone(), clean }))
+        .WsOpened { protocol, .. } => say(mut p, .WsOpened, id,
+            std.json.encode(SaySocket { protocol: protocol.clone() }))
+        .WsClosed { code, reason, clean, .. } => say(mut p, .WsClosed, id,
+            std.json.encode(SaySocket { code, reason: reason.clone(), clean }))
         _ => {}
     }
 }
@@ -93,8 +102,10 @@ pub fn event_of(kind: Kind, raw: u64, body: [u8], move before: Vec<u8>) -> Optio
         .Head => {
             let .Ok(h) = move (try std.json.decode_bytes<SayHead>(body)) else { return .None }
             .Some((.Head { id, head: net.Head {
-                status: h.status, status_text: h.status_text.clone(), url: h.url.clone(), redirected: h.redirected, headers: h.headers.clone()
-                protocol: h.protocol.clone(), opaque: h.opaque, corp_blocked: h.corp_blocked, cors: h.cors, cookies: h.cookies
+                status: h.status, status_text: h.status_text.clone(), url: h.url.clone(), redirected: h.redirected
+                headers: h.headers.clone()
+                protocol: h.protocol.clone(), opaque: h.opaque, corp_blocked: h.corp_blocked, cors: h.cors
+                cookies: h.cookies
                 navigation_referrer: h.navigation_referrer.clone()
             } }, h.ticket.clone()))
         }
@@ -102,7 +113,8 @@ pub fn event_of(kind: Kind, raw: u64, body: [u8], move before: Vec<u8>) -> Optio
         .Done => { before.push_bytes(body); .Some((.Done { id, bytes: move before }, "")) }
         .Failed => {
             let .Ok(f) = move (try std.json.decode_bytes<SayFailed>(body)) else { return .None }
-            .Some((.Failed { id, kind: f.kind, message: f.message.clone(), cookies: f.cookies, blocked_url: f.blocked_url.clone() }, ""))
+            .Some((.Failed { id, kind: f.kind, message: f.message.clone(), cookies: f.cookies,
+                blocked_url: f.blocked_url.clone() }, ""))
         }
         .Cookies => .Some((.Cookies { id, text: base.own(std.bytes.to_str(body) ?? "") }, ""))
         .UploadReady => .Some((.UploadReady(id), ""))

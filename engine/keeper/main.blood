@@ -98,7 +98,8 @@ fn ear_at(path: str) -> Option<std.os.Fd> needs { std.os.Libc, std.sys.Stdio } {
 }
 
 fn run(o: Options, sure: bool, ear: std.os.Fd) -> bool
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Signals, std.os.Libc, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process,
+          std.sys.Signals, std.os.Libc, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     // Before there are other threads, which would get the signals otherwise.
     let signals = std.sys.Signals.open([.Term, .Int, .Hup]) ?? return false
     // Whoever started it may have gone, and then a complaint that nobody reads would be the end of it.
@@ -121,10 +122,15 @@ fn run(o: Options, sure: bool, ear: std.os.Fd) -> bool
             recall_cookies(mut io.jar, was)
             cookies.start(was, cookie_lines(io.jar, io.unix), io.now)
             io.jar.watch_changes()
-            let _ = try std.sys.Poll.register_fd(mut io.poller, ear.borrow(), std.sys.Token { raw: TOKEN_EAR }, std.sys.Interest.of(.Readable))
-            if std.sys.Signals.poll_fd(signals) is .Some(fd) { let _ = try std.sys.Poll.register_fd(mut io.poller, fd, std.sys.Token { raw: TOKEN_SIGNAL }, std.sys.Interest.of(.Readable)) }
+            let _ = try std.sys.Poll.register_fd(mut io.poller, ear.borrow(), std.sys.Token { raw: TOKEN_EAR },
+                std.sys.Interest.of(.Readable))
+            if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+                let _ = try std.sys.Poll.register_fd(mut io.poller, fd, std.sys.Token { raw: TOKEN_SIGNAL },
+                    std.sys.Interest.of(.Readable))
+            }
             let linger = o.linger_ms * 1_000_000
-            let k = Keeper { lines: Vec.new_linear<Line>(), cookies: move cookies, key: seal_key(dir), alone_ns: io.now, patience_ns: linger * 3, linger_ns: linger }
+            let k = Keeper { lines: Vec.new_linear<Line>(), cookies: move cookies, key: seal_key(dir), alone_ns: io.now,
+                patience_ns: linger * 3, linger_ns: linger }
             let served = scope {
                 let t = fork { sync_files(syncs) }
                 let served = k.serve(mut io, events, ear, signals, syncs)

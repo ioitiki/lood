@@ -1,6 +1,6 @@
-/// The page's side of the line to `lood-net`, which has the cookies, the cache and the connections of all pages. What the
-/// page asks of the web goes there; files, fonts and `data:` stay with the page's own network thread. This thread stands
-/// between the two and the page, so the page hears the same events as without it.
+/// The page's side of the line to `lood-net`, which has the cookies, the cache and the connections of all pages. What
+/// the page asks of the web goes there; files, fonts and `data:` stay with the page's own network thread. This thread
+/// stands between the two and the page, so the page hears the same events as without it.
 namespace page
 
 /// How long a page looks for `lood-net` before it goes on alone, and how often it knocks meanwhile.
@@ -54,7 +54,11 @@ fn Line.up(l: Line) -> bool { !l.fd.is_empty_linear() }
 fn Line.dial(mut l: Line, mut poller: std.sys.Poller, now: u64) needs { std.os.Libc, std.sys.Poll } {
     l.knock = now + (if l.known { AGAIN_NS } else { KNOCK_NS })
     let fd = std.os.unix_connect_nonblocking(l.path) catch { _ => return }
-    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: LINE }, std.sys.Interest.of(.Readable))) is .Err(_) { std.os.close_quiet(move fd); return }
+    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: LINE },
+        std.sys.Interest.of(.Readable))) is .Err(_) {
+        std.os.close_quiet(move fd)
+        return
+    }
     widen(fd.borrow().raw_fd())
     l.fd.push_linear(move fd)
     l.up_since = now
@@ -130,18 +134,28 @@ fn Line.pass(mut l: Line, own: Own, events: std.sync.Sink<net.Event>, move c: ne
 }
 
 /// The thread's body, until the page quits. `own_boot` and `own` are of the page's own network.
-fn keep_line(path: str, cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Event>, boot: std.sync.Channel<net.Boot>,
-    own_tx: std.sync.Sink<net.Cmd>, own_boot: std.sync.Channel<net.Boot>, bells: std.sync.Channel<net.Bell>)
+fn keep_line(path: str, cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Event>,
+    boot: std.sync.Channel<net.Boot>, own_tx: std.sync.Sink<net.Cmd>, own_boot: std.sync.Channel<net.Boot>,
+    bells: std.sync.Channel<net.Bell>)
     needs { std.os.Libc, std.sys.Poll, std.sys.Stdio } {
     let .Ok(bell) = move (try bells.recv()) else { return }
     // It always says something, whatever went wrong. The page is told the same, but to wake this thread.
     let told = match move (try own_boot.recv()) { .Ok(b) => b, .Err(_) => net.Boot.disabled(0.0, [0u8; 32]) }
-    let .Ok(opened) = move (try std.sys.Poll.open()) else { told.release(); give_boot(boot, net.Boot.disabled(0.0, [0u8; 32])); bell.release(); return }
+    let .Ok(opened) = move (try std.sys.Poll.open()) else {
+        told.release()
+        give_boot(boot, net.Boot.disabled(0.0, [0u8; 32]))
+        bell.release()
+        return
+    }
     let poller = opened
-    let waker: Option<std.sys.Waker> = match move (try poller.waker(std.sys.Token { raw: WAKE_LINE })) { .Ok(w) => .Some(move w), .Err(_) => .None }
+    let waker: Option<std.sys.Waker> = match move (try poller.waker(std.sys.Token { raw: WAKE_LINE })) {
+        .Ok(w) => .Some(move w)
+        .Err(_) => .None
+    }
     let own = Own { tx: own_tx.share(), waker: std.mem.replace(mut told.waker, move waker) }
     give_boot(boot, move told)
-    let l = Line { path: base.own(path), fd: Vec.new_linear<std.os.Fd>(), desk: link.Desk.new(), out: link.Pipe.new(), inbox: std.bytes.Bytes.new(), began: std.perf.now_ns() }
+    let l = Line { path: base.own(path), fd: Vec.new_linear<std.os.Fd>(), desk: link.Desk.new(), out: link.Pipe.new(),
+        inbox: std.bytes.Bytes.new(), began: std.perf.now_ns() }
     l.run(own, cmds, events, mut poller, bell)
     let Line { fd, .. } = move l
     Vec.drain_with(move fd, { move f => std.os.close_quiet(move f) })
@@ -157,7 +171,8 @@ fn give_boot(boot: std.sync.Channel<net.Boot>, move b: net.Boot) {
     }
 }
 
-fn Line.run(mut l: Line, own: Own, cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Event>, mut poller: std.sys.Poller, bell: net.Bell)
+fn Line.run(mut l: Line, own: Own, cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Event>,
+    mut poller: std.sys.Poller, bell: net.Bell)
     needs { std.os.Libc, std.sys.Poll, std.sys.Stdio } {
     let evs: Vec<std.sys.PollEvent> = []
     loop {
@@ -165,7 +180,8 @@ fn Line.run(mut l: Line, own: Own, cmds: std.sync.Channel<net.Cmd>, events: std.
         if !l.alone && !l.up() && now >= l.knock { l.dial(mut poller, now) }
         if !l.alone && !l.up() && !l.known && (now >= l.began + LOOK_NS || l.refused > 1) {
             l.alone = true
-            std.sys.Stdio.eprintln("lood-page: nobody listens at ${l.path}. This page has a network of its own, and nothing of it is kept")
+            let so = "This page has a network of its own, and nothing of it is kept"
+            std.sys.Stdio.eprintln("lood-page: nobody listens at ${l.path}. $so")
             for c in l.desk.give_back() { own.send(c.clone()) }
         }
         while move cmds.try_recv() is .Ok(c) {

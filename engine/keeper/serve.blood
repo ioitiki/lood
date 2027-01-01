@@ -47,13 +47,22 @@ fn Keeper.greet(mut k: Keeper, mut io: net.Io, ear: std.os.Fd) needs { std.os.Li
         let .Ok(fd) = move (try std.os.accept_nonblocking(ear)) else { return }
         if !is_ours(fd) { std.os.close_quiet(move fd); continue }
         loop { k.last = (k.last + 1) & SERIALS; if k.last != 0 && k.find(k.last) is .None { break } }
-        if (try std.sys.Poll.register_fd(mut io.poller, fd.borrow(), line_token(k.last), std.sys.Interest.of(.Readable))) is .Err(_) { std.os.close_quiet(move fd); continue }
+        if (try std.sys.Poll.register_fd(mut io.poller, fd.borrow(), line_token(k.last),
+            std.sys.Interest.of(.Readable))) is .Err(_) {
+            std.os.close_quiet(move fd)
+            continue
+        }
         widen(fd.borrow().raw_fd())
-        let line = Line { serial: k.last, fd: Vec.new_linear<std.os.Fd>(), born_ns: io.now, inbox: std.bytes.Bytes.new(), asked: Map.new() }
+        let line = Line { serial: k.last, fd: Vec.new_linear<std.os.Fd>(), born_ns: io.now,
+            inbox: std.bytes.Bytes.new(), asked: Map.new() }
         line.fd.push_linear(move fd)
         let at = k.lines.len_linear()
         for i in 0..at { if k.lines[i].serial == 0 { at = i; break } }
-        if at == k.lines.len_linear() { k.lines.push_linear(move line) } else { std.mem.replace(mut k.lines[at], move line).discard() }
+        if at == k.lines.len_linear() {
+            k.lines.push_linear(move line)
+        } else {
+            std.mem.replace(mut k.lines[at], move line).discard()
+        }
     }
 }
 
@@ -64,19 +73,26 @@ fn Keeper.part(mut k: Keeper, mut io: net.Io, i: u64) needs { std.os.Libc, std.s
         let _ = try std.sys.Poll.deregister_fd(mut io.poller, fd.borrow())
         std.os.close_quiet(move fd)
     }
-    std.mem.replace(mut k.lines[i], Line { fd: Vec.new_linear<std.os.Fd>(), inbox: std.bytes.Bytes.new(), asked: Map.new() }).discard()
+    std.mem.replace(mut k.lines[i], Line { fd: Vec.new_linear<std.os.Fd>(), inbox: std.bytes.Bytes.new(),
+        asked: Map.new() }).discard()
     for j in 0..io.jobs.len() {
-        if !(io.jobs[j].phase is .Free) && io.jobs[j].id.raw >> OWN_BITS == serial { io.job_fail(j.to_u32(), .Aborted, "the page has gone") }
+        if !(io.jobs[j].phase is .Free) && io.jobs[j].id.raw >> OWN_BITS == serial {
+            io.job_fail(j.to_u32(), .Aborted, "the page has gone")
+        }
     }
     for s in 0..io.sockets.len() {
-        if io.sockets[s].live && io.sockets[s].id.raw >> OWN_BITS == serial { let id = io.sockets[s].id; io.ws_close(id, 1001, "") }
+        if io.sockets[s].live && io.sockets[s].id.raw >> OWN_BITS == serial {
+            let id = io.sockets[s].id
+            io.ws_close(id, 1001, "")
+        }
     }
     if k.count() == 0 { k.alone_ns = io.now; k.patience_ns = k.linger_ns }
 }
 
 /// Something came from a page or a window, or its end.
 fn Keeper.hear(mut k: Keeper, mut io: net.Io, i: u64)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc,
+          std.sys.Stdio } {
     let inbox = std.mem.replace(mut k.lines[i].inbox, std.bytes.Bytes.new())
     let n = take_in(mut inbox, k.lines[i].fd)
     if n == 0 { k.lines[i].over = true }
@@ -124,19 +140,24 @@ fn Keeper.ask(mut k: Keeper, mut io: net.Io, i: u64, kind: u8, id: u64, body: [u
             if req.dest is .Document | .Frame { k.lines[i].asked.insert(id, req.dest) }
             io.command(.Start { id: whole, req: move req })
         }
-        .Some(.Cookie { id: whole, url, set, top, above }) => match move k.lines[i].trust.judge_cookie(url, top, above) {
-            .Some((top, above)) => io.command(.Cookie { id: whole, url: move url, set: move set, top: move top, above: move above })
-            .None => link.put_event(mut k.lines[i].outbox, .Cookies { id: whole, text: "" }, id, "")
-        }
+        .Some(.Cookie { id: whole, url, set, top, above }) =>
+            match move k.lines[i].trust.judge_cookie(url, top, above) {
+                .Some((top, above)) => io.command(.Cookie { id: whole, url: move url, set: move set, top: move top,
+                    above: move above })
+                .None => link.put_event(mut k.lines[i].outbox, .Cookies { id: whole, text: "" }, id, "")
+            }
         .Some(.WsOpen { id: whole, url, protocols, origin, .. }) => {
             let origin = k.lines[i].trust.judge_origin(origin)
-            io.command(.WsOpen { inspect: false, id: whole, url: move url, protocols: move protocols, origin: move origin })
+            io.command(.WsOpen { inspect: false, id: whole, url: move url, protocols: move protocols,
+                origin: move origin })
         }
         .Some(c) => io.command(move c)
         .None => {
-            if kind is .Cookie { link.put_event(mut k.lines[i].outbox, .Cookies { id: net.ReqId { raw: id }, text: "" }, id, "") }
-            else if kind is .Start | .WsOpen {
-                link.put_event(mut k.lines[i].outbox, .Failed { id: net.ReqId { raw: id }, kind: .Protocol, message: "lood-net could not read the request" }, id, "")
+            if kind is .Cookie {
+                link.put_event(mut k.lines[i].outbox, .Cookies { id: net.ReqId { raw: id }, text: "" }, id, "")
+            } else if kind is .Start | .WsOpen {
+                link.put_event(mut k.lines[i].outbox, .Failed { id: net.ReqId { raw: id }, kind: .Protocol,
+                    message: "lood-net could not read the request" }, id, "")
             }
         }
     }
@@ -154,12 +175,15 @@ fn Keeper.order(mut k: Keeper, i: u64, kind: u8, id: u64, body: [u8]) {
 fn Keeper.obey(mut k: Keeper, mut io: net.Io) needs { std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Stdio } {
     for o in std.mem.take(mut k.orders) {
         let ok = match o.2 { .Some(site) => k.forget(mut io, site), .None => false }
-        if k.find(o.0) is .Some(i) { k.lines[i].outbox.put(.Obeyed, o.1, std.bytes.of_str(std.json.encode(link.Obeyed { ok })), []) }
+        if k.find(o.0) is .Some(i) {
+            k.lines[i].outbox.put(.Obeyed, o.1, std.bytes.of_str(std.json.encode(link.Obeyed { ok })), [])
+        }
     }
 }
 
 /// Forget a site, or all of them for "". True when it is gone from the disk too.
-fn Keeper.forget(mut k: Keeper, mut io: net.Io, site: str) -> bool needs { std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Stdio } {
+fn Keeper.forget(mut k: Keeper, mut io: net.Io, site: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Stdio } {
     forget_requests(mut io, site)
     forget_connections(mut io, site)
     forget_cached(mut io, site)
@@ -169,7 +193,8 @@ fn Keeper.forget(mut k: Keeper, mut io: net.Io, site: str) -> bool needs { std.s
 
 /// What the network said since goes to the pages it is for. What changed in the jar goes into the file first: a page
 /// that sees an answer can count on the cookies that came with it.
-fn Keeper.deliver(mut k: Keeper, mut io: net.Io, events: std.sync.Channel<net.Event>) needs { std.os.Libc, std.sys.Stdio } {
+fn Keeper.deliver(mut k: Keeper, mut io: net.Io, events: std.sync.Channel<net.Event>)
+    needs { std.os.Libc, std.sys.Stdio } {
     let said: Vec<net.Event> = []
     while move events.try_recv() is .Ok(e) { said.push(move e) }
     for e in said { if e is .CookieBatch(list) { for c in list { k.cookies.note(cookie_line(c, io.unix)) } } }
@@ -180,7 +205,9 @@ fn Keeper.deliver(mut k: Keeper, mut io: net.Io, events: std.sync.Channel<net.Ev
         let Some(i) = k.find(whole >> OWN_BITS) else { continue }
         let id = whole & OWN
         let ticket = ""
-        if e is .Head { head, .. } && k.lines[i].asked.get_cloned(id) is .Some(dest) { ticket = k.lines[i].trust.delivered(k.key, dest, head.url) }
+        if e is .Head { head, .. } && k.lines[i].asked.get_cloned(id) is .Some(dest) {
+            ticket = k.lines[i].trust.delivered(k.key, dest, head.url)
+        }
         if e is .Head { .. } | .Failed { .. } { let _ = k.lines[i].asked.remove(id) }
         link.put_event(mut k.lines[i].outbox, e, id, ticket)
     }
@@ -222,7 +249,8 @@ fn Keeper.listen(mut k: Keeper, mut io: net.Io, i: u64) needs { std.sys.Poll } {
     if !watch(mut io.poller, k.lines[i].fd, line_token(k.lines[i].serial), want) { k.lines[i].over = true }
 }
 
-fn watch(mut poller: std.sys.Poller, fd: Vec<std.os.Fd>, token: std.sys.Token, want: std.sys.Interest) -> bool needs { std.sys.Poll } {
+fn watch(mut poller: std.sys.Poller, fd: Vec<std.os.Fd>, token: std.sys.Token, want: std.sys.Interest) -> bool
+    needs { std.sys.Poll } {
     if fd.is_empty_linear() { return false }
     (try std.sys.Poll.modify_fd(mut poller, fd[0].borrow(), token, want)) is .Ok(_)
 }
@@ -232,7 +260,9 @@ fn owners(io: net.Io, c: u64) -> Vec<u64> {
     let out: Vec<u64> = []
     if io.conns[c].job != NOBODY { out.push(io.jobs[io.conns[c].job.to_u64()].id.raw >> OWN_BITS) }
     for s in io.conns[c].streams { out.push(io.jobs[s.1.to_u64()].id.raw >> OWN_BITS) }
-    if io.conns[c].ws != NOBODY && io.sockets[io.conns[c].ws.to_u64()].live { out.push(io.sockets[io.conns[c].ws.to_u64()].id.raw >> OWN_BITS) }
+    if io.conns[c].ws != NOBODY && io.sockets[io.conns[c].ws.to_u64()].live {
+        out.push(io.sockets[io.conns[c].ws.to_u64()].id.raw >> OWN_BITS)
+    }
     out
 }
 
@@ -251,9 +281,12 @@ fn Keeper.hold(mut k: Keeper, mut io: net.Io) needs { std.sys.Net, std.sys.Poll,
         let wait = all.any({ s => slow.contains(s) })
         if wait && !all.all({ s => slow.contains(s) }) {
             wait = false
-            std.sys.Stdio.eprintln("lood-net: a page doesn't read what it asked for. Its requests to ${io.conns[c].host} end")
+            let host = io.conns[c].host.clone()
+            std.sys.Stdio.eprintln("lood-net: a page doesn't read what it asked for. Its requests to $host end")
             for s in io.conns[c].streams.clone() {
-                if slow.contains(io.jobs[s.1.to_u64()].id.raw >> OWN_BITS) { io.job_fail(s.1, .Aborted, "the page did not read what it asked for") }
+                if slow.contains(io.jobs[s.1.to_u64()].id.raw >> OWN_BITS) {
+                    io.job_fail(s.1, .Aborted, "the page did not read what it asked for")
+                }
             }
         }
         let held = before.contains(place)
@@ -261,7 +294,11 @@ fn Keeper.hold(mut k: Keeper, mut io: net.Io) needs { std.sys.Net, std.sys.Poll,
         if !wait { continue }
         k.held.push(place)
         // Its server is not to blame for the silence.
-        for j in 0..io.jobs.len() { if !(io.jobs[j].phase is .Free) && io.jobs[j].conn == c.to_u32() { io.jobs[j].idle_ns = io.now + io.config.timeout_ms * 1_000_000 } }
+        for j in 0..io.jobs.len() {
+            if !(io.jobs[j].phase is .Free) && io.jobs[j].conn == c.to_u32() {
+                io.jobs[j].idle_ns = io.now + io.config.timeout_ms * 1_000_000
+            }
+        }
     }
 }
 
@@ -292,14 +329,19 @@ fn Keeper.served(k: Keeper, mut io: net.Io, t: u64, e: std.sys.PollEvent)
 /// When something has to be done though nothing comes.
 fn Keeper.next(k: Keeper) -> u64 {
     let at = k.cookies.next()
-    for i in 0..k.lines.len_linear() { if k.lines[i].serial != 0 && k.lines[i].role == .Unknown { at = std.num.min(at, k.lines[i].born_ns + HELLO_NS) } }
+    for i in 0..k.lines.len_linear() {
+        if k.lines[i].serial != 0 && k.lines[i].role == .Unknown { at = std.num.min(at, k.lines[i].born_ns + HELLO_NS) }
+    }
     if k.count() == 0 { at = std.num.min(at, k.alone_ns + k.patience_ns) }
     at
 }
 
-fn Keeper.tick(mut k: Keeper, mut io: net.Io, ear: std.os.Fd, syncs: std.sync.Channel<str>) needs { std.os.Libc, std.sys.Poll, std.sys.Stdio } {
+fn Keeper.tick(mut k: Keeper, mut io: net.Io, ear: std.os.Fd, syncs: std.sync.Channel<str>)
+    needs { std.os.Libc, std.sys.Poll, std.sys.Stdio } {
     for i in 0..k.lines.len_linear() {
-        if k.lines[i].serial != 0 && k.lines[i].role == .Unknown && io.now >= k.lines[i].born_ns + HELLO_NS { k.lines[i].over = true }
+        if k.lines[i].serial != 0 && k.lines[i].role == .Unknown && io.now >= k.lines[i].born_ns + HELLO_NS {
+            k.lines[i].over = true
+        }
     }
     if k.cookies.overdue(io.now) { let _ = k.cookies.renew(cookie_lines(io.jar, io.unix), io.now) }
     k.cookies.tick(io.now, syncs)
@@ -311,8 +353,10 @@ fn Keeper.tick(mut k: Keeper, mut io: net.Io, ear: std.os.Fd, syncs: std.sync.Ch
 }
 
 /// Serve until nobody is here any more, or until we are told to end. False when the poller broke.
-fn Keeper.serve(mut k: Keeper, mut io: net.Io, events: std.sync.Channel<net.Event>, ear: std.os.Fd, signals: std.sys.SignalWatcher, syncs: std.sync.Channel<str>) -> bool
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Signals, std.os.Libc, std.sys.Stdio } {
+fn Keeper.serve(mut k: Keeper, mut io: net.Io, events: std.sync.Channel<net.Event>, ear: std.os.Fd,
+    signals: std.sys.SignalWatcher, syncs: std.sync.Channel<str>) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process,
+          std.sys.Signals, std.os.Libc, std.sys.Stdio } {
     let evs: Vec<std.sys.PollEvent> = []
     while !k.leaving {
         if !io.root_checks.is_empty_linear() { io.poll_roots() }
@@ -326,9 +370,14 @@ fn Keeper.serve(mut k: Keeper, mut io: net.Io, events: std.sync.Channel<net.Even
         let at = std.num.min(io.next, k.next())
         if !k.held.is_empty() { at = std.num.min(at, io.now + HELD_NS) }
         let idle = !more && io.dirty.is_empty() && std.sync.Channel.len(events) == 0
-        let wait: Option<u64> = if !idle { .Some(0) } else if at == std.u64.MAX { .None } else { .Some(if at > io.now { at - io.now } else { 0 }) }
+        let wait: Option<u64> = if !idle { .Some(0) } else if at == std.u64.MAX { .None } else {
+            .Some(if at > io.now { at - io.now } else { 0 })
+        }
         evs.clear()
-        if (try std.sys.Poll.wait(mut io.poller, mut evs, wait)) is .Err(e) { std.sys.Stdio.eprintln("lood-net: $e"); return false }
+        if (try std.sys.Poll.wait(mut io.poller, mut evs, wait)) is .Err(e) {
+            std.sys.Stdio.eprintln("lood-net: $e")
+            return false
+        }
         io.now = std.sys.Clock.now()
         io.unix = std.sys.Clock.wall().ns / 1_000_000_000
         for e in evs {
@@ -337,7 +386,9 @@ fn Keeper.serve(mut k: Keeper, mut io: net.Io, events: std.sync.Channel<net.Even
             if (t & net.TOKEN_CONN) != 0 { k.served(mut io, t, e) }
             else if (t & net.TOKEN_DNS) != 0 { io.dns_event(t & 0xffff_ffff, ((t >> 32) & 0xff_ffff).to_u32()) }
             else if t == TOKEN_EAR { k.greet(mut io, ear) }
-            else if t == TOKEN_SIGNAL { while (try std.sys.Signals.try_recv(signals)) is .Ok(.Some(_)) { k.leaving = true } }
+            else if t == TOKEN_SIGNAL {
+                while (try std.sys.Signals.try_recv(signals)) is .Ok(.Some(_)) { k.leaving = true }
+            }
             else if (t & TOKEN_LINE) != 0 && k.find(t & SERIALS) is .Some(i) {
                 if e.writable { k.lines[i].blocked = false }
                 if e.readable { k.hear(mut io, i) } else if e.hangup || e.error { k.lines[i].over = true }

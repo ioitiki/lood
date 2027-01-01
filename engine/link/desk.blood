@@ -64,7 +64,8 @@ priv fn lost(id: u64, sort: Sort, kind: net.ErrorKind, why: str) -> net.Event {
 priv fn harmless(c: net.Cmd) -> bool {
     match c {
         .Start { req, .. } => req.body.is_empty() && !req.non_replayable
-            && (req.method == "" || std.text.eq_ignore_ascii_case(req.method, "get") || std.text.eq_ignore_ascii_case(req.method, "head"))
+            && (req.method == "" || std.text.eq_ignore_ascii_case(req.method, "get")
+                || std.text.eq_ignore_ascii_case(req.method, "head"))
         _ => false
     }
 }
@@ -83,14 +84,16 @@ pub fn Desk.ask(mut d: Desk, c: net.Cmd, up: bool, now: u64, mut out: Pipe) -> O
     }
 }
 
-priv fn Desk.begin(mut d: Desk, id: u64, sort: Sort, c: net.Cmd, up: bool, now: u64, mut out: Pipe) -> Option<net.Event> {
+priv fn Desk.begin(mut d: Desk, id: u64, sort: Sort, c: net.Cmd, up: bool, now: u64,
+    mut out: Pipe) -> Option<net.Event> {
     let made = ask_frame(c)
     // The other end would hang up on it, and then again when it is sent again.
     if made.len() > MAX_FRAME { return .Some(lost(id, sort, .TooLarge, "the request is larger than can be sent")) }
     if up { out.put_made(made) }
     let replays = harmless(c)
     let kept = if !up || replays { move made } else { std.bytes.Bytes.new() }
-    d.held.insert(id, Held { sort, made: move kept, replays, until: if up { 0 } else { now + PATIENCE }, tries: if up { 1 } else { 0 } })
+    d.held.insert(id, Held { sort, made: move kept, replays, until: if up { 0 } else { now + PATIENCE },
+        tries: if up { 1 } else { 0 } })
     .None
 }
 
@@ -113,7 +116,10 @@ priv fn Desk.goes_on(mut d: Desk, id: u64, c: net.Cmd, ends: bool, mut out: Pipe
 pub fn Desk.hear(mut d: Desk, kind: u8, id: u64, body: [u8]) -> Option<net.Event> {
     let k = Kind.of(kind) ?? return .None
     let .Some(at) = d.held.index_of_opt(id) else { return .None }
-    let sort = match d.held.get_view(id) { .Some(h) => if h.until != 0 { return .None } else { h.sort }, .None => return .None }
+    let sort = match d.held.get_view(id) {
+        .Some(h) => if h.until != 0 { return .None } else { h.sort }
+        .None => return .None
+    }
     if k == .Part { d.held.with_value_mut(at, { mut h => h.parts.push_bytes(body) }); return .None }
     let before: Vec<u8> = []
     d.held.with_value_mut(at, { mut h =>
@@ -125,7 +131,8 @@ pub fn Desk.hear(mut d: Desk, kind: u8, id: u64, body: [u8]) -> Option<net.Event
         let _ = d.held.remove(id)
         return .Some(lost(id, sort, .Protocol, "the answer of lood-net could not be read"))
     }
-    if ticket.starts_with("d") { remember(mut d.documents, ticket) } else if ticket.starts_with("f") { remember(mut d.frames, ticket) }
+    if ticket.starts_with("d") { remember(mut d.documents, ticket) }
+    if ticket.starts_with("f") { remember(mut d.frames, ticket) }
     if ev is .Done { .. } | .Failed { .. } | .Cookies { .. } | .WsClosed { .. } { let _ = d.held.remove(id) }
     .Some(move ev)
 }
@@ -175,7 +182,10 @@ pub fn Desk.again(mut d: Desk, mut out: Pipe) {
 pub fn Desk.late(mut d: Desk, now: u64) -> Vec<net.Event> {
     let out: Vec<net.Event> = []
     for id in d.ids() {
-        let sort = match d.held.get_view(id) { .Some(h) => if h.until == 0 || h.until > now { continue } else { h.sort }, .None => continue }
+        let sort = match d.held.get_view(id) {
+            .Some(h) => if h.until == 0 || h.until > now { continue } else { h.sort }
+            .None => continue
+        }
         let _ = d.held.remove(id)
         out.push(lost(id, sort, .Connect, "lood-net does not answer"))
     }
@@ -185,7 +195,9 @@ pub fn Desk.late(mut d: Desk, now: u64) -> Vec<net.Event> {
 /// When to look with `late` next.
 pub fn Desk.next(d: Desk) -> u64 {
     let next = std.u64.MAX
-    for id in d.held.keys_view() { if d.held.get_view(id) is .Some(h) && h.until != 0 { next = std.num.min(next, h.until) } }
+    for id in d.held.keys_view() {
+        if d.held.get_view(id) is .Some(h) && h.until != 0 { next = std.num.min(next, h.until) }
+    }
     next
 }
 
@@ -201,7 +213,10 @@ pub fn Desk.give_back(mut d: Desk) -> Vec<net.Cmd> {
     for id in d.ids() {
         let .Some(h) = d.held.remove(id) else { continue }
         let made: [u8] = h.made
-        if next_frame(made, 0) is .Whole { kind, from, to, .. } && Kind.of(kind) is .Some(k) && move ask_of(k, id, made[from..to]) is .Some(c) { out.push(move c) }
+        if next_frame(made, 0) is .Whole { kind, from, to, .. } && Kind.of(kind) is .Some(k)
+            && move ask_of(k, id, made[from..to]) is .Some(c) {
+            out.push(move c)
+        }
     }
     out
 }

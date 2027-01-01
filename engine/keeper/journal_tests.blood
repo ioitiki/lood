@@ -15,7 +15,9 @@ fn whole(path: str) -> str needs { std.os.Libc } {
     base.own(std.bytes.to_str(b) ?? "?")
 }
 
-fn mode(path: str) -> u16 needs { std.sys.Fs } { match try std.sys.Fs.stat(path) { .Ok(st) => st.mode & 0o777, .Err(_) => 0 } }
+fn mode(path: str) -> u16 needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) { .Ok(st) => st.mode & 0o777, .Err(_) => 0 }
+}
 
 test "lines are added, and the file is only for its owner" {
     provide { std.sys.Host, std.os.Libc } { with_folder({ dir =>
@@ -147,23 +149,34 @@ test "what is no file is left alone" {
 
 test "what a crash left half written is swept away" {
     provide { std.sys.Host, std.os.Libc } { with_folder({ dir =>
-        for name in [".f.blood-tmp-12-1", "f", ".other.blood-tmp-1-1"] { let _ = try std.os.save_atomic("$dir/$name", [1]) }
+        for name in [".f.blood-tmp-12-1", "f", ".other.blood-tmp-1-1"] {
+            let _ = try std.os.save_atomic("$dir/$name", [1])
+        }
         sweep(dir, "f")
-        assert mode("$dir/.f.blood-tmp-12-1") == 0 && mode("$dir/f") == 0o600 && mode("$dir/.other.blood-tmp-1-1") == 0o600
+        assert mode("$dir/.f.blood-tmp-12-1") == 0 && mode("$dir/f") == 0o600
+            && mode("$dir/.other.blood-tmp-1-1") == 0o600
     }) }
 }
 
 fn jar_of(text: str) -> net.Jar { let jar = net.Jar.new(); recall_cookies(mut jar, std.bytes.of_str(text)); jar }
 
-fn names(jar: net.Jar, now: i64) -> str { let out = ""; for c in jar.all(now) { out.push("${c.name}=${c.value} ") }; out }
+fn names(jar: net.Jar, now: i64) -> str {
+    let out = ""
+    for c in jar.all(now) { out.push("${c.name}=${c.value} ") }
+    out
+}
 
 fn cookie(name: str, value: str, expires: Option<i64> = .None) -> net.Cookie {
-    net.Cookie { name: base.own(name), value: base.own(value), domain: "a.test", host_only: true, expires, http_only: true, secure: true, same_site: "Lax" }
+    net.Cookie { name: base.own(name), value: base.own(value), domain: "a.test", host_only: true, expires,
+        http_only: true, secure: true, same_site: "Lax" }
 }
 
 test "cookies come back as they were, the last line for each" {
     let text = ""
-    for c in [cookie("a", "1"), cookie("b", "2", .Some(500)), cookie("a", "3"), cookie("c", "4"), cookie("c", "", .Some(50)), cookie("d", "5", .Some(150))] { text.push("${cookie_line(c, 100)}\n") }
+    for c in [cookie("a", "1"), cookie("b", "2", .Some(500)), cookie("a", "3"), cookie("c", "4"),
+        cookie("c", "", .Some(50)), cookie("d", "5", .Some(150))] {
+        text.push("${cookie_line(c, 100)}\n")
+    }
     let jar = jar_of(text)
     assert names(jar, 100) == "a=3 b=2 d=5 "
     assert names(jar, 200) == "a=3 b=2 "
@@ -192,5 +205,6 @@ test "a line that can't be read costs only itself" {
 }
 
 test "what is written later is known to this version as far as it goes" {
-    assert names(jar_of("{\"at\":1,\"new\":[1,{}],\"cookie\":{\"name\":\"z\",\"value\":\"1\",\"domain\":\"a.test\",\"later\":7}}\n"), 5) == "z=1 "
+    let cookie = "{\"name\":\"z\",\"value\":\"1\",\"domain\":\"a.test\",\"later\":7}"
+    assert names(jar_of("{\"at\":1,\"new\":[1,{}],\"cookie\":$cookie}\n"), 5) == "z=1 "
 }
