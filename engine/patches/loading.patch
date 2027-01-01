@@ -1586,7 +1586,7 @@
  }
 --- a/netio/lood_cache_tests.blood
 +++ b/netio/lood_cache_tests.blood
-@@ -0,0 +1,373 @@
+@@ -0,0 +1,374 @@
 +/// The HTTP cache on disk: what may lie there, for whom, and how much of it.
 +namespace net
 +
@@ -1729,10 +1729,11 @@
 +                let io = quiet_io(config, events)?
 +                defer io.close()
 +                io.unix = AT
-+                io.jar.set_line(u, "sid=alice$more", .Http, .Same, true, AT)
++                // A script may be what signs in, by writing into what the server has set.
++                io.jar.set_line(u, "sid=guest$more", .Http, .Same, true, AT)
++                io.jar.set_line(u, "sid=alice$more", by, .Same, true, AT)
 +                answered(mut io, face, "cache-control: $control", "face of alice")?
 +                assert kept(mut io, events, face)? == "face of alice" && kept(mut io, events, Request { dest: .Fetch, ..face.clone() })? == "face of alice"
-+                // A script may be what signs in, by writing into what the server has set.
 +                io.jar.set_line(u, "sid=bob$more", by, .Same, true, AT)
 +                let later: std.sync.Channel<Event> = std.sync.Channel.unbounded()
 +                defer later.release()
