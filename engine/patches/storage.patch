@@ -1,6 +1,6 @@
 --- a/engine/web/lood_storage_tests.blood
 +++ b/engine/web/lood_storage_tests.blood
-@@ -0,0 +1,534 @@
+@@ -0,0 +1,535 @@
 +/// `localStorage` that somebody outside keeps. Here that is the test itself: it reads what the page says, and answers.
 +namespace web
 +
@@ -373,7 +373,8 @@
 +        for i in 0u32..4 { s.p.host.parked[i + 1].doc.url = "${all[i]}/in" }
 +        let names: Vec<str> = []
 +        for i in 0u32..5 { names.push(storage_key(s.p.host, i)) }
-+        assert names == [HERE, "https://a.test.evil^https://a.test", "https://a.test:8443", "https://a.tes^https://a.test", HERE]
++        let (evil, short) = ("https://a.test.evil^https://a.test", "https://a.tes^https://a.test")
++        assert names == [HERE, evil, "https://a.test:8443", short, HERE]
 +        for name in names {
 +            let at = s.p.host.platform.areas.len().to_u32()
 +            s.p.host.platform.areas.push(StorageArea { origin: name.clone(), session: false, data: StorageData {} })

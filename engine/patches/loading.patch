@@ -3449,8 +3449,8 @@
      io.conn_fail(ci, .Protocol, "WebSocket disconnected")
  }
  
-+/// A page can't know how much of what it sends is still here, so it may send without an end. When more than this waits on
-+/// a connection, that one is taken for broken.
++/// A page can't know how much of what it sends is still here, so it may send without an end. When more than this waits
++/// on a connection, that one is taken for broken.
 +priv const WS_WAITING: u64 = 268_435_456
 +/// What is out already is dropped once it is this much, and more than what still waits.
 +priv const WS_OUT: u64 = 1_048_576
