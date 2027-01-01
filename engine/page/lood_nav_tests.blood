@@ -1,0 +1,17 @@
+/// Where a document that doesn't come from a server is told we come from.
+namespace page
+
+test "an about: page hears of where we come from what the policy allows" {
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.set_content("", "https://a.test/x?q")
+    let t = Tab { committed: std.perf.now_ns() }
+    for (policy, heard) in [("", "https://a.test/x?q"), ("no-referrer", ""), ("origin", "https://a.test/")] {
+        let req = net.Request { url: "about:blank", dest: .Document, mode: .Navigate, referrer: "https://a.test/x?q", referer_policy: base.own(policy) }
+        start(mut t, mut p, move req, false)
+        assert p.host.doc.url == "about:blank"
+        assert p.host.view.referrer == heard
+        // What the page asks for itself keeps to the same.
+        assert p.host.view.referer_policy == policy
+    }
+}

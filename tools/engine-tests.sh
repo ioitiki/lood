@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # Runs the tests of the engine's packages on the engine as we patched it: upstream's own, most of them in files that
 # tools/vendor.sh leaves out of engine/vendor/, and ours, which are the files lood_*_tests.blood in there.
+# `page` names our page program in engine/page/, with the tests in there.
 #   tools/engine-tests.sh [PACKAGE...]     inside `nix develop`; a folder in a package works too, as in engine/js
 # Exit 1 when a test fails that engine/tests.known doesn't list, or when the tests of a package can't be loaded.
 #
 # Without arguments it runs the packages in `quick`, all in about three minutes. Left out:
 #   engine/web: more than 1100 tests, most of them with a page of their own. With engine/js they took 29 minutes on
 #     a busy machine, and up to 10 GB. Name it when you changed something in there.
+#   page: one test, but the whole page program is compiled for it, which took 28 minutes on a busy machine. Name it
+#     when you changed engine/page/nav.blood.
 #   what we take from Blood besides image: we use it as it is.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -27,7 +30,9 @@ for u in engine blood; do
 done
 if [ $# = 0 ]; then set -- "${quick[@]}"; fi
 set -- "${@%/}"
-for p in "$@"; do [ -d "engine/vendor/$p" ] || { echo "unknown package: $p" >&2; exit 2; }; done
+# Where a package is in the workspace: the page program is our own and lies beside what we fetched.
+place() { if [ "$1" = page ]; then echo page; else echo "vendor/$1"; fi; }
+for p in "$@"; do [ -d "engine/$(place "$p")" ] || { echo "unknown package: $p" >&2; exit 2; }; done
 
 mkdir -p .cache
 tmp=$(mktemp -d "$root/.cache/engine-tests.XXXXXX")
@@ -42,6 +47,8 @@ workspace() { # package folder
     mkdir -p "$to"
     cp -r --reflink=auto engine/{package.lock,workspace.blood,page} "$to/"
     rsync -a --exclude=.blood engine/vendor "$to/"
+    # The page program uses nearly every package, and the compiler would take its tests along with each.
+    if [ "$p" != page ]; then rm -f "$to"/page/*_tests.blood; fi
     # Some tests read sources and examples from where upstream has them.
     ln -s vendor "$to/pkg"; ln -s "$upstream/engine/tests" "$to/tests"
     # The packages come from two repositories; no name is in both.
@@ -122,7 +129,7 @@ finish_one() {
 for p in "$@"; do
     if [ $running = $at_once ]; then finish_one; fi
     n=$((n + 1)); workspace "$p" "$tmp/$n"
-    (cd "$tmp/$n" && exec blood-engine test "vendor/$p" --timeout "$limit" --json) > "$tmp/$n.json" 2> "$tmp/$n.log" &
+    (cd "$tmp/$n" && exec blood-engine test "$(place "$p")" --timeout "$limit" --json) > "$tmp/$n.json" 2> "$tmp/$n.log" &
     package_of[$!]="$n $p"; running=$((running + 1))
 done
 while [ $running -gt 0 ]; do finish_one; done
