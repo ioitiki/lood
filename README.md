@@ -182,7 +182,7 @@ and the pages go on. The window also needs another version of Blood than the oth
 | [`engine/link/`](engine/link) | what the pages and `lood-net` say to each other |
 | [`engine/patches/`](engine/patches), [`shell/patches/`](shell/patches) | what lood changes in the engine and in `ui` |
 | [`docs/protocol.md`](docs/protocol.md) | what the window says to the other two, and they to it |
-| [`tools/`](tools) | building, installing, and trying a page without a window |
+| [`tools/`](tools) | building, installing, and trying a page without a window or all of it on a display of its own |
 
 ### Working on it
 
@@ -209,6 +209,15 @@ itself.
 `node tools/net-checks.mjs` tries `lood-net` with real pages, and with made-up ones that ask for too much: that sign-ins
 last, also when it is killed, that signing out forgets them, and that no page takes from the others what is there for
 all. It needs the page program too, and takes about 15 seconds.
+
+`tools/window-checks.sh` uses the whole of lood with the keyboard, on a display that nobody sees: it signs in, opens a
+second tab, closes the window and comes back, loses `lood-net`, signs out of one site and of all, and sees each time who
+the sites take it for. Your own lood and its tabs aren't touched. It takes about 40 seconds, and needs `sway`, `wtype`
+and `grim`:
+
+```sh
+nix shell nixpkgs#sway nixpkgs#wtype nixpkgs#grim --command tools/window-checks.sh
+```
 
 <details>
 <summary><b>Variables and files</b></summary>
