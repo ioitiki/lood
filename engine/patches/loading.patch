@@ -1159,17 +1159,18 @@
      if io.jobs[ji].preflight {
          match io.preflight_answer(ji, status, headers) {
              .None => {
-@@ -351,7 +375,8 @@
+@@ -351,7 +375,9 @@
      if io.sends_cookies(ji) {
          let rel = io.cookie_rel(ji)
          let nav = io.jobs[ji].req.dest == .Document
 -        for h in headers { if h.name == "set-cookie" { io.jobs[ji].cookies = true; io.set_cookie(io.jobs[ji].url, h.value, CookieFrom.Http, rel, nav, io.unix,cookie_top(io.jobs[ji].req,io.jobs[ji].url),cookie_ancestor(io.jobs[ji].req,io.jobs[ji].url)) } }
 +        let date: Option<i64> = if protocol == "cache" { .None } else { server_time(headers) }
 +        for h in headers { if h.name == "set-cookie" { io.jobs[ji].cookies = true; io.set_cookie(io.jobs[ji].url, h.value, CookieFrom.Http, rel, nav, io.unix,cookie_top(io.jobs[ji].req,io.jobs[ji].url),cookie_ancestor(io.jobs[ji].req,io.jobs[ji].url), date) } }
++        if protocol != "cache" { io.clear_site(io.jobs[ji].url, headers) }
      }
      io.jobs[ji].hollow = false
      if status != 304 && !io.check_opaque(j,status,headers) { return false }
-@@ -396,7 +421,9 @@
+@@ -396,7 +422,9 @@
          if (std.num.parse_u64(n) ?? 0) > io.config.max_body { io.job_fail(j, .TooLarge, "the answer is larger than allowed ($n bytes)"); return false }
      }
      if status != 204 && status != 304 && io.jobs[ji].method != "HEAD" && has_header(headers, "content-encoding") {
@@ -1180,7 +1181,7 @@
      }
      io.jobs[ji].status = status
      io.jobs[ji].phase = .Body
-@@ -407,6 +434,9 @@
+@@ -407,6 +435,9 @@
      true
  }
  
@@ -1190,7 +1191,7 @@
  /// Whether what the page gets is a CORS-opaque answer.
  priv fn Io.job_opaque(io: Io, ji: u64) -> bool { io.jobs[ji].req.mode == .NoCors && io.jobs[ji].rel != .Same }
  
-@@ -455,7 +485,7 @@
+@@ -455,7 +486,7 @@
      io.emit(.Head { id: io.jobs[ji].id, head: net.Head {
          navigation_referrer: move referrer, timing: move timing, wire: move wire, status, status_text: net.own(reason), url: io.jobs[ji].url.text.clone(), redirected: io.jobs[ji].hops > 0
          headers: move list, protocol: net.own(protocol), opaque: io.job_opaque(ji), cors:io.jobs[ji].cors, cookies: io.jobs[ji].cookies
@@ -1199,7 +1200,7 @@
      } })
  }
  
-@@ -470,7 +500,7 @@
+@@ -470,7 +501,7 @@
          if bytes.len() > io.config.max_body || io.jobs[ji].total > io.config.max_body - bytes.len() { io.job_fail(j, .TooLarge, "the answer is larger than allowed"); return }
          io.jobs[ji].total += bytes.len()
          io.cache_body(ji, bytes)
@@ -1208,7 +1209,7 @@
              let v: Vec<u8> = []
              v.push_bytes(bytes)
              io.emit(.Data { id: io.jobs[ji].id, bytes: move v })
-@@ -524,7 +554,7 @@
+@@ -524,7 +555,7 @@
      io.job_free(j)
  }
  
@@ -1217,7 +1218,7 @@
      let ji = j.to_u64()
      io.jobs[ji].hops += 1
      if io.jobs[ji].hops > io.config.max_redirects { io.job_fail(j, .TooManyRedirects, "the server redirected more than ${io.config.max_redirects} times"); return }
-@@ -553,7 +583,9 @@
+@@ -553,7 +584,9 @@
      let next = origin_of(to)
      if from != next {
          io.jobs[ji].req.cookies = .None
@@ -1598,15 +1599,20 @@
      dns: Dns
      lookups: Vec<DnsWait>
      roots: Vec<tls12.Client>
-@@ -118,6 +123,7 @@
+@@ -118,8 +123,12 @@
      roots_custom_ca: bool = false
      root_checks: Vec<RootCheck>
      jar: Jar
 +    hsts: Hsts
      cache: Cache
      permissions: Vec<PreflightPermission> = []
++    /// What sites want gone that isn't in here: "storage" of an origin, or what a cache has of a site, as "cache". Each
++    /// is there once. See `clear_site`.
++    cleared: Vec<(str, str)> = []
      sockets: Vec<WsState>
-@@ -237,7 +243,7 @@
+     issuers: Vec<Issuer> = []
+     rng: Entropy
+@@ -237,7 +246,7 @@
      }
  }
  
@@ -1615,7 +1621,7 @@
      needs { std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
      let rng = Entropy { pool: [], at: 0 }
      let seed: [u8; 32] = [0u8; 32]
-@@ -267,7 +273,7 @@
+@@ -267,7 +276,7 @@
          conns: Vec.new_linear<Conn>(), free_conns: [], open: 0
          dns: blank_dns(sip), lookups: Vec.new_linear<DnsWait>()
          roots: [], root_checks: Vec.new_linear<RootCheck>()
@@ -1624,7 +1630,7 @@
          rng: move rng, now: std.sys.Clock.now(), unix: std.sys.Clock.wall().ns / 1_000_000_000, next: 0
          net_in: std.bytes.Bytes.with_capacity(65_536), quit: false
      }
-@@ -356,7 +362,7 @@
+@@ -356,7 +365,7 @@
  pub fn Io.soon(mut io: Io, at: u64) { if at < io.next { io.next = at } }
  
  /// Give waiting jobs their connections until nothing changes.
@@ -1633,7 +1639,7 @@
      needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
      let rounds: u64 = 0
      while !io.dirty.is_empty() && rounds < 10_000 {
-@@ -381,7 +387,7 @@
+@@ -381,7 +390,7 @@
  }
  
  /// Everything whose time has come, and when to look next.
@@ -1642,7 +1648,7 @@
      io.next = std.u64.MAX
      if !io.font_lock.is_empty_linear() {
          if io.now >= io.font_expiry { io.release_fonts() }
-@@ -402,6 +408,8 @@
+@@ -402,6 +411,8 @@
          io.soon(io.jobs[i].end_ns)
          io.soon(io.jobs[i].idle_ns)
      }
@@ -1651,7 +1657,7 @@
      for i in 0..io.conns.len_linear() { io.conn_tick(i.to_u32()) }
      for i in 0..io.lookups.len_linear() { io.dns_tick(i) }
  }
-@@ -451,7 +459,7 @@
+@@ -451,7 +462,7 @@
      io.emit(.Fonts { id, files: move files, watch: move w.entries, index: move index })
  }
  
@@ -1660,7 +1666,7 @@
      needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
      match move c {
          .ParkPage(ticket) => park_page(mut io,ticket)
-@@ -514,7 +522,7 @@
+@@ -514,7 +525,7 @@
              let hit = !watch.is_empty() && unchanged(watch) && unchanged(files)
              io.emit(.Fonts { id, files: move files, watch: move watch, hit })
          }
@@ -1669,7 +1675,7 @@
          .WsSend { id, text, bytes } => io.ws_send(id, text, bytes)
          .WsClose { id, code, reason } => io.ws_close(id, code, reason)
          .ProxyLogin { user, password } => {
-@@ -622,7 +630,7 @@
+@@ -622,7 +633,7 @@
      }
  }
  
@@ -2018,7 +2024,7 @@
          if !out.is_empty() { out.push("; ") }
          if !jar.list[i].name.is_empty() {
              out.push(jar.list[i].name)
-@@ -273,8 +425,8 @@
+@@ -273,12 +425,32 @@
  
  /// Every input path uses the same bounded publication queue. The page forwards
  /// full batches to its context before the tail returned by CookieChanges.
@@ -2026,10 +2032,34 @@
 -    io.jar.set_line(u,line,src,rel,nav,now,top,ancestor)
 +pub fn Io.set_cookie(mut io: Io, u: std.url.Url, line: str, src: CookieFrom, rel: SiteRel, nav: bool, now: i64, top: str = "", ancestor: bool = false, date: Option<i64> = .None) {
 +    io.jar.set_line(u,line,src,rel,nav,now,top,ancestor,date)
++    io.publish_cookies()
++}
++
++priv fn Io.publish_cookies(mut io: Io) {
      let batch = io.jar.take_full_changes()
      if !batch.is_empty() { io.emit(.CookieBatch(move batch)) }
  }
-@@ -286,5 +438,8 @@
+ 
++/// Whether a `Clear-Site-Data` header names this, or all there is. Written in another way it says nothing, as in Chrome.
++priv fn clears(header: str, what: str) -> bool {
++    header.split(",").any({ part => let p = part.trim(); p == "\"$what\"" || p == "\"*\"" })
++}
++
++/// A site says with an answer that what it has here is to go, which is how some sign out. Its cookies go at once, those
++/// that came with the answer too. Who keeps more of sites than this does finds the rest in `cleared`.
++pub fn Io.clear_site(mut io: Io, u: std.url.Url, headers: Vec<Header>) {
++    let header = header_all(headers, "clear-site-data")
++    if header == "" || !is_trustworthy(u) { return }
++    if clears(header, "cookies") { io.jar.forget(site_of(u.host)); io.publish_cookies() }
++    for one in [("storage", origin_of(u)), ("cache", site_of(u.host))] {
++        if clears(header, one.0) && !io.cleared.contains(one) { io.cleared.push(one.clone()) }
++    }
++}
++
+ pub fn Io.document_cookie(mut io: Io, url: str, set: str, top: str, above: [str]) -> str {
+     let .Some(u) = (try std.url.parse(url)).ok() else { return "" }
+     if u.scheme != "http" && u.scheme != "https" { return "" }
+@@ -286,5 +458,8 @@
      // In a frame below another site only `SameSite=None` cookies are there, for scripts too.
      let rel: SiteRel = if ancestor { .Cross } else { .Same }
      if !set.is_empty() { io.set_cookie(u, set, .Script, rel, false, io.unix,top,ancestor) }
@@ -2991,7 +3021,7 @@
 +}
 --- a/netio/lood_requests_tests.blood
 +++ b/netio/lood_requests_tests.blood
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,169 @@
 +/// What goes out with a request: which cookies, and from which addresses.
 +namespace net
 +
@@ -3134,6 +3164,31 @@
 +        assert cookies_for(mut io, Request { top: "https://b.test/", ..ask.clone() }, .Cross)? == "none=1"
 +        assert cookies_for(mut io, Request { top: "https://a.test/", above: ["https://b.test/"], ..ask.clone() }, .Cross)? == "none=1"
 +        assert cookies_for(mut io, Request { referrer: "https://b.test/", ..move ask })? == "none=1"
++    }
++}
++
++/// How many of two sites keep their cookie when `url` answers with this header, and what else is to go.
++priv fn left(mut io: Io, header: str, url: str) -> str fails { std.Malformed } {
++    for host in ["www.a.test", "b.test"] { io.jar.set_line(std.url.parse("https://$host/")?, "sid=1", .Http, .Same, true, io.unix) }
++    io.clear_site(std.url.parse(url)?, [Header { name: "clear-site-data", value: net.own(header) }])
++    let gone = std.mem.take(mut io.cleared).map { c => "${c.0} ${c.1}" }
++    "${io.jar.all(io.unix).len()} ${std.text.join(gone, ", ")}"
++}
++
++test "a site says what of it is to go, and only who can't be overheard is believed" {
++    provide { std.sys.Host } {
++        let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
++        defer events.release()
++        let io = quiet_io(Config {}, events)?
++        defer io.close()
++        assert left(mut io, "\"cookies\"", "https://a.test/x")? == "1 "
++        assert left(mut io, "\"storage\" , \"cache\"", "https://www.a.test:8443/x")? == "2 storage https://www.a.test:8443, cache a.test"
++        assert left(mut io, "\"*\"", "http://127.0.0.1:81/")? == "2 storage http://127.0.0.1:81, cache 127.0.0.1"
++        assert left(mut io, "\"*\"", "https://a.test/")? == "1 storage https://a.test, cache a.test"
++        for (header, url) in [("cookies", "https://a.test/"), ("\"Cookies\"", "https://a.test/"), ("\"cookies", "https://a.test/"), ("\"*\"", "http://a.test/")] { assert left(mut io, header, url)? == "2 " }
++        // However often it is said, it is there once.
++        for _ in 0..3 { io.clear_site(std.url.parse("https://a.test/")?, [Header { name: "clear-site-data", value: "\"storage\"" }]) }
++        assert io.cleared.len() == 1
 +    }
 +}
 --- a/netio/lood_shared_tests.blood

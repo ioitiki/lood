@@ -23,8 +23,10 @@ linear struct Keeper {
     /// What windows have asked for: by whom, under which number, and the site to forget.
     orders: Vec<(u64, u64, Option<str>)> = []
     /// Who still waits until the files of the cache were looked into, in the order of the sites: by whom and under
-    /// which number it was asked for, and whether the rest went well.
+    /// which number it was asked for, and whether the rest went well. By nobody when the site itself has asked.
     looking: Vec<(u64, u64, bool)> = []
+    /// Sites that want what the cache has of them to go.
+    stale: Vec<str> = []
     /// Somebody has just become one of those that don't read.
     filled: bool = false
     /// Whose turn it is first.
@@ -228,21 +230,33 @@ fn Keeper.order(mut k: Keeper, i: u64, kind: u8, id: u64, body: [u8]) {
     k.orders.push((k.lines[i].serial, id, if o.op == "forget" { .Some(net.lower(o.site)) } else { .None }))
 }
 
-/// Do what windows have asked for. Nothing that the network has said may still wait to be written: it would bring back
-/// what is forgotten.
+/// Do what windows have asked for, and what sites have. Nothing that the network has said may still wait to be written:
+/// it would bring back what is forgotten.
 fn Keeper.obey(mut k: Keeper, mut io: net.Io, sites: std.sync.Channel<str>, gone: std.sync.Channel<str>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Stdio } {
     while move gone.try_recv() is .Ok(site) {
         io.cache.end_forget(site)
         if move (try k.looking.remove(0)) is .Ok(l) { k.obeyed(l.0, l.1, l.2) }
     }
+    for site in std.mem.take(mut k.stale) {
+        // Once is enough for all the answers that came meanwhile.
+        if io.cache.leaving.contains(site) { continue }
+        io.cache.begin_forget(site)
+        k.sweep(mut io, site, 0, 0, true, sites)
+    }
     for o in std.mem.take(mut k.orders) {
         let .Some(site) = o.2 else { k.obeyed(o.0, o.1, false); continue }
         let ok = k.forget(mut io, site)
-        if io.config.cache_dir == "" { io.cache.end_forget(site); k.obeyed(o.0, o.1, ok); continue }
-        k.looking.push((o.0, o.1, ok))
-        let _ = sites.try_send(site.clone())
+        k.sweep(mut io, site, o.0, o.1, ok, sites)
     }
+}
+
+/// Have the files of the cache looked into, and then tell who has asked for it.
+fn Keeper.sweep(mut k: Keeper, mut io: net.Io, site: str, serial: u64, id: u64, ok: bool,
+    sites: std.sync.Channel<str>) {
+    if io.config.cache_dir == "" { io.cache.end_forget(site); k.obeyed(serial, id, ok); return }
+    k.looking.push((serial, id, ok))
+    let _ = sites.try_send(base.own(site))
 }
 
 fn Keeper.obeyed(mut k: Keeper, serial: u64, id: u64, ok: bool) {
@@ -271,11 +285,15 @@ fn Keeper.forget(mut k: Keeper, mut io: net.Io, site: str) -> bool
 /// What the network said since goes to the pages it is for. What changed in the jar goes into the file first: a page
 /// that sees an answer can count on the cookies that came with it.
 fn Keeper.deliver(mut k: Keeper, mut io: net.Io, events: std.sync.Channel<net.Event>)
-    needs { std.os.Libc, std.sys.Stdio } {
+    needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } {
     let said: Vec<net.Event> = []
     while move events.try_recv() is .Ok(e) { said.push(move e) }
     for e in said { if e is .CookieBatch(list) { for c in list { k.cookies.note(cookie_line(c, io.unix)) } } }
     for c in io.jar.take_changes() { k.cookies.note(cookie_line(c, io.unix)) }
+    // What a site wants gone is gone before its page has the answer that says so. Its cookies are already.
+    for (what, whose) in std.mem.take(mut io.cleared) {
+        if what == "cache" { k.stale.push(whose.clone()) } else { k.store.forget_origin(whose); k.post() }
+    }
     for h in io.hsts.take_changes() { k.hosts.note(host_line(h)) }
     k.cookies.write(io.now)
     k.hosts.write(io.now)
