@@ -7,7 +7,7 @@
 // --net      the program to check, out/lood-net if it isn't given
 // --page     the page program, out/lood-page if it isn't given
 // --times    instead of the checks: how long a page with 60 small files takes, and how long a tab takes to start, with
-//            a `lood-net` and without one, N times each in turn
+//            a `lood-net` and without one. N pairs, the two of each at the same moment; on a busy machine take 200
 // NAME       only these checks
 //
 // Every check has folders, sites and a `lood-net` of its own, so several run at once. Exits with 1 when one fails.
@@ -372,7 +372,7 @@ class Raw {
   async forget(site) { return JSON.parse(await this.one(KIND.order, { op: 'forget', site })) }
   close() { this.conn.destroy() }
 }
-const middle = (all) => [...all].sort((a, b) => a - b)[all.length >> 1]
+const middle = (all, at = 1 / 2) => [...all].sort((a, b) => a - b)[Math.floor(all.length * at)]
 const memory = (child) => +/VmRSS:\s+(\d+)/.exec(fs.readFileSync(`/proc/${child.pid}/status`, 'latin1'))[1] / 1024
 // What a program has used of a processor, in ms.
 const used = (child) => {
@@ -836,35 +836,42 @@ async function play(name) {
   } finally { await place.end() }
 }
 
+// Opens a tab, then the page with 60 files in it. Answers how long it took from nothing to a picture, from asking for
+// the page to its first picture, and until all was there.
+async function time(p, way, uses, round) {
+  const t = new Tab(p, { net: uses, size: [1280, 800] })
+  p.tabs.push(t)
+  await t.open(`${p.site(way)}/page`)
+  await until('a picture', () => t.pictures)
+  const start = t.first - t.began
+  await t.open(`${p.site(way)}/many?${round}`)
+  await t.title((x) => x.startsWith('loaded'), 'all files')
+  const loaded = performance.now() - t.asked
+  await until('a picture', () => t.pictures)
+  t.close()
+  return [start, t.first - t.asked, loaded]
+}
 async function times(n) {
-  const p = new Place('times'), got = { with: [], without: [] }, tabs = { with: [], without: [] }
+  const p = new Place('times'), got = { with: [], without: [] }
   await p.start()
   const ways = [['with', undefined], ['without', '']]
   for (let i = 0; i < n + 1; i++) {
-    // Whoever is first has the machine as the other left it, so they take turns at that.
-    for (const [way, uses] of i % 2 ? ways : [...ways].reverse()) {
-      const t = new Tab(p, { net: uses, size: [1280, 800] })
-      p.tabs.push(t)
-      await t.open(`${p.site(way)}/page`)
-      await until('a picture', () => t.pictures)
-      const start = t.first - t.began
-      await t.open(`${p.site(way)}/many?${i}`)
-      await until('a picture', () => t.pictures)
-      const first = t.first - t.asked
-      await t.title((x) => x.startsWith('loaded'), 'all files')
-      // The first round brings both programs into memory.
-      if (i) { got[way].push([first, performance.now() - t.asked]); tabs[way].push(start) }
-      t.close()
+    // Both at the same moment, so that they have the same machine. Each is the first to start every other time.
+    const turn = i % 2 ? ways : [...ways].reverse()
+    const both = await Promise.all(turn.map(([way, uses]) => time(p, way, uses, i)))
+    // The first round brings both programs into memory.
+    if (i) turn.forEach(([way], k) => got[way].push(both[k]))
+  }
+  const whats = ['a new tab, from nothing to its first picture', '60 files, first picture', '60 files, all loaded']
+  whats.forEach((what, k) => {
+    const [a, b] = ways.map(([way]) => got[way].map((x) => x[k]))
+    // What else the machine does makes single ones slow. The fastest quarter has least of that.
+    const at = (q) => {
+      const [x, y] = [a, b].map((all) => middle(all, q))
+      return `${x.toFixed(1)} ms with lood-net, ${y.toFixed(1)} ms without (${((x / y - 1) * 100).toFixed(0)}%)`
     }
-  }
-  const line = (what, of) => {
-    const [a, b] = ways.map(([w]) => middle(of(w)))
-    const more = ((a / b - 1) * 100).toFixed(0)
-    console.log(`${what}: ${a.toFixed(0)} ms with lood-net, ${b.toFixed(0)} ms without: ${more}%`)
-  }
-  line('60 files, first picture', (w) => got[w].map((x) => x[0]))
-  line('60 files, all loaded', (w) => got[w].map((x) => x[1]))
-  line('a new tab, from nothing to its first picture', (w) => tabs[w])
+    console.log(`${what}: ${at(1 / 2)}; the fastest quarter within ${at(1 / 4)}`)
+  })
   await p.end()
 }
 
