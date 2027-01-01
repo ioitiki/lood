@@ -1,6 +1,6 @@
 --- a/engine/web/lood_storage_tests.blood
 +++ b/engine/web/lood_storage_tests.blood
-@@ -0,0 +1,478 @@
+@@ -0,0 +1,487 @@
 +/// `localStorage` that somebody outside keeps. Here that is the test itself: it reads what the page says, and answers.
 +namespace web
 +
@@ -284,7 +284,9 @@
 +test "shared storage: in the page of another site an origin has a store for just that" {
 +    provide { std.sys.Host } {
 +        let s = shared(true)?
-+        let _ = s.run("var heard=[],inner=[],inside=frames[0].eval('(c)=>eval(c)');frames[0].onstorage=e=>inner.push(e.newValue);addEventListener('storage',e=>heard.push(e.newValue))")
++        // What the frame is told to do it does by itself, and says what came of it: nobody else may look into it then.
++        let _ = s.run("var heard=[],said='';addEventListener('storage',e=>heard.push(e.newValue));onmessage=e=>{said+=e.data};frames[0].eval(\"var inner=[];onstorage=e=>inner.push(e.newValue);onmessage=e=>{let t;try{t=String(eval(e.data))}catch(x){t=String(x)}parent.postMessage(t+';','*')}\");1")
++        s.settle()
 +        let _ = s.said()
 +        // From here on the frame is a document of another site.
 +        s.p.host.parked[1].doc.url = "https://b.test/in"
@@ -294,19 +296,26 @@
 +        there.origin = within.clone()
 +        s.tell(news(.Whole, 0, [op("k", "home")]))
 +        s.tell(there)
-+        assert s.run("localStorage.k+inside('localStorage.k')") == "homewithin"
-+        let _ = s.run("sessionStorage.s=1;inside('localStorage.k=2')")
-+        assert s.run("String(inside('sessionStorage.length'))") == "0"
++        assert s.run("sessionStorage.s=1;localStorage.k") == "home"
++        for code in ["localStorage.k", "localStorage.k=2", "sessionStorage.length"] {
++            let _ = s.run("frames[0].postMessage('$code','*')")
++        }
++        s.settle()
++        assert s.run("said") == "within;2;0;"
 +        s.p.host.publish_storage()
-+        let said = s.said()
-+        assert said.any({ n => n.word is .Ask && n.origin == within })
-+        assert said.find({ n => n.word is .Wrote }) is .Some(w) && w.origin == within && w.url == "https://b.test/in"
++        let told = s.said()
++        assert told.any({ n => n.word is .Ask && n.origin == within })
++        assert told.find({ n => n.word is .Wrote }) is .Some(w) && w.origin == within && w.url == "https://b.test/in"
 +        // What is written there by another page of that site is heard in the frame only.
 +        there.word = .Changed
++        // That came after what the frame wrote, which was the first thing anybody here did.
++        there.n = 1
 +        there.ops = [op("k", "3", .Some("2"))]
 +        s.tell(there)
 +        s.settle()
-+        assert s.run("JSON.stringify([heard,inner,localStorage.k])") == "[[],[\"3\"],\"home\"]"
++        let _ = s.run("said='';frames[0].postMessage('inner.join()+localStorage.k','*')")
++        s.settle()
++        assert s.run("JSON.stringify([said,heard,localStorage.k])") == "[\"33;\",[],\"home\"]"
 +        s.close()
 +    }
 +}
