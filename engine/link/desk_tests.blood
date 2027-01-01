@@ -1,0 +1,190 @@
+namespace link
+
+priv fn start(id: u64, method: str = "GET", body: str = "") -> net.Cmd {
+    .Start { id: net.ReqId { raw: id }, req: net.Request { url: "http://a.test/$id", method: base.own(method), body: std.bytes.of_str(body) } }
+}
+
+/// The kinds and numbers of all frames that wait, and nothing waits after.
+priv fn sent(mut p: Pipe) -> str {
+    let all = std.bytes.Bytes.new()
+    while p.len() > 0 { let b = std.slice.to_vec(p.front()); p.went(b.len()); all.push_bytes(b) }
+    let out = ""
+    let at: u64 = 0
+    while next_frame(all, at) is .Whole { kind, id, to, .. } { out.push("$kind:$id "); at = to }
+    assert at == all.len()
+    out
+}
+
+/// What a `lood-net` says, heard at the desk.
+priv fn says(mut d: Desk, e: net.Event, ticket: str = "") -> Vec<net.Event> {
+    let p = Pipe {}
+    put_event(mut p, e, event_id(e), ticket)
+    let all = std.bytes.Bytes.new()
+    while p.len() > 0 { let b = std.slice.to_vec(p.front()); p.went(b.len()); all.push_bytes(b) }
+    let out: Vec<net.Event> = []
+    let at: u64 = 0
+    while next_frame(all, at) is .Whole { kind, id, from, to } { at = to; if move d.hear(kind, id, all.view_range(from, to)) is .Some(ev) { out.push(move ev) } }
+    out
+}
+
+priv fn head(id: u64) -> net.Event {
+    .Head { id: net.ReqId { raw: id }, head: net.Head { status: 200, status_text: "OK", url: "http://a.test/", redirected: false, headers: [], protocol: "h2" } }
+}
+
+priv fn done(id: u64) -> net.Event { .Done { id: net.ReqId { raw: id }, bytes: [1] } }
+
+/// What the page hears, shortly.
+priv fn told(evs: Vec<net.Event>) -> str {
+    let out = ""
+    for e in evs {
+        out.push(match e {
+            .Failed { id, kind, .. } => "failed:${id.raw}:$kind "
+            .Cookies { id, text } => "cookies:${id.raw}:$text "
+            .WsClosed { id, code, .. } => "closed:${id.raw}:$code "
+            .Done { id, .. } => "done:${id.raw} "
+            .Head { id, .. } => "head:${id.raw} "
+            _ => "other "
+        })
+    }
+    out
+}
+
+test "with a line everything goes out at once, and its answer ends it" {
+    let d = Desk.new()
+    let p = Pipe {}
+    assert d.ask(start(1), true, 5, mut p) is .None
+    assert sent(mut p) == "1:1 "
+    assert told(says(mut d, head(1))) == "head:1 "
+    assert d.open() == 1
+    assert told(says(mut d, done(1))) == "done:1 "
+    assert d.open() == 0
+    assert d.next() == std.u64.MAX
+}
+
+test "an answer to what nobody asked is dropped" {
+    let d = Desk.new()
+    assert told(says(mut d, done(1))) == ""
+    assert d.hear(200, 1, []) is .None
+}
+
+test "only what is harmless is asked again when the line breaks" {
+    let d = Desk.new()
+    let p = Pipe {}
+    let id = net.ReqId { raw: 6 }
+    for c in [start(1), start(2, "POST", "x"), start(3, "head"), start(4), start(5, "GET", "x")] { let _ = d.ask(c, true, 5, mut p) }
+    let _ = d.ask(.Cookie { id, url: "http://a.test/", set: "", top: "" }, true, 5, mut p)
+    let _ = d.ask(.WsOpen { inspect: false, id: net.ReqId { raw: 7 }, url: "ws://a.test/", protocols: [], origin: "" }, true, 5, mut p)
+    assert sent(mut p) == "1:1 1:2 1:3 1:4 1:5 3:6 5:7 "
+    assert told(says(mut d, head(4))) == "head:4 "
+    assert told(d.broke(100)) == "failed:2:ErrorKind.Connect failed:4:ErrorKind.Connect failed:5:ErrorKind.Connect cookies:6: closed:7:1006 "
+    assert d.next() == 100 + PATIENCE
+    d.again(mut p)
+    assert sent(mut p) == "1:1 1:3 "
+    assert d.next() == std.u64.MAX
+    assert told(says(mut d, done(1))) == "done:1 "
+    assert told(says(mut d, done(2))) == ""
+}
+
+test "what is asked without a line waits for one, in order, but not for ever" {
+    let d = Desk.new()
+    let p = Pipe {}
+    let id = net.ReqId { raw: 2 }
+    let _ = d.ask(start(1, "POST", "x"), false, 5, mut p)
+    let _ = d.ask(.Cookie { id, url: "http://a.test/", set: "a=1", top: "" }, false, 6, mut p)
+    let _ = d.ask(start(3), false, 7, mut p)
+    assert sent(mut p) == ""
+    assert told(d.late(5 + PATIENCE)) == "failed:1:ErrorKind.Connect "
+    assert d.next() == 6 + PATIENCE
+    d.again(mut p)
+    assert sent(mut p) == "3:2 1:3 "
+    // Both were sent now: the cookie is not set twice.
+    assert told(d.broke(50)) == "cookies:2: "
+    assert told(d.late(50 + PATIENCE)) == "failed:3:ErrorKind.Connect "
+    assert d.open() == 0
+}
+
+test "what is cancelled before it left is over at once" {
+    let d = Desk.new()
+    let p = Pipe {}
+    let _ = d.ask(start(1), false, 5, mut p)
+    let .Some(e) = d.ask(.Cancel(net.ReqId { raw: 1 }), false, 5, mut p) else { assert false; return }
+    assert told([e]) == "failed:1:ErrorKind.Aborted "
+    d.again(mut p)
+    assert sent(mut p) == ""
+    assert d.ask(.Cancel(net.ReqId { raw: 1 }), true, 5, mut p) is .None
+    assert sent(mut p) == ""
+}
+
+test "what is cancelled after it left isn't asked again" {
+    let d = Desk.new()
+    let p = Pipe {}
+    let _ = d.ask(start(1), true, 5, mut p)
+    let _ = d.ask(.Cancel(net.ReqId { raw: 1 }), true, 5, mut p)
+    assert sent(mut p) == "1:1 2:1 "
+    assert told(d.broke(50)) == "failed:1:ErrorKind.Connect "
+}
+
+test "more of an upload goes only where the upload went" {
+    let d = Desk.new()
+    let p = Pipe {}
+    let upload: net.Cmd = .Upload { id: net.ReqId { raw: 1 }, bytes: [1], last: true }
+    let _ = d.ask(upload, true, 5, mut p)
+    assert sent(mut p) == ""
+    let _ = d.ask(start(1, "POST"), true, 5, mut p)
+    let _ = d.ask(upload, true, 5, mut p)
+    assert sent(mut p) == "1:1 4:1 "
+    let _ = d.broke(6)
+    let _ = d.ask(upload, false, 7, mut p)
+    d.again(mut p)
+    assert sent(mut p) == ""
+}
+
+test "a request that is there whenever lood-net dies is given up" {
+    let d = Desk.new()
+    let p = Pipe {}
+    let _ = d.ask(start(1), true, 5, mut p)
+    for _ in 0..2 { assert told(d.broke(6)) == ""; d.again(mut p) }
+    assert sent(mut p) == "1:1 1:1 1:1 "
+    assert told(d.broke(6)) == "failed:1:ErrorKind.Connect "
+}
+
+test "an answer that can't be read is a failure, not a wait" {
+    let d = Desk.new()
+    let p = Pipe {}
+    let _ = d.ask(start(1), true, 5, mut p)
+    let .Some(e) = d.hear(Kind.Head.code(), 1, std.bytes.of_str("{")) else { assert false; return }
+    assert told([e]) == "failed:1:ErrorKind.Protocol "
+    assert d.open() == 0
+}
+
+test "what was delivered is shown to the next lood-net, the last ones of each kind" {
+    let d = Desk.new()
+    let p = Pipe {}
+    for i in 1..MEMORY + 11 {
+        let _ = d.ask(start(i), true, 5, mut p)
+        let _ = says(mut d, head(i), if i == 3 { "f one" } else { "d $i" })
+        let _ = says(mut d, done(i))
+    }
+    let h = d.hello()
+    assert h.v == VERSION && h.role == "page"
+    assert h.frames == ["f one"]
+    assert h.documents.len() == MEMORY && h.documents[MEMORY - 1] == "d ${MEMORY + 10}"
+    let list: Vec<str> = ["a", "b"]
+    remember(mut list, "a")
+    assert list == ["b", "a"]
+}
+
+test "what nobody will ever come for is given back in order" {
+    let d = Desk.new()
+    let p = Pipe {}
+    let id = net.ReqId { raw: 2 }
+    let _ = d.ask(start(1, "POST", "x"), false, 5, mut p)
+    let _ = d.ask(.Cookie { id, url: "http://a.test/", set: "a=1", top: "" }, false, 6, mut p)
+    let _ = d.ask(start(3), false, 7, mut p)
+    assert d.has(1) && d.has(3) && !d.has(4)
+    let back = d.give_back()
+    assert back.len() == 3 && d.open() == 0 && !d.has(1)
+    assert back[0] is .Start { req, .. } && req.method == "POST" && req.body == std.bytes.of_str("x")
+    assert back[1] is .Cookie { set, .. } && set == "a=1"
+    assert back[2] is .Start { id: third, .. } && third.raw == 3
+}

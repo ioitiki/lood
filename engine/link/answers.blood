@@ -1,0 +1,124 @@
+/// What `lood-net` answers a page: the events of a network, as frames.
+namespace link
+
+@derive(std.Json)
+priv struct SayHead {
+    status: u16 = 0
+    status_text: str = ""
+    url: str = ""
+    redirected: bool = false
+    headers: Vec<net.Header> = []
+    protocol: str = ""
+    opaque: bool = false
+    corp_blocked: bool = false
+    cors: bool = false
+    cookies: bool = false
+    navigation_referrer: Option<str> = .None
+    /// For a document or a frame: proof that it was delivered, to show to the `lood-net` after this one.
+    ticket: str = ""
+}
+
+@derive(std.Json)
+priv struct SayFailed { kind: net.ErrorKind = .Connect, message: str = "", cookies: bool = false, blocked_url: str = "" }
+
+@derive(std.Json)
+priv struct SaySocket { protocol: str = "", code: u16 = 0, reason: str = "", clean: bool = false }
+
+/// Whom an event is for. 0 for one that no page hears.
+pub fn event_id(e: net.Event) -> u64 {
+    match e {
+        .Head { id, .. } | .Data { id, .. } | .Done { id, .. } | .Failed { id, .. } | .Cookies { id, .. }
+        | .WsOpened { id, .. } | .WsMessage { id, .. } | .WsClosed { id, .. } => id.raw
+        .UploadReady(id) => id.raw
+        _ => 0
+    }
+}
+
+/// Put an event into what waits for a page, under the number the page gave it. Scripts mustn't see cookies they can't
+/// have, and the page program needn't either: so neither `set-cookie` goes with the head of an answer, nor the
+/// headers that were sent with one that failed.
+pub fn put_event(mut p: Pipe, e: net.Event, id: u64, ticket: str) {
+    match e {
+        .Head { head, .. } => {
+            let headers: Vec<net.Header> = []
+            for h in head.headers {
+                if std.text.eq_ignore_ascii_case(h.name, "set-cookie") || std.text.eq_ignore_ascii_case(h.name, "set-cookie2") { continue }
+                headers.push(net.Header { name: h.name.clone(), value: h.value.clone() })
+            }
+            say(mut p, .Head, id, std.json.encode(SayHead {
+                status: head.status, status_text: head.status_text.clone(), url: head.url.clone(), redirected: head.redirected, headers: move headers
+                protocol: head.protocol.clone(), opaque: head.opaque, corp_blocked: head.corp_blocked, cors: head.cors, cookies: head.cookies
+                navigation_referrer: head.navigation_referrer.clone(), ticket: base.own(ticket)
+            }))
+        }
+        .Data { bytes, .. } => {
+            let from: u64 = 0
+            while from < bytes.len() {
+                let to = std.num.min(from + PIECE, bytes.len())
+                p.put(.Data, id, bytes[from..to], [])
+                from = to
+            }
+        }
+        .Done { bytes, .. } => { let rest = parts(mut p, id, bytes); p.put(.Done, id, bytes[rest..], []) }
+        .WsMessage { text, bytes, .. } => {
+            let rest = parts(mut p, id, bytes)
+            p.put(.WsMessage, id, [if text { 1u8 } else { 0u8 }], bytes[rest..])
+        }
+        .Failed { kind, message, cookies, blocked_url, .. } =>
+            say(mut p, .Failed, id, std.json.encode(SayFailed { kind, message: message.clone(), cookies, blocked_url: blocked_url.clone() }))
+        .Cookies { text, .. } => say(mut p, .Cookies, id, text)
+        .UploadReady(_) => say(mut p, .UploadReady, id, "")
+        .WsOpened { protocol, .. } => say(mut p, .WsOpened, id, std.json.encode(SaySocket { protocol: protocol.clone() }))
+        .WsClosed { code, reason, clean, .. } => say(mut p, .WsClosed, id, std.json.encode(SaySocket { code, reason: reason.clone(), clean }))
+        _ => {}
+    }
+}
+
+priv fn say(mut p: Pipe, kind: Kind, id: u64, text: str) { p.put(kind, id, std.bytes.of_str(text), []) }
+
+/// All of it but the last piece. Answers where that one starts.
+priv fn parts(mut p: Pipe, id: u64, bytes: [u8]) -> u64 {
+    let from: u64 = 0
+    while bytes.len - from > PIECE {
+        p.put(.Part, id, bytes[from..from + PIECE], [])
+        from += PIECE
+    }
+    from
+}
+
+/// The event in a frame, and the ticket if there is one. `before` is what came in parts. `None` when it can't be read.
+pub fn event_of(kind: Kind, raw: u64, body: [u8], move before: Vec<u8>) -> Option<(net.Event, str)> {
+    let id = net.ReqId { raw }
+    match kind {
+        .Head => {
+            let .Ok(h) = move (try std.json.decode_bytes<SayHead>(body)) else { return .None }
+            .Some((.Head { id, head: net.Head {
+                status: h.status, status_text: h.status_text.clone(), url: h.url.clone(), redirected: h.redirected, headers: h.headers.clone()
+                protocol: h.protocol.clone(), opaque: h.opaque, corp_blocked: h.corp_blocked, cors: h.cors, cookies: h.cookies
+                navigation_referrer: h.navigation_referrer.clone()
+            } }, h.ticket.clone()))
+        }
+        .Data => .Some((.Data { id, bytes: std.slice.to_vec(body) }, ""))
+        .Done => { before.push_bytes(body); .Some((.Done { id, bytes: move before }, "")) }
+        .Failed => {
+            let .Ok(f) = move (try std.json.decode_bytes<SayFailed>(body)) else { return .None }
+            .Some((.Failed { id, kind: f.kind, message: f.message.clone(), cookies: f.cookies, blocked_url: f.blocked_url.clone() }, ""))
+        }
+        .Cookies => .Some((.Cookies { id, text: base.own(std.bytes.to_str(body) ?? "") }, ""))
+        .UploadReady => .Some((.UploadReady(id), ""))
+        .WsOpened => {
+            let .Ok(w) = move (try std.json.decode_bytes<SaySocket>(body)) else { return .None }
+            .Some((.WsOpened { id, protocol: w.protocol.clone() }, ""))
+        }
+        .WsMessage => {
+            if body.len == 0 { return .None }
+            before.push_bytes(body[1..])
+            .Some((.WsMessage { id, text: body[0] == 1, bytes: move before }, ""))
+        }
+        .WsClosed => {
+            let .Ok(w) = move (try std.json.decode_bytes<SaySocket>(body)) else { return .None }
+            .Some((.WsClosed { id, code: w.code, reason: w.reason.clone(), clean: w.clean }, ""))
+        }
+        _ => .None
+    }
+}

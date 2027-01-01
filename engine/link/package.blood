@@ -1,0 +1,6 @@
+/// What a page and `lood-net` say to each other, used by both of them.
+Package {
+    name: "link"
+    caps: []
+    deps: [Dep { name: "base" }, Dep { name: "net" }]
+}

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs the tests of the engine's packages on the engine as we patched it: upstream's own, most of them in files that
 # tools/vendor.sh leaves out of engine/vendor/, and ours, which are the files lood_*_tests.blood in there.
-# `page` names our page program in engine/page/, with the tests in there.
+# `page` names our page program in engine/page/, `keeper` the one in engine/keeper/, and `link` what they say to each
+# other, with the tests in there.
 #   tools/engine-tests.sh [PACKAGE...]     inside `nix develop`; a folder in a package works too, as in engine/js
 # Exit 1 when a test fails that engine/tests.known doesn't list, or when the tests of a package can't be loaded.
 #
@@ -16,7 +17,7 @@ cd "$(dirname "$0")/.."
 root=$PWD; known=$root/engine/tests.known; upstream=$root/.cache/upstream
 # The longest first, so that none of them is left for the end.
 quick=(engine/js layout netio print extract css paint fonts raster net image tls12 webgl avif
-    html dom webcrypto unorm base vp8)
+    html dom webcrypto unorm base vp8 keeper link)
 at_once=3 # Each run uses several cores by itself, and up to 3 GB.
 limit=120 # Seconds for one test. The compiler gives 30, and a test that takes 15 alone went past that on a busy machine.
 
@@ -30,8 +31,8 @@ for u in engine blood; do
 done
 if [ $# = 0 ]; then set -- "${quick[@]}"; fi
 set -- "${@%/}"
-# Where a package is in the workspace: the page program is our own and lies beside what we fetched.
-place() { if [ "$1" = page ]; then echo page; else echo "vendor/$1"; fi; }
+# Where a package is in the workspace: what is our own lies beside what we fetched.
+place() { case $1 in page|keeper|link) echo "$1";; *) echo "vendor/$1";; esac; }
 for p in "$@"; do [ -d "engine/$(place "$p")" ] || { echo "unknown package: $p" >&2; exit 2; }; done
 
 mkdir -p .cache
@@ -43,12 +44,12 @@ trap 'exit 130' INT TERM
 # Makes a workspace with the tests of one package. Each package gets its own: two runs in one folder cancel each other,
 # and a run loads the whole workspace, so a file of another package that can't be loaded would refuse this one too.
 workspace() { # package folder
-    local p=$1 to=$2 from f
+    local p=$1 to=$2 from f own
     mkdir -p "$to"
-    cp -r --reflink=auto engine/{package.lock,workspace.blood,page} "$to/"
+    cp -r --reflink=auto engine/{package.lock,workspace.blood,page,link,keeper} "$to/"
     rsync -a --exclude=.blood engine/vendor "$to/"
-    # The page program uses nearly every package, and the compiler would take its tests along with each.
-    if [ "$p" != page ]; then rm -f "$to"/page/*_tests.blood; fi
+    # Our programs use many packages, and the compiler would take their tests along with each.
+    for own in page link keeper; do if [ "$p" != "$own" ]; then rm -f "$to/$own"/*_tests.blood; fi; done
     # Some tests read sources and examples from where upstream has them.
     ln -s vendor "$to/pkg"; ln -s "$upstream/engine/tests" "$to/tests"
     # The packages come from two repositories; no name is in both.

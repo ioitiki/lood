@@ -1,0 +1,149 @@
+/// What a page asks of `lood-net`: the commands it has for a network, as frames.
+namespace link
+
+/// All of a `net.Request` but its body and what only matters to a network inside the page: who watches the traffic
+/// there, and what it tells them. Nobody watches in `lood-net`, which also answers sooner for it.
+@derive(std.Json)
+priv struct AskRequest {
+    chain: net.Chain = net.Chain {}
+    priority: net.Priority = .Auto
+    url: str = ""
+    method: str = "GET"
+    headers: Vec<net.Header> = []
+    byte_fields: Vec<net.Header> = []
+    cookies: Option<str> = .None
+    dest: net.Dest = .Other
+    mode: net.Mode = .NoCors
+    credentials: net.Credentials = .Include
+    redirect: net.Redirect = .Follow
+    worker_policy: Option<net.CspRedirectPolicy> = .None
+    object_policy: Option<net.CspRedirectPolicy> = .None
+    csp_redirect: Option<net.CspRedirectPolicy> = .None
+    referrer: str = ""
+    referer_source: str = ""
+    referer_policy: str = ""
+    force_preflight: bool = false
+    non_replayable: bool = false
+    top: str = ""
+    above: Vec<str> = []
+    cache: net.CacheMode = .Default
+    timeout_ms: u64 = 0
+    stream: bool = false
+}
+
+@derive(std.Json)
+priv struct AskCookie { url: str = "", set: str = "", top: str = "", above: Vec<str> = [] }
+
+@derive(std.Json)
+priv struct AskSocket { url: str = "", protocols: Vec<str> = [], origin: str = "" }
+
+@derive(std.Json)
+priv struct AskClose { code: u16 = 0, reason: str = "" }
+
+/// Whether an address is one for `lood-net`. Files, fonts and `data:` stay with the page's own network.
+priv fn from_the_web(url: str) -> bool {
+    let u = url.trim()
+    for scheme in ["http:", "https:", "ws:", "wss:"] {
+        if u.len() >= scheme.len() && u.is_char_boundary(scheme.len()) && std.text.eq_ignore_ascii_case(u[..scheme.len()], scheme) { return true }
+    }
+    false
+}
+
+/// Whether a command begins something at `lood-net`. What goes on with something (an upload, a cancel) goes where that is.
+pub fn begins_there(c: net.Cmd) -> bool {
+    match c {
+        .Start { req, .. } => from_the_web(req.url)
+        .Cookie { url, .. } => from_the_web(url)
+        .WsOpen { .. } => true
+        _ => false
+    }
+}
+
+priv fn flagged(kind: Kind, id: net.ReqId, flag: bool, bytes: [u8]) -> std.bytes.Bytes {
+    frame(kind, id.raw, [if flag { 1u8 } else { 0u8 }], bytes)
+}
+
+/// The frame of a command; empty for one that `lood-net` doesn't take.
+pub fn ask_frame(c: net.Cmd) -> std.bytes.Bytes {
+    match c {
+        .Start { id, req } => {
+            let text = std.json.encode(AskRequest {
+                chain: req.chain, priority: req.priority, url: req.url.clone(), method: req.method.clone(), headers: req.headers.clone()
+                byte_fields: req.byte_fields.clone(), cookies: req.cookies.clone(), dest: req.dest, mode: req.mode, credentials: req.credentials
+                redirect: req.redirect, worker_policy: req.worker_policy.clone(), object_policy: req.object_policy.clone()
+                csp_redirect: req.csp_redirect.clone(), referrer: req.referrer.clone(), referer_source: req.referer_source.clone()
+                referer_policy: req.referer_policy.clone(), force_preflight: req.force_preflight, non_replayable: req.non_replayable
+                top: req.top.clone(), above: req.above.clone(), cache: req.cache, timeout_ms: req.timeout_ms, stream: req.stream
+            })
+            let head = std.bytes.Bytes.with_capacity(4 + text.len())
+            head.push_u32_le(text.len().to_u32())
+            head.push_str(text)
+            frame(.Start, id.raw, head, req.body)
+        }
+        .Cancel(id) => frame(.Cancel, id.raw, [], [])
+        .Cookie { id, url, set, top, above } =>
+            frame(.Cookie, id.raw, std.bytes.of_str(std.json.encode(AskCookie { url: url.clone(), set: set.clone(), top: top.clone(), above: above.clone() })), [])
+        .Upload { id, bytes, last } => flagged(.Upload, id, last, bytes)
+        .WsOpen { id, url, protocols, origin, .. } =>
+            frame(.WsOpen, id.raw, std.bytes.of_str(std.json.encode(AskSocket { url: url.clone(), protocols: protocols.clone(), origin: origin.clone() })), [])
+        .WsSend { id, text, bytes } => flagged(.WsSend, id, text, bytes)
+        .WsClose { id, code, reason } => frame(.WsClose, id.raw, std.bytes.of_str(std.json.encode(AskClose { code, reason: reason.clone() })), [])
+        _ => std.bytes.Bytes.new()
+    }
+}
+
+/// The command in a frame. `None` when it can't be read, or when a page has no business to send such a frame.
+pub fn ask_of(kind: Kind, raw: u64, body: [u8]) -> Option<net.Cmd> {
+    let id = net.ReqId { raw }
+    match kind {
+        .Start => {
+            if body.len < 4 { return .None }
+            let n = std.bytes.load_u32_le(body, 0).to_u64()
+            if 4 + n > body.len { return .None }
+            let .Ok(r) = move (try std.json.decode_bytes<AskRequest>(body[4..4 + n])) else { return .None }
+            .Some(.Start { id, req: net.Request {
+                chain: r.chain, priority: r.priority, url: r.url.clone(), method: r.method.clone(), headers: r.headers.clone()
+                byte_fields: r.byte_fields.clone(), cookies: r.cookies.clone(), body: std.slice.to_vec(body[4 + n..]), dest: r.dest, mode: r.mode
+                credentials: r.credentials, redirect: r.redirect, worker_policy: r.worker_policy.clone(), object_policy: r.object_policy.clone()
+                csp_redirect: r.csp_redirect.clone(), referrer: r.referrer.clone(), referer_source: r.referer_source.clone()
+                referer_policy: r.referer_policy.clone(), force_preflight: r.force_preflight, non_replayable: r.non_replayable
+                top: r.top.clone(), above: r.above.clone(), cache: r.cache, timeout_ms: r.timeout_ms, stream: r.stream
+            } })
+        }
+        .Cancel => .Some(.Cancel(id))
+        .Cookie => {
+            let .Ok(c) = move (try std.json.decode_bytes<AskCookie>(body)) else { return .None }
+            .Some(.Cookie { id, url: c.url.clone(), set: c.set.clone(), top: c.top.clone(), above: c.above.clone() })
+        }
+        .Upload => if body.len == 0 { .None } else { .Some(.Upload { id, bytes: std.slice.to_vec(body[1..]), last: body[0] == 1 }) }
+        .WsOpen => {
+            let .Ok(w) = move (try std.json.decode_bytes<AskSocket>(body)) else { return .None }
+            .Some(.WsOpen { inspect: false, id, url: w.url.clone(), protocols: w.protocols.clone(), origin: w.origin.clone() })
+        }
+        .WsSend => if body.len == 0 { .None } else { .Some(.WsSend { id, text: body[0] == 1, bytes: std.slice.to_vec(body[1..]) }) }
+        .WsClose => {
+            let .Ok(w) = move (try std.json.decode_bytes<AskClose>(body)) else { return .None }
+            .Some(.WsClose { id, code: w.code, reason: w.reason.clone() })
+        }
+        _ => .None
+    }
+}
+
+/// The first frame of every connection. A page that had another `lood-net` before shows what that one had delivered to
+/// it: see `Head.ticket`.
+@derive(std.Json)
+pub struct Hello {
+    pub v: u32 = 0
+    /// "page" or "window".
+    pub role: str = ""
+    pub documents: Vec<str> = []
+    pub frames: Vec<str> = []
+}
+
+/// What a window asks. `site` is a registrable domain, and empty for all there is.
+@derive(std.Json)
+pub struct Order { pub op: str = "", pub site: str = "" }
+
+/// It is done, and on disk.
+@derive(std.Json)
+pub struct Obeyed { pub ok: bool = false }

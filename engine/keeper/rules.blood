@@ -1,0 +1,42 @@
+/// What the network has of a site, and how it is forgotten. Everything that asks the network's own tables for it is here.
+namespace keeper
+
+fn same_site(host: str, site: str) -> bool { net.site_of(host) == site }
+
+/// A cookie of the site, or one that another site keeps under it. "" is every site.
+fn cookie_is_of(c: net.Cookie, site: str) -> bool {
+    if site == "" || same_site(c.domain, site) { return true }
+    let at = c.partition.find("://") ?? return false
+    same_site(c.partition[at + 3..], site)
+}
+
+fn forget_cookies(mut jar: net.Jar, site: str, now: i64) {
+    let kept = jar.all(now)
+    jar.clear()
+    for c in kept { if !cookie_is_of(c, site) { jar.put(c.clone(), now) } }
+}
+
+/// The copies in memory all go: which of them a site had a hand in isn't written on them.
+fn forget_cached(mut io: net.Io, site: str) {
+    let _ = site
+    io.cache = net.Cache.new(io.config.cache_bytes, io.config.cache_dir)
+}
+
+/// A session of TLS is as good as a cookie to know somebody again. Who has asked for a site now gets an error.
+fn forget_connections(mut io: net.Io, site: str) needs { std.sys.Net, std.sys.Poll } {
+    for c in 0..io.conns.len_linear() {
+        if !io.conns[c].live || !(site == "" || same_site(io.conns[c].host, site)) { continue }
+        // Else the network would take it for a server that closed early, and ask again.
+        io.conns[c].used = false
+        io.conn_fail(c.to_u32(), .Aborted, "signed out")
+    }
+    if !io.roots.is_empty() { io.roots[0].reset_sessions() }
+    io.permissions = []
+}
+
+/// A request that is waiting or under way for the site would bring new cookies with its answer.
+fn forget_requests(mut io: net.Io, site: str) needs { std.sys.Net, std.sys.Poll } {
+    for j in 0..io.jobs.len() {
+        if !(io.jobs[j].phase is .Free) && (site == "" || same_site(io.jobs[j].url.host, site)) { io.job_fail(j.to_u32(), .Aborted, "signed out") }
+    }
+}

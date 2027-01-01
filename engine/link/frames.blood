@@ -1,0 +1,128 @@
+/// What a page and `lood-net` say to each other, as frames on a socket: `[u32 LE length of body][u8 kind][u64 LE
+/// request][body]`. It is the same as between a page thread and its I/O thread, but for a network that all pages share.
+namespace link
+
+/// What both programs have to agree on. Another number in the first frame ends the connection.
+pub const VERSION: u32 = 1
+
+/// The length of what stands before the body of a frame.
+pub const HEAD: u64 = 13
+
+/// A frame longer than this is no frame but a mistake, or worse.
+pub const MAX_FRAME: u64 = 1_073_741_824
+
+/// What is long goes in pieces of this size, so that a picture of 30 kB needn't wait for a film.
+pub const PIECE: u64 = 262_144
+
+/// The kinds of frames. From 70 to 79 there is room for what pages keep in `localStorage`.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Hello
+    // What a page asks.
+    Start, Cancel, Cookie, Upload, WsOpen, WsSend, WsClose
+    // What it hears. A `Part` belongs before the bytes of the next `Done` or `WsMessage` of the same request.
+    Head, Data, Part, Done, Failed, Cookies, UploadReady, WsOpened, WsMessage, WsClosed
+    // What a window asks, and what it hears.
+    Order, Obeyed
+}
+
+const KINDS: [(Kind, u8); 20] = [
+    (.Hello, 0)
+    (.Start, 1), (.Cancel, 2), (.Cookie, 3), (.Upload, 4), (.WsOpen, 5), (.WsSend, 6), (.WsClose, 7)
+    (.Head, 16), (.Data, 17), (.Part, 18), (.Done, 19), (.Failed, 20), (.Cookies, 21), (.UploadReady, 22)
+    (.WsOpened, 23), (.WsMessage, 24), (.WsClosed, 25)
+    (.Order, 64), (.Obeyed, 65)
+]
+
+pub fn Kind.code(k: Kind) -> u8 {
+    for pair in KINDS { if pair.0 == k { return pair.1 } }
+    255
+}
+
+pub fn Kind.of(code: u8) -> Option<Kind> {
+    for pair in KINDS { if pair.1 == code { return .Some(pair.0) } }
+    .None
+}
+
+/// Put a frame behind what is in `b`. The body may come in two parts, to spare a copy of the longer one.
+pub fn put_frame(mut b: std.bytes.Bytes, kind: Kind, id: u64, first: [u8], rest: [u8]) {
+    b.push_u32_le((first.len + rest.len).to_u32())
+    b.push_byte(kind.code())
+    b.push_u64_le(id)
+    b.push_bytes(first)
+    b.push_bytes(rest)
+}
+
+pub fn frame(kind: Kind, id: u64, first: [u8], rest: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(HEAD + first.len + rest.len)
+    put_frame(mut b, kind, id, first, rest)
+    b
+}
+
+/// Where the next frame is in what has come so far.
+@derive(Copy, Eq, Show)
+pub enum Next {
+    /// The body is from `from` up to `to`. A kind nobody knows is skipped by the reader.
+    Whole { kind: u8, id: u64, from: u64, to: u64 }
+    /// There must be this many bytes from the start of the frame on, and there aren't yet.
+    Part(u64)
+    /// Longer than any frame may be.
+    Bad
+}
+
+pub fn next_frame(b: [u8], at: u64) -> Next {
+    if b.len < at + HEAD { return .Part(HEAD) }
+    let length = std.bytes.load_u32_le(b, at).to_u64()
+    if length > MAX_FRAME { return .Bad }
+    if b.len < at + HEAD + length { return .Part(HEAD + length) }
+    .Whole { kind: b[at + 4], id: std.bytes.load_u64_le(b, at + 5), from: at + HEAD, to: at + HEAD + length }
+}
+
+/// What waits to go out over a socket that takes only as much as it likes. Kept in blocks, so that sending the first
+/// of 60 MB doesn't move the rest.
+pub struct Pipe {
+    priv blocks: Vec<std.bytes.Bytes> = []
+    /// So much of the first block is out.
+    priv sent: u64 = 0
+    priv size: u64 = 0
+}
+
+/// A block takes frames until it has this much.
+const BLOCK: u64 = 65_536
+
+pub fn Pipe.new() -> Pipe { Pipe {} }
+
+pub fn Pipe.len(p: Pipe) -> u64 { p.size }
+
+pub fn Pipe.put(mut p: Pipe, kind: Kind, id: u64, first: [u8], rest: [u8]) {
+    let n = p.blocks.len()
+    if n == 0 || p.blocks[n - 1].len() >= BLOCK {
+        p.blocks.push(frame(kind, id, first, rest))
+    } else { put_frame(mut p.blocks[n - 1], kind, id, first, rest) }
+    p.size += HEAD + first.len + rest.len
+}
+
+/// A frame that is made already.
+pub fn Pipe.put_made(mut p: Pipe, made: [u8]) {
+    let b = std.bytes.Bytes.with_capacity(made.len)
+    b.push_bytes(made)
+    p.blocks.push(move b)
+    p.size += made.len
+}
+
+/// The bytes to send next; none when all is out.
+pub fn Pipe.front(p: Pipe) -> [u8] from { p } {
+    if p.blocks.is_empty() { return [] }
+    p.blocks[0].view_range(p.sent, p.blocks[0].len())
+}
+
+/// So many of them are out.
+pub fn Pipe.went(mut p: Pipe, n: u64) {
+    p.sent += n
+    p.size -= n
+    if p.sent < p.blocks[0].len() { return }
+    p.sent = 0
+    let _ = try p.blocks.remove(0)
+}
+
+pub fn Pipe.clear(mut p: Pipe) { p = Pipe {} }

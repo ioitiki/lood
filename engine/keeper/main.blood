@@ -1,0 +1,172 @@
+/// `lood-net`: the network of all pages of one profile, and what is kept of it. A page that dies takes nothing with it,
+/// and signing in on one page is signing in on all. It knows nothing of windows but that one may ask it to forget.
+///
+///     lood-net --socket PATH [--profile DIR] [--cache DIR] [--linger MS]
+namespace keeper
+
+struct Options {
+    socket: str = ""
+    /// "" keeps nothing: all is in memory and gone at the end.
+    profile: str = ""
+    cache: str = ""
+    /// So long it stays when the last page has gone. Three times as long it waits for the first.
+    linger_ms: u64 = 10_000
+}
+
+fn options(args: Vec<str>) -> Option<Options> {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        if i + 1 >= args.len() { return .None }
+        let v = args[i + 1].clone()
+        match args[i] {
+            "--socket" => o.socket = move v
+            "--profile" => o.profile = move v
+            "--cache" => o.cache = move v
+            "--linger" => o.linger_ms = std.num.min(std.num.parse_u64(v) ?? return .None, 86_400_000)
+            _ => return .None
+        }
+        i += 2
+    }
+    if o.socket == "" { return .None }
+    .Some(move o)
+}
+
+/// Make a folder and what is missing above it, for nobody but us.
+fn private_folder(path: str) needs { std.os.Libc } {
+    if path == "" || path == "/" || (try std.os.mkdir(path, 0o700)) is .Ok(_) { return }
+    let above = std.path.parent(path) ?? return
+    if above == "" || above == path { return }
+    private_folder(above)
+    let _ = try std.os.mkdir(path, 0o700)
+}
+
+@derive(Copy, Eq)
+enum Claim { Ours, Taken, Without }
+
+/// Take the profile for ourselves, for as long as we live. Two that write the same files would each lose what the
+/// other knows.
+fn claim(dir: str, mut lock: Vec<std.os.Fd>) -> Claim needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    let path = std.path.join(dir, "lock")
+    let fd = std.os.open(path, std.os.O_RDWR | std.os.O_CREAT, 0o600) catch { std.os.Errno { code } => {
+        std.sys.Stdio.eprintln("lood-net: $path: ${std.os.Errno { code }.message()}. Nothing is kept")
+        return .Without
+    } }
+    if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Err(_) { std.os.close_quiet(move fd); return .Taken }
+    let _ = try std.os.fchmod(fd.borrow().raw_fd(), 0o600)
+    lock.push_linear(move fd)
+    // A folder that was there already may have been open to others.
+    if move (try std.os.open(dir, std.os.O_RDONLY, 0)) is .Ok(d) {
+        let _ = try std.os.fchmod(d.borrow().raw_fd(), 0o700)
+        std.os.close_quiet(move d)
+    }
+    .Ours
+}
+
+/// What tickets are made with lasts as long as the profile, or else as long as we do.
+fn seal_key(dir: str) -> Vec<u8> needs { std.os.Libc, std.sys.Random } {
+    let path = std.path.join(dir, "key")
+    if dir != "" {
+        sweep(dir, "key")
+        let b = std.bytes.Bytes.new()
+        if (try std.os.read_file(path, mut b)) is .Ok(_) && b.len() == 32 { return b.into_vec() }
+    }
+    // The system's generator failing is not something a program can go on from.
+    let key = std.sys.Random.bytes(32) ?? []
+    assert key.len() == 32
+    if dir != "" { let _ = try std.os.save_atomic(path, key) }
+    key
+}
+
+/// Whether another one listens there. Without a lock that is the only way to know.
+fn answers(path: str) -> bool needs { std.os.Libc } {
+    let .Ok(fd) = move (try std.os.unix_connect(path)) else { return false }
+    std.os.close_quiet(move fd)
+    true
+}
+
+/// Listen at `path`. A socket that is there is left from one that died.
+fn ear_at(path: str) -> Option<std.os.Fd> needs { std.os.Libc, std.sys.Stdio } {
+    private_folder(std.path.parent(path) ?? "")
+    std.os.unlink_bytes_quiet(std.bytes.of_str(path))
+    let ear = std.os.unix_listen_with_mode(path, 128, 0o600) catch { std.os.Errno { code } => {
+        std.sys.Stdio.eprintln("lood-net: can't listen at $path: ${std.os.Errno { code }.message()}")
+        return .None
+    } }
+    if (try std.os.set_nonblocking(ear)) is .Err(_) { std.os.close_quiet(move ear); return .None }
+    .Some(move ear)
+}
+
+fn run(o: Options, sure: bool, ear: std.os.Fd) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Signals, std.os.Libc, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    // Before there are other threads, which would get the signals otherwise.
+    let signals = std.sys.Signals.open([.Term, .Int, .Hup]) ?? return false
+    let dir = if sure { o.profile.clone() } else { "" }
+    let config = net.host_paths(net.Config { cache_dir: o.cache.clone(), allow_file: false })
+    let events = std.sync.Channel.unbounded<net.Event>()
+    let sink = events.sink()
+    let boot = std.sync.Channel.unbounded<net.Boot>()
+    let syncs = std.sync.Channel.unbounded<str>()
+    let fine = match move (try net.io_open(config, sink, boot)) {
+        .Err(e) => { std.sys.Stdio.eprintln("lood-net: $e"); false }
+        .Ok(opened) => {
+            let io = opened
+            let (cookies, was) = Journal.open(if dir == "" { "" } else { std.path.join(dir, "cookies") })
+            if dir != "" { sweep(dir, "cookies") }
+            recall_cookies(mut io.jar, was)
+            cookies.start(was, cookie_lines(io.jar, io.unix), io.now)
+            io.jar.watch_changes()
+            let _ = try std.sys.Poll.register_fd(mut io.poller, ear.borrow(), std.sys.Token { raw: TOKEN_EAR }, std.sys.Interest.of(.Readable))
+            if std.sys.Signals.poll_fd(signals) is .Some(fd) { let _ = try std.sys.Poll.register_fd(mut io.poller, fd, std.sys.Token { raw: TOKEN_SIGNAL }, std.sys.Interest.of(.Readable)) }
+            let linger = o.linger_ms * 1_000_000
+            let k = Keeper { lines: Vec.new_linear<Line>(), cookies: move cookies, key: seal_key(dir), alone_ns: io.now, patience_ns: linger * 3, linger_ns: linger }
+            let served = scope {
+                let t = fork { sync_files(syncs) }
+                let served = k.serve(mut io, events, ear, signals, syncs)
+                std.sync.Channel.close(syncs)
+                std.tasks.Task.join_ok(move t)
+                served
+            }
+            let Keeper { lines, cookies, .. } = move k
+            cookies.close()
+            Vec.drain_with(move lines, { move l => l.discard() })
+            io.close()
+            served
+        }
+    }
+    syncs.release()
+    std.sync.Channel.close_drain(move boot, { move b => b.release() })
+    sink.release()
+    events.release()
+    let _ = try std.sys.Signals.close(move signals)
+    fine
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let .Some(o) = options(std.os.args()) else {
+            std.sys.Stdio.eprintln("usage: lood-net --socket PATH [--profile DIR] [--cache DIR] [--linger MS]")
+            return 2
+        }
+        let lock = Vec.new_linear<std.os.Fd>()
+        let claimed = Claim.Without
+        if o.profile != "" {
+            private_folder(o.profile)
+            claimed = claim(o.profile, mut lock)
+        }
+        let code: u8 = 3
+        if claimed == .Ours || (claimed == .Without && !answers(o.socket)) {
+            match move ear_at(o.socket) {
+                .None => code = 1
+                .Some(ear) => {
+                    code = if run(o, claimed == .Ours, ear) { 0 } else { 1 }
+                    // Before the lock goes: after it this may be the socket of another.
+                    std.os.unlink_bytes_quiet(std.bytes.of_str(o.socket))
+                    std.os.close_quiet(move ear)
+                }
+            }
+        }
+        Vec.drain_with(move lock, { move fd => std.os.close_quiet(move fd) })
+        code
+    }
+}

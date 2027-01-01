@@ -438,6 +438,26 @@
      p.host.enter(back)
      0
  }
+--- a/netio/conn.blood
++++ b/netio/conn.blood
+@@ -26,7 +26,7 @@
+ /// More than this left of a body nobody wants, and the connection is closed instead.
+ priv const DRAIN_MAX: u64 = 65_536
+ priv const READ_SIZE: u64 = 131_072
+-priv const MAIN_ATTEMPT: u64 = 255
++pub const MAIN_ATTEMPT: u64 = 255
+ 
+ /// Vectors that hold linear things (`fd`, `outer`, `inner`, `h2`) hold none or one of them.
+ pub struct Conn {
+@@ -94,7 +94,7 @@
+     Vec.drain_with(move fd, { move f => std.sys.Net.close_quiet(move f) })
+ }
+ 
+-priv fn conn_token(ci: u32, gen: u32, attempt: u64) -> std.sys.Token {
++pub fn conn_token(ci: u32, gen: u32, attempt: u64) -> std.sys.Token {
+     std.sys.Token { raw: TOKEN_CONN | (gen.to_u64() << 32) | (attempt << 24) | ci.to_u64() }
+ }
+ 
 --- a/netio/exchange.blood
 +++ b/netio/exchange.blood
 @@ -156,7 +156,7 @@
@@ -527,3 +547,61 @@
              let .Some(s) = (try std.sys.Fs.stat(path)).ok() else { watch.valid = false; continue }
              if s.kind is .Dir { dirs.push(move path); continue }
              if supported && s.kind is .File {
+--- a/netio/io.blood
++++ b/netio/io.blood
+@@ -11,8 +11,8 @@
+ priv const NONE: u32 = 0xffff_ffff
+ priv const WAKE: u64 = 1
+ /// Token layout: kind in the top bits, then generation, attempt and slot.
+-priv const TOKEN_CONN: u64 = 1u64 << 62
+-priv const TOKEN_DNS: u64 = 1u64 << 61
++pub const TOKEN_CONN: u64 = 1u64 << 62
++pub const TOKEN_DNS: u64 = 1u64 << 61
+ priv const MAX_SOCKETS: u64 = 512
+ priv const SEC: u64 = 1_000_000_000
+ 
+@@ -237,7 +237,7 @@
+     }
+ }
+ 
+-priv fn io_open(config: net.Config, events: std.sync.Sink<net.Event>, boot: std.sync.Channel<net.Boot>) -> Io
++pub fn io_open(config: net.Config, events: std.sync.Sink<net.Event>, boot: std.sync.Channel<net.Boot>) -> Io
+     needs { std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+     let rng = Entropy { pool: [], at: 0 }
+     let seed: [u8; 32] = [0u8; 32]
+@@ -356,7 +356,7 @@
+ pub fn Io.soon(mut io: Io, at: u64) { if at < io.next { io.next = at } }
+ 
+ /// Give waiting jobs their connections until nothing changes.
+-priv fn Io.settle(mut io: Io)
++pub fn Io.settle(mut io: Io)
+     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
+     let rounds: u64 = 0
+     while !io.dirty.is_empty() && rounds < 10_000 {
+@@ -381,7 +381,7 @@
+ }
+ 
+ /// Everything whose time has come, and when to look next.
+-priv fn Io.tick(mut io: Io) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
++pub fn Io.tick(mut io: Io) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
+     io.next = std.u64.MAX
+     if !io.font_lock.is_empty_linear() {
+         if io.now >= io.font_expiry { io.release_fonts() }
+@@ -451,7 +451,7 @@
+     io.emit(.Fonts { id, files: move files, watch: move w.entries, index: move index })
+ }
+ 
+-priv fn Io.command(mut io: Io, move c: net.Cmd)
++pub fn Io.command(mut io: Io, move c: net.Cmd)
+     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
+     match move c {
+         .ParkPage(ticket) => park_page(mut io,ticket)
+@@ -622,7 +622,7 @@
+     }
+ }
+ 
+-priv fn Io.dns_event(mut io: Io, i: u64, gen: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
++pub fn Io.dns_event(mut io: Io, i: u64, gen: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+     if i >= io.lookups.len_linear() || !io.lookups[i].live || io.lookups[i].look.gen != gen { return }
+     if io.lookups[i].look.stream { io.dns_stream_event(i); return }
+     for _ in 0..32 {

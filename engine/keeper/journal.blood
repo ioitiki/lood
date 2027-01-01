@@ -1,0 +1,160 @@
+/// A file of lines that is only ever added to, until it is written anew. What was written survives the end of this
+/// program at any moment; what was synced survives the end of the machine. It knows nothing of what the lines say.
+namespace keeper
+
+linear struct Journal {
+    /// "" keeps nothing.
+    path: str
+    /// None or one: the file, open to add to it.
+    fd: Vec<std.os.Fd>
+    /// Lines that are not in the file yet.
+    lines: std.bytes.Bytes
+    size: u64 = 0
+    /// What the file needed when it was last written anew.
+    need: u64 = 0
+    /// Something in the file is not synced.
+    dirty: bool = false
+    synced_ns: u64 = 0
+    /// The file lacks lines: it took no more. Until it can be written anew, all is in memory only.
+    lame: bool = false
+    retry_ns: u64 = 0
+    said: bool = false
+}
+
+/// A file up to this size is never too long.
+const ROOM: u64 = 4_194_304
+const SYNC_EVERY: u64 = 1_000_000_000
+const RETRY_EVERY: u64 = 30_000_000_000
+
+/// A file nobody can have put there by accident is not read: it could be a device without an end.
+fn Journal.open(path: str) -> (Journal, std.bytes.Bytes) needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    let j = Journal { path: base.own(path), fd: Vec.new_linear<std.os.Fd>(), lines: std.bytes.Bytes.new() }
+    let text = std.bytes.Bytes.new()
+    if path == "" { return (move j, move text) }
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => {
+            if !(st.kind is .File) { j.give_up("it is no file"); return (move j, move text) }
+            if (try std.os.read_file(path, mut text)) is .Err(e) {
+                // What can't be read now may be fine the next time. So it isn't replaced either.
+                j.give_up(e.message())
+                text.clear()
+            }
+        }
+        .Err(_) => {}
+    }
+    (move j, move text)
+}
+
+/// Keep nothing from now on.
+fn Journal.give_up(mut j: Journal, why: str) needs { std.sys.Stdio } {
+    j.complain(why)
+    j.path = ""
+}
+
+fn Journal.complain(mut j: Journal, why: str) needs { std.sys.Stdio } {
+    if j.said { return }
+    j.said = true
+    std.sys.Stdio.eprintln("lood-net: ${j.path}: $why. What changes is kept in memory only")
+}
+
+fn Journal.note(mut j: Journal, line: str) {
+    if j.path == "" || j.lame { return }
+    j.lines.push_str(line)
+    j.lines.push_byte('\n')
+}
+
+/// Put the noted lines into the file. They need not be on the disk itself yet: see `tick`.
+fn Journal.write(mut j: Journal, now: u64) needs { std.os.Libc, std.sys.Stdio } {
+    if j.lines.is_empty() { return }
+    let lines = std.mem.replace(mut j.lines, std.bytes.Bytes.new())
+    if j.fd.is_empty_linear() { j.fail_at(now, "it is not open"); return }
+    match try std.os.write_all(j.fd[0], lines) {
+        .Ok(_) => { j.size += lines.len(); j.dirty = true }
+        // Part of it may be there. The next line must not start in the middle of this one, so nothing is added.
+        .Err(e) => j.fail_at(now, e.message())
+    }
+}
+
+fn Journal.fail_at(mut j: Journal, now: u64, why: str) needs { std.sys.Stdio } {
+    j.complain(why)
+    j.lame = true
+    j.retry_ns = now + RETRY_EVERY
+}
+
+/// Whether the file should be written anew: it is mostly of the past, or it lacks something.
+fn Journal.overdue(j: Journal, now: u64) -> bool {
+    j.path != "" && (if j.lame { now >= j.retry_ns } else { j.size > ROOM && j.size / 4 > j.need })
+}
+
+/// Write the file anew, beside and then moved over, with no more than `text`. It is on disk when this answers true.
+fn Journal.renew(mut j: Journal, text: [u8], now: u64) -> bool needs { std.os.Libc, std.sys.Stdio } {
+    if j.path == "" { return true }
+    j.lines.clear()
+    let path = j.path.clone()
+    if (try std.os.save_atomic(path, text)) is .Err(e) { j.fail_at(now, e.message()); return false }
+    j.size = text.len
+    j.need = text.len
+    j.dirty = false
+    j.synced_ns = now
+    if !j.attach() { j.fail_at(now, "it can't be opened"); return false }
+    j.lame = false
+    j.said = false
+    true
+}
+
+/// Open the file as it is to add to it.
+fn Journal.attach(mut j: Journal) -> bool needs { std.os.Libc } {
+    if move (try j.fd.pop_linear()) is .Ok(old) { std.os.close_quiet(move old) }
+    let fd = std.os.open(j.path, std.os.O_WRONLY | std.os.O_APPEND, 0) catch { _ => return false }
+    // A file that was there keeps its mode when it is replaced, and somebody may have opened it to all.
+    let _ = try std.os.fchmod(fd.borrow().raw_fd(), 0o600)
+    j.fd.push_linear(move fd)
+    true
+}
+
+/// Take the file as it is, if that is already all it should be. Otherwise it is written anew.
+fn Journal.start(mut j: Journal, was: [u8], text: [u8], now: u64) needs { std.os.Libc, std.sys.Stdio } {
+    if j.path == "" { return }
+    if was.len > 0 && was == text && j.attach() { j.size = text.len; j.need = text.len; return }
+    let _ = j.renew(text, now)
+}
+
+/// Ask for a sync when one is due. It is done on another thread, since a slow disk would hold up every page. Never
+/// more than one is under way.
+fn Journal.tick(mut j: Journal, now: u64, syncs: std.sync.Channel<str>) {
+    if !j.dirty || now < j.synced_ns + SYNC_EVERY { return }
+    j.synced_ns = now
+    if std.sync.Channel.len(syncs) > 0 { return }
+    if move syncs.try_send(j.path.clone()) is .Ok(_) { j.dirty = false }
+}
+
+/// When to look again.
+fn Journal.next(j: Journal) -> u64 {
+    let at = std.u64.MAX
+    if j.dirty { at = j.synced_ns + SYNC_EVERY }
+    if j.path != "" && j.lame { at = std.num.min(at, j.retry_ns) }
+    at
+}
+
+/// All that was noted is on disk after this, if it can be.
+fn Journal.close(move j: Journal) needs { std.os.Libc } {
+    let Journal { fd, .. } = move j
+    if !fd.is_empty_linear() { let _ = try std.os.sync(fd[0]) }
+    Vec.drain_with(move fd, { move f => std.os.close_quiet(move f) })
+}
+
+/// The thread that syncs. Another descriptor of the same file will do.
+fn sync_files(paths: std.sync.Channel<str>) needs { std.os.Libc } {
+    while move (try paths.recv()) is .Ok(path) {
+        let fd = std.os.open(path, std.os.O_RDONLY, 0) catch { _ => continue }
+        let _ = try std.os.sync(fd)
+        std.os.close_quiet(move fd)
+    }
+}
+
+/// Files that a crash left half written beside `dir/name`. Nobody else writes there, since we have the lock.
+fn sweep(dir: str, name: str) needs { std.os.Libc } {
+    for e in std.os.list_dir(dir) ?? [] {
+        if e.name.starts_with(".$name.blood-tmp-") { std.os.unlink_bytes_quiet(std.bytes.of_str(std.path.join(dir, e.name))) }
+    }
+}

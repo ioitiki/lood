@@ -1,0 +1,90 @@
+/// The connections of pages and windows: who they are, what they said and what waits for them.
+namespace keeper
+
+@derive(Copy, Eq)
+enum Role { Unknown, Page, Window }
+
+struct Line {
+    /// Counts up and is never used twice, and every request has it in its number. So an answer to a page that has gone
+    /// finds nobody, even when another took its place. 0 for a place nobody has.
+    serial: u64 = 0
+    /// One while the line is up.
+    fd: Vec<std.os.Fd>
+    role: Role = .Unknown
+    born_ns: u64 = 0
+    inbox: std.bytes.Bytes
+    outbox: link.Pipe = link.Pipe.new()
+    trust: Trust = Trust {}
+    /// The documents and frames it asked for that haven't begun to come.
+    asked: Map<u64, net.Dest>
+    /// What the poller waits for on its socket.
+    reads: bool = true
+    writes: bool = false
+    /// The socket takes nothing more for now.
+    blocked: bool = false
+    /// It takes less than comes for it. Until it has caught up, nothing is read for it nor from it.
+    full: bool = false
+    /// Hang up when nobody is using it.
+    over: bool = false
+}
+
+/// The page's own number of a request is below the serial of its line.
+const OWN_BITS: u64 = 40
+const OWN: u64 = (1u64 << OWN_BITS) - 1
+const SERIALS: u64 = (1u64 << 24) - 1
+
+/// Tokens of the poller that aren't for the network. What is below is the serial.
+const TOKEN_LINE: u64 = 1u64 << 60
+const TOKEN_EAR: u64 = TOKEN_LINE | (1u64 << 50)
+const TOKEN_SIGNAL: u64 = TOKEN_LINE | (1u64 << 51)
+
+/// More than this waits for a page that doesn't take it, and nothing more is fetched for it.
+const FULL: u64 = 67_108_864
+/// So much goes out to one page before the next has its turn, and comes in.
+const TURN: u64 = 1_048_576
+
+fn line_token(serial: u64) -> std.sys.Token { std.sys.Token { raw: TOKEN_LINE | serial } }
+
+fn Line.discard(move l: Line) needs { std.os.Libc } {
+    let Line { fd, .. } = move l
+    Vec.drain_with(move fd, { move f => std.os.close_quiet(move f) })
+}
+
+/// A picture or a script is longer than the 8 kB a Mac gives a socket unless it is asked for more.
+fn widen(raw: i32) needs { std.os.Libc } {
+    if !(std.os.target() is .MacOs) { return }
+    // SOL_SOCKET with SO_SNDBUF and SO_RCVBUF, in Apple's numbers.
+    for name in [0x1001i32, 0x1002] { let _ = try std.os.Libc.setsockopt(raw, 0xffff, name, std.os.SockOpt { value: 524_288 }, 4) }
+}
+
+/// Read what is there, but no more than a turn. 0 is the end, -1 is nothing yet.
+fn take_in(mut inbox: std.bytes.Bytes, fd: Vec<std.os.Fd>) -> i64 needs { std.os.Libc } {
+    if fd.is_empty_linear() { return 0 }
+    match try inbox.read_from_fd_upto(fd[0], TURN) {
+        .Ok(n) => n.to_i64()
+        .Err(e) => if e.code == std.os.EAGAIN || e.code == std.os.EINTR { -1 } else { 0 }
+    }
+}
+
+@derive(Copy, Eq)
+enum Sent { All, Turn, Blocked, Dead }
+
+/// Send what waits: all of it, or a turn's worth, or as much as the socket takes.
+fn push_out(mut p: link.Pipe, fd: Vec<std.os.Fd>) -> Sent needs { std.os.Libc } {
+    if fd.is_empty_linear() { return .Dead }
+    let out: u64 = 0
+    while p.len() > 0 {
+        if out >= TURN { return .Turn }
+        match try std.os.send(fd[0], p.front()) {
+            .Ok(n) => { p.went(n); out += n }
+            .Err(e) => return if e.code == std.os.EAGAIN { .Blocked } else { .Dead }
+        }
+    }
+    .All
+}
+
+/// Only programs of the same person are let in.
+fn is_ours(fd: std.os.Fd) -> bool needs { std.os.Libc } {
+    let peer = std.os.unix_peer(fd) catch { _ => return false }
+    std.os.current_euid() is .Some(own) && own == peer.uid()
+}

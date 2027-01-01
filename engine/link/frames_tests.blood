@@ -1,0 +1,56 @@
+namespace link
+
+test "a frame is read only when all of it is there" {
+    let b = frame(.Cookie, 0x1122_3344_5566, [1, 2], [3])
+    put_frame(mut b, .Cancel, 7, [], [])
+    assert b.len() == HEAD + 3 + HEAD
+    let bytes: [u8] = b
+    for n in 0..HEAD { assert next_frame(bytes[..n], 0) == .Part(HEAD) }
+    assert next_frame(bytes[..HEAD + 2], 0) == .Part(HEAD + 3)
+    assert next_frame(bytes, 0) == .Whole { kind: 3, id: 0x1122_3344_5566, from: HEAD, to: HEAD + 3 }
+    assert next_frame(bytes, HEAD + 3) == .Whole { kind: 2, id: 7, from: HEAD + 3 + HEAD, to: HEAD + 3 + HEAD }
+    assert next_frame(bytes, bytes.len) == .Part(HEAD)
+}
+
+test "a length beyond all reason is refused before anything is waited for" {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le((MAX_FRAME + 1).to_u32())
+    b.push_byte(1)
+    b.push_u64_le(1)
+    assert next_frame(b, 0) == .Bad
+}
+
+test "every kind has a number of its own, and storage has room" {
+    for a in KINDS {
+        assert Kind.of(a.1) == .Some(a.0)
+        assert a.0.code() == a.1
+        assert a.1 < 70 || a.1 > 79
+        let same: u64 = 0
+        for b in KINDS { if b.1 == a.1 || b.0 == a.0 { same += 1 } }
+        assert same == 1
+    }
+    assert Kind.of(200) is .None
+}
+
+test "a pipe gives back what was put in, however little the socket takes" {
+    let p = Pipe {}
+    let all = std.bytes.Bytes.new()
+    for i in 0..50 {
+        let body: Vec<u8> = []
+        for _ in 0..(i * 997) % 9000 { body.push(i.to_u8()) }
+        p.put(.Data, i, body, [])
+        put_frame(mut all, .Data, i, body, [])
+        if i == 20 { let made = frame(.Done, 9, [5], []); p.put_made(made); all.push_bytes(made) }
+    }
+    assert p.len() == all.len()
+    let got = std.bytes.Bytes.new()
+    let step: u64 = 1
+    while p.len() > 0 {
+        let take = std.num.min(step, p.front().len)
+        got.push_bytes(p.front()[..take])
+        p.went(take)
+        step = (step * 7) % 70_001
+    }
+    assert got.view_of() == all.view_of()
+    assert p.front().len == 0
+}

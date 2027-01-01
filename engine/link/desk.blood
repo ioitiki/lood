@@ -1,0 +1,207 @@
+/// The page's side of the line, without the line: what was asked and isn't answered, what waits while there is no
+/// `lood-net`, and what becomes of it all when one dies. It only keeps books, so that the thread with the socket stays
+/// simple and this can be tested without one.
+namespace link
+
+@derive(Copy, Eq)
+priv enum Sort { Ask, Cookie, Socket }
+
+priv struct Held {
+    sort: Sort
+    /// The frame, as long as it has still to be sent or may be sent again. Empty otherwise.
+    made: std.bytes.Bytes
+    /// It may be sent again after it was sent once.
+    replays: bool
+    /// It waits for a line, until this time. 0 once it was sent.
+    until: u64 = 0
+    /// How often it was sent.
+    tries: u32 = 0
+    /// What came of a long body in parts.
+    parts: Vec<u8> = []
+}
+
+pub struct Desk {
+    priv held: Map<u64, Held>
+    /// Proofs of what was delivered here, for the next `lood-net`.
+    priv documents: Vec<str> = []
+    priv frames: Vec<str> = []
+}
+
+/// So long waits what is asked while there is no line.
+pub const PATIENCE: u64 = 10_000_000_000
+
+/// A request that was there each time `lood-net` died may be what it died of.
+const TRIES: u32 = 3
+
+/// So many documents, and as many frames, are remembered for a page, here and in `lood-net`.
+pub const MEMORY: u64 = 256
+
+/// Put `what` at the end of a list of the last ones, where it is only once.
+pub fn remember(mut list: Vec<str>, what: str) {
+    if list.find_index({ x => x == what }) is .Some(i) { let _ = try list.remove(i) }
+    else if list.len() >= MEMORY { let _ = try list.remove(0) }
+    list.push(base.own(what))
+}
+
+pub fn Desk.new() -> Desk { Desk { held: Map.new() } }
+
+/// What to say first on a new line.
+pub fn Desk.hello(d: Desk) -> Hello {
+    Hello { v: VERSION, role: "page", documents: d.documents.clone(), frames: d.frames.clone() }
+}
+
+/// How what was asked ends when nobody will answer.
+priv fn lost(id: u64, sort: Sort, kind: net.ErrorKind, why: str) -> net.Event {
+    let id = net.ReqId { raw: id }
+    match sort {
+        .Ask => .Failed { id, kind, message: base.own(why) }
+        .Cookie => .Cookies { id, text: "" }
+        .Socket => .WsClosed { id, code: 1006, reason: "", clean: false }
+    }
+}
+
+/// A request that can be asked again without doing something twice.
+priv fn harmless(c: net.Cmd) -> bool {
+    match c {
+        .Start { req, .. } => req.body.is_empty() && !req.non_replayable
+            && (req.method == "" || std.text.eq_ignore_ascii_case(req.method, "get") || std.text.eq_ignore_ascii_case(req.method, "head"))
+        _ => false
+    }
+}
+
+/// The page asks. `up` is whether there is a line; then the frame goes into `out`. An answer comes at once only when
+/// nobody has to be asked for it.
+pub fn Desk.ask(mut d: Desk, c: net.Cmd, up: bool, now: u64, mut out: Pipe) -> Option<net.Event> {
+    match c {
+        .Start { id, .. } => d.begin(id.raw, .Ask, c, up, now, mut out)
+        .Cookie { id, .. } => d.begin(id.raw, .Cookie, c, up, now, mut out)
+        .WsOpen { id, .. } => d.begin(id.raw, .Socket, c, up, now, mut out)
+        .Cancel(id) => d.goes_on(id.raw, c, true, mut out)
+        .WsClose { id, .. } => d.goes_on(id.raw, c, true, mut out)
+        .Upload { id, .. } | .WsSend { id, .. } => d.goes_on(id.raw, c, false, mut out)
+        _ => .None
+    }
+}
+
+priv fn Desk.begin(mut d: Desk, id: u64, sort: Sort, c: net.Cmd, up: bool, now: u64, mut out: Pipe) -> Option<net.Event> {
+    let made = ask_frame(c)
+    // The other end would hang up on it, and then again when it is sent again.
+    if made.len() > MAX_FRAME { return .Some(lost(id, sort, .TooLarge, "the request is larger than can be sent")) }
+    if up { out.put_made(made) }
+    let replays = harmless(c)
+    let kept = if !up || replays { move made } else { std.bytes.Bytes.new() }
+    d.held.insert(id, Held { sort, made: move kept, replays, until: if up { 0 } else { now + PATIENCE }, tries: if up { 1 } else { 0 } })
+    .None
+}
+
+/// More for something that was asked before. What ends it is obeyed here when it never left.
+priv fn Desk.goes_on(mut d: Desk, id: u64, c: net.Cmd, ends: bool, mut out: Pipe) -> Option<net.Event> {
+    let .Some(at) = d.held.index_of_opt(id) else { return .None }
+    let (sort, waits) = match d.held.get_view(id) { .Some(h) => (h.sort, h.until != 0), .None => return .None }
+    if waits {
+        if !ends { return .None }
+        let _ = d.held.remove(id)
+        return .Some(lost(id, sort, .Aborted, "cancelled"))
+    }
+    if ends { d.held.with_value_mut(at, { mut h => h.made = std.bytes.Bytes.new() }) }
+    let made = ask_frame(c)
+    if made.len() <= MAX_FRAME { out.put_made(made) }
+    .None
+}
+
+/// A frame came. Answers the event for the page, if it is one. What is for nobody any more is dropped.
+pub fn Desk.hear(mut d: Desk, kind: u8, id: u64, body: [u8]) -> Option<net.Event> {
+    let k = Kind.of(kind) ?? return .None
+    let .Some(at) = d.held.index_of_opt(id) else { return .None }
+    let sort = match d.held.get_view(id) { .Some(h) => if h.until != 0 { return .None } else { h.sort }, .None => return .None }
+    if k == .Part { d.held.with_value_mut(at, { mut h => h.parts.push_bytes(body) }); return .None }
+    let before: Vec<u8> = []
+    d.held.with_value_mut(at, { mut h =>
+        // It is being answered: asking once more could give something else.
+        h.made = std.bytes.Bytes.new()
+        if k is .Done | .WsMessage { before = std.mem.take(mut h.parts) }
+    })
+    let .Some((ev, ticket)) = move event_of(k, id, body, move before) else {
+        let _ = d.held.remove(id)
+        return .Some(lost(id, sort, .Protocol, "the answer of lood-net could not be read"))
+    }
+    if ticket.starts_with("d") { remember(mut d.documents, ticket) } else if ticket.starts_with("f") { remember(mut d.frames, ticket) }
+    if ev is .Done { .. } | .Failed { .. } | .Cookies { .. } | .WsClosed { .. } { let _ = d.held.remove(id) }
+    .Some(move ev)
+}
+
+/// In the order it was asked: the numbers of a page only grow.
+priv fn Desk.ids(d: Desk) -> Vec<u64> {
+    let ids = d.held.keys()
+    ids.sort()
+    ids
+}
+
+/// The line broke. What can be asked again waits for the next one; for the rest the page hears that it is over.
+pub fn Desk.broke(mut d: Desk, now: u64) -> Vec<net.Event> {
+    let out: Vec<net.Event> = []
+    for id in d.ids() {
+        let .Some(at) = d.held.index_of_opt(id) else { continue }
+        let again = false
+        let sort = Sort.Ask
+        d.held.with_value_mut(at, { mut h =>
+            sort = h.sort
+            if h.until != 0 { again = true }
+            else if !h.made.is_empty() && h.tries < TRIES { h.until = now + PATIENCE; again = true }
+        })
+        if again { continue }
+        let _ = d.held.remove(id)
+        out.push(lost(id, sort, .Connect, "the connection to lood-net broke"))
+    }
+    out
+}
+
+/// There is a line again: send what has waited.
+pub fn Desk.again(mut d: Desk, mut out: Pipe) {
+    for id in d.ids() {
+        let .Some(at) = d.held.index_of_opt(id) else { continue }
+        d.held.with_value_mut(at, { mut h =>
+            if h.until != 0 {
+                out.put_made(h.made)
+                h.until = 0
+                h.tries += 1
+                if !h.replays { h.made = std.bytes.Bytes.new() }
+            }
+        })
+    }
+}
+
+/// Nobody came in time for these.
+pub fn Desk.late(mut d: Desk, now: u64) -> Vec<net.Event> {
+    let out: Vec<net.Event> = []
+    for id in d.ids() {
+        let sort = match d.held.get_view(id) { .Some(h) => if h.until == 0 || h.until > now { continue } else { h.sort }, .None => continue }
+        let _ = d.held.remove(id)
+        out.push(lost(id, sort, .Connect, "lood-net does not answer"))
+    }
+    out
+}
+
+/// When to look with `late` next.
+pub fn Desk.next(d: Desk) -> u64 {
+    let next = std.u64.MAX
+    for id in d.held.keys_view() { if d.held.get_view(id) is .Some(h) && h.until != 0 { next = std.num.min(next, h.until) } }
+    next
+}
+
+/// How much isn't answered yet.
+pub fn Desk.open(d: Desk) -> u64 { d.held.len() }
+
+/// Whether this was asked here and isn't answered yet.
+pub fn Desk.has(d: Desk, id: u64) -> bool { d.held.get_view(id) is .Some(_) }
+
+/// Nobody will ever come. What still waits is given back, in order, for somebody else to do.
+pub fn Desk.give_back(mut d: Desk) -> Vec<net.Cmd> {
+    let out: Vec<net.Cmd> = []
+    for id in d.ids() {
+        let .Some(h) = d.held.remove(id) else { continue }
+        let made: [u8] = h.made
+        if next_frame(made, 0) is .Whole { kind, from, to, .. } && Kind.of(kind) is .Some(k) && move ask_of(k, id, made[from..to]) is .Some(c) { out.push(move c) }
+    }
+    out
+}

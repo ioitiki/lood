@@ -10,6 +10,7 @@ Package {
         Dep { name: "extract" }
         Dep { name: "fonts" }
         Dep { name: "layout" }
+        Dep { name: "link" }
         Dep { name: "net" }
         Dep { name: "netio", caps: [.Clock, .Fs, .Net, .Process, .Env, .Random, .Scheduler] }
         Dep { name: "paint" }

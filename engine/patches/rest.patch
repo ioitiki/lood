@@ -392,3 +392,84 @@
 +    assert p.evaluate("sheet.insertRule('p { margin-left: 4px }', 3); widths()")? == "\"22px 4px, 22px 4px\""
 +    assert p.evaluate("getComputedStyle(out).marginLeft")? == "\"0px\""
 +}
+--- a/net/csp_origin.blood
++++ b/net/csp_origin.blood
+@@ -1,7 +1,7 @@
+ /// Shared by document policy checks and the network thread before redirects.
+ namespace net
+ 
+-@derive(Eq)
++@derive(Eq, std.Json)
+ pub struct CspOrigin { pub scheme: str = "", pub host: str = "", pub port: str = "" }
+ 
+ priv fn csp_default_port(scheme: str) -> str {
+@@ -61,7 +61,7 @@
+ 
+ /// Each enforced policy must allow the origin. CSP path restrictions apply
+ /// to the initial request only. A redirect still checks scheme, host and port.
+-@derive(Eq)
++@derive(Eq, std.Json)
+ pub struct CspRedirectPolicy {
+     pub own: CspOrigin
+     pub sources: Vec<Vec<str>> = []
+--- a/net/protocol.blood
++++ b/net/protocol.blood
+@@ -5,7 +5,7 @@
+ /// has one place to live.
+ namespace net
+ 
+-@derive(Copy, Eq, Hash, Show)
++@derive(Copy, Eq, Hash, Show, std.Json)
+ pub struct ReqId { pub raw: u64 }
+ 
+ pub const FONT_CACHE: str = "fonts.idx"
+@@ -16,33 +16,33 @@
+ pub enum Dest { Document, Frame, Style, Script, Image, Font, Media, Fetch, Xhr, Worker, WebSocket, Other }
+ 
+ /// `fetch`'s `mode` and `credentials`.
+-@derive(Copy, Eq, Show)
++@derive(Copy, Eq, Show, std.Json)
+ pub enum Mode { Navigate, SameOrigin, NoCors, Cors }
+ 
+-@derive(Copy, Eq, Show)
++@derive(Copy, Eq, Show, std.Json)
+ pub enum Credentials { Omit, SameOrigin, Include }
+ 
+-@derive(Copy, Eq, Show)
++@derive(Copy, Eq, Show, std.Json)
+ pub enum Redirect { Follow, Error, Manual }
+ 
+ /// `fetch`'s `cache`. `Default` follows the response headers.
+-@derive(Copy, Eq, Show)
++@derive(Copy, Eq, Show, std.Json)
+ pub enum CacheMode { Default, NoStore, Reload, NoCache, ForceCache, OnlyIfCached }
+ 
+ @derive(std.Json, Eq)
+ pub struct Header { pub name: str, pub value: str }
+ 
+ /// Scheduling hint within an origin; never changes the resource type or policy.
+-@derive(Copy, Eq)
++@derive(Copy, Eq, std.Json)
+ pub enum Priority { High, Auto, Low }
+ 
+ /// How the asking page and the target relate, worst over a redirect chain.
+-@derive(Copy, Eq, Ord, Show)
++@derive(Copy, Eq, Ord, Show, std.Json)
+ pub enum SiteRel { Same, SameSite, Cross }
+ 
+ /// When inspection splits a redirect into observable hops, keep the same
+ /// CORS, cookie, total deadline and redirect-limit policy as one I/O job.
+-@derive(Copy)
++@derive(Copy, std.Json)
+ pub struct Chain {
+     /// Whether this request was initiated by an HTTPS document. This is separate
+     /// from CORS origin state so opaque/sandboxed and inherited clients retain it.
+@@ -117,7 +117,7 @@
+     pub stream: bool = false
+ }
+ 
+-@derive(Copy, Eq, Show)
++@derive(Copy, Eq, Show, std.Json)
+ pub enum ErrorKind {
+     BadUrl, Dns, Connect, Tls, Certificate, Proxy, ProxyAuth, Protocol, Timeout, TooLarge, TooManyRedirects
+     /// Refused by policy: a private address, a blocked type or host.

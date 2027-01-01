@@ -1,0 +1,78 @@
+namespace link
+
+priv fn there_and_back(c: net.Cmd) -> Option<net.Cmd> {
+    let b = ask_frame(c)
+    let .Whole { kind, id, from, to } = next_frame(b, 0) else { return .None }
+    ask_of(Kind.of(kind) ?? return .None, id, b.view_range(from, to))
+}
+
+test "a request arrives as it was asked" {
+    let req = net.Request {
+        url: "https://a.test/x?ü=1", method: "POST", body: [0, 1, 255], dest: .Xhr, mode: .Cors, credentials: .SameOrigin, redirect: .Manual
+        headers: [net.Header { name: "x-a", value: "\"1\"\n" }], byte_fields: [net.Header { name: "X-A", value: "1" }], cookies: .Some("a=b")
+        priority: .High, referrer: "https://b.test/", referer_source: "about:client", referer_policy: "origin", force_preflight: true
+        non_replayable: true, top: "https://c.test/", above: ["https://d.test/"], cache: .Reload, timeout_ms: 77, stream: true
+        chain: net.Chain { secure_context: true, form_submission: true, dropped_body: true, hops: 3, rel: .Cross, tainted: true, cors: true, end_ns: 9 }
+    }
+    let .Some(.Start { id, req: r }) = there_and_back(.Start { id: net.ReqId { raw: 5 }, req: req.clone() }) else { assert false; return }
+    assert id.raw == 5
+    assert r.url == req.url && r.method == "POST" && r.body == req.body && r.dest == .Xhr && r.mode == .Cors
+    assert r.credentials == .SameOrigin && r.redirect == .Manual && r.headers == req.headers && r.byte_fields == req.byte_fields
+    assert r.cookies == .Some("a=b") && r.priority == .High && r.referrer == req.referrer && r.referer_source == req.referer_source
+    assert r.referer_policy == "origin" && r.force_preflight && r.non_replayable && r.top == req.top && r.above == req.above
+    assert r.cache == .Reload && r.timeout_ms == 77 && r.stream
+    assert r.chain.secure_context && r.chain.form_submission && r.chain.dropped_body && r.chain.hops == 3 && r.chain.rel == .Cross
+    assert r.chain.tainted && r.chain.cors && r.chain.end_ns == 9
+}
+
+test "what comes without cookies of its own isn't given any" {
+    let .Some(.Start { req: r, .. }) = there_and_back(.Start { id: net.ReqId { raw: 5 }, req: net.Request { url: "http://a.test/" } }) else { assert false; return }
+    assert r.cookies is .None && r.worker_policy is .None && r.body.is_empty() && r.method == "GET"
+}
+
+test "the policies that judge a redirect arrive" {
+    let p = net.CspRedirectPolicy { own: net.csp_origin("https://self.test") ?? net.CspOrigin {}, sources: [["'self'"], ["https:", "b.test"]] }
+    let req = net.Request { url: "http://a.test/", worker_policy: .Some(p.clone()), object_policy: .Some(p.clone()), csp_redirect: .Some(p.clone()) }
+    let .Some(.Start { req: r, .. }) = there_and_back(.Start { id: net.ReqId { raw: 5 }, req: move req }) else { assert false; return }
+    for got in [r.worker_policy, r.object_policy, r.csp_redirect] { assert got is .Some(q) && q == p }
+}
+
+test "the other commands arrive too" {
+    let id = net.ReqId { raw: 9 }
+    assert there_and_back(.Cancel(id)) is .Some(.Cancel(_))
+    let .Some(.Cookie { url, set, top, above, .. }) = there_and_back(.Cookie { id, url: "http://a.test/", set: "a=1; path=/", top: "http://t.test/", above: ["x"] }) else { assert false; return }
+    assert url == "http://a.test/" && set == "a=1; path=/" && top == "http://t.test/" && above == ["x"]
+    let .Some(.Upload { bytes, last, .. }) = there_and_back(.Upload { id, bytes: [1, 2], last: true }) else { assert false; return }
+    assert bytes == [1u8, 2] && last
+    let .Some(.WsOpen { url: ws, protocols, origin, .. }) = there_and_back(.WsOpen { inspect: true, id, url: "ws://a.test/", protocols: ["p", "q"], origin: "http://a.test" }) else { assert false; return }
+    assert ws == "ws://a.test/" && protocols == ["p", "q"] && origin == "http://a.test"
+    let .Some(.WsSend { text, bytes: said, .. }) = there_and_back(.WsSend { id, text: false, bytes: [7] }) else { assert false; return }
+    assert !text && said == [7u8]
+    let .Some(.WsClose { code, reason, .. }) = there_and_back(.WsClose { id, code: 3000, reason: "so" }) else { assert false; return }
+    assert code == 3000 && reason == "so"
+}
+
+test "there is no frame for what a page has no business with" {
+    let id = net.ReqId { raw: 9 }
+    assert ask_frame(.AllCookies(id)).is_empty()
+    assert ask_frame(.IgnoreCertificateErrors(true)).is_empty()
+    assert ask_frame(.ReadFile { id, path: "/etc/passwd" }).is_empty()
+    assert ask_frame(.SetHeaders([])).is_empty()
+    for pair in KINDS { if !(pair.0 is .Start | .Cancel | .Cookie | .Upload | .WsOpen | .WsSend | .WsClose) { assert ask_of(pair.0, 1, std.bytes.of_str("{}")) is .None } }
+}
+
+test "a broken body is no command" {
+    for kind in [Kind.Start, .Cookie, .Upload, .WsOpen, .WsSend, .WsClose] { assert ask_of(kind, 1, []) is .None }
+    assert ask_of(.Start, 1, [255, 255, 255, 255, 1]) is .None
+    assert ask_of(.Cookie, 1, std.bytes.of_str("{\"url\":3}")) is .None
+}
+
+test "only what is from the web goes to lood-net" {
+    let id = net.ReqId { raw: 9 }
+    for url in ["http://a.test/", "HTTPS://a.test/", " https://a.test/"] { assert begins_there(.Start { id, req: net.Request { url: base.own(url) } }) }
+    for url in ["data:,x", "file:///etc/passwd", "about:blank", "blob:http://a.test/1", "htt", ""] {
+        assert !begins_there(.Start { id, req: net.Request { url: base.own(url) } })
+        assert !begins_there(.Cookie { id, url: base.own(url), set: "", top: "" })
+    }
+    assert !begins_there(.ListFonts(id))
+}
