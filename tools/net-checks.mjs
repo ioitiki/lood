@@ -1905,6 +1905,40 @@ const checks = {
       same('and ends well', await p.stop(), 0)
     }
   },
+
+  // A profile that can only be read is one all the same: who is in it stays signed in. What changes is in memory.
+  async unwritable(p) {
+    const signedIn = 'sid=secret; strict=yes; name=Ada'
+    const has = async (r) => [(await r.visit(`${p.site()}/who`)).text,
+      (await r.store('Ask', p.site(), [], { url: 'me' })).ops.map(([k, , v]) => [k, v])]
+    await p.start()
+    const a = await p.raw()
+    await a.visit(`${p.site()}/in`)
+    await a.store('Ask', p.site(), [], { url: 'me' })
+    await a.store('Wrote', p.site(), [['token', 'T1']], { n: 1 })
+    await p.stop()
+    if (process.getuid()) {
+      const lock = path.join(p.profile, 'lock')
+      fs.chmodSync(lock, 0o400)
+      await p.start()
+      same('with a lock that can only be read', await has(await p.raw()), [signedIn, [['token', 'T1']]])
+      const late = program(opt.net, p.args())
+      same('who comes second leaves', [await late.ended, late.said], [3, ''])
+      await p.stop()
+    }
+    if (os.platform() !== 'linux') return
+    const no = await p.within('mount --bind "$0" "$0" && mount -o remount,ro,bind "$0"', [p.profile], p.args())
+    if (no) return no
+    const b = await p.raw(), w = await p.raw({ v: 1, role: 'window' })
+    same('on a disk that can only be read', await has(b), [signedIn, [['token', 'T1']]])
+    same('what is new', await b.cookie(`${p.site()}/`, 'new=1; path=/'), 'name=Ada; new=1')
+    same('it has the lock', await program(opt.net, p.args()).ended, 3)
+    same('signing out', await w.forget(p.host()), { ok: false })
+    same('is for now', (await b.visit(`${p.site()}/who`)).text, '')
+    same('and ends well', await p.stop(), 0)
+    await p.start()
+    same('all is as it was', await has(await p.raw()), [signedIn, [['token', 'T1']]])
+  },
 }
 
 for (const n of names) if (!checks[n]) stop(`no check is called ${n}. There are: ${Object.keys(checks).join(' ')}`)
