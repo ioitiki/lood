@@ -111,8 +111,8 @@ fn Keeper.hear(mut k: Keeper, mut io: net.Io, i: u64, events: std.sync.Channel<n
 }
 
 /// Do what a page or a window has said, one thing after the other, for as long as its turn lasts and it takes the
-/// answers.
-fn Keeper.obey_frames(mut k: Keeper, mut io: net.Io, i: u64, events: std.sync.Channel<net.Event>)
+/// answers. With `all` its turn doesn't end.
+fn Keeper.obey_frames(mut k: Keeper, mut io: net.Io, i: u64, events: std.sync.Channel<net.Event>, all: bool = false)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc,
           std.sys.Stdio } {
     let inbox = std.mem.replace(mut k.lines[i].inbox, std.bytes.Bytes.new())
@@ -120,7 +120,7 @@ fn Keeper.obey_frames(mut k: Keeper, mut io: net.Io, i: u64, events: std.sync.Ch
     let until = std.sys.Clock.now() + SLICE_NS
     k.lines[i].left = false
     while !k.lines[i].over {
-        if k.lines[i].full || (used > 0 && std.sys.Clock.now() > until) { k.lines[i].left = true; break }
+        if k.lines[i].full || (!all && used > 0 && std.sys.Clock.now() > until) { k.lines[i].left = true; break }
         match link.next_frame(inbox, used) {
             .Part(_) => break
             .Bad => k.lines[i].over = true
@@ -137,6 +137,12 @@ fn Keeper.obey_frames(mut k: Keeper, mut io: net.Io, i: u64, events: std.sync.Ch
         }
     }
     inbox.consume(used)
+    if used > 4 * TURN {
+        // It would keep the size of a big upload for as long as the page is open.
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(inbox.view_of())
+        inbox = move rest
+    }
     k.lines[i].inbox = move inbox
 }
 
@@ -230,10 +236,11 @@ fn Keeper.order(mut k: Keeper, i: u64, kind: u8, id: u64, body: [u8]) {
     k.orders.push((k.lines[i].serial, id, if o.op == "forget" { .Some(net.lower(o.site)) } else { .None }))
 }
 
-/// Do what windows have asked for, and what sites have. Nothing that the network has said may still wait to be written:
-/// it would bring back what is forgotten.
-fn Keeper.obey(mut k: Keeper, mut io: net.Io, sites: std.sync.Channel<str>, gone: std.sync.Channel<str>)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Stdio } {
+/// Do what windows have asked for, and what sites have.
+fn Keeper.obey(mut k: Keeper, mut io: net.Io, events: std.sync.Channel<net.Event>, sites: std.sync.Channel<str>,
+    gone: std.sync.Channel<str>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc,
+          std.sys.Stdio } {
     while move gone.try_recv() is .Ok(site) {
         io.cache.end_forget(site)
         if move (try k.looking.remove(0)) is .Ok(l) { k.obeyed(l.0, l.1, l.2) }
@@ -244,11 +251,29 @@ fn Keeper.obey(mut k: Keeper, mut io: net.Io, sites: std.sync.Channel<str>, gone
         io.cache.begin_forget(site)
         k.sweep(mut io, site, 0, 0, true, sites)
     }
+    if k.orders.is_empty() { return }
+    k.hear_out(mut io, events)
     for o in std.mem.take(mut k.orders) {
         let .Some(site) = o.2 else { k.obeyed(o.0, o.1, false); continue }
         let ok = k.forget(mut io, site)
         k.sweep(mut io, site, o.0, o.1, ok, sites)
     }
+}
+
+/// What was said before somebody signs out counts as said before, also by a page that has gone since: done later it would
+/// bring back what is forgotten. So would what the network has said and nobody has written down. As much as a page can
+/// have sent ahead fits into one turn of reading. But one that doesn't take its answers can't hold up who signs out.
+fn Keeper.hear_out(mut k: Keeper, mut io: net.Io, events: std.sync.Channel<net.Event>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc,
+          std.sys.Stdio } {
+    for i in 0..k.lines.len_linear() {
+        if k.lines[i].serial == 0 || k.lines[i].role == .Window || k.lines[i].over { continue }
+        if k.lines[i].left { k.obey_frames(mut io, i, events, true) }
+        if k.lines[i].left || k.lines[i].over { continue }
+        if take_in(mut k.lines[i].inbox, k.lines[i].fd) == 0 { k.lines[i].over = true }
+        k.obey_frames(mut io, i, events, true)
+    }
+    k.deliver(mut io, events)
 }
 
 /// Have the files of the cache looked into, and then tell who has asked for it.
@@ -467,7 +492,7 @@ fn Keeper.serve(mut k: Keeper, mut io: net.Io, events: std.sync.Channel<net.Even
         if !io.root_checks.is_empty_linear() { io.poll_roots() }
         io.settle()
         k.deliver(mut io, events)
-        k.obey(mut io, sites, gone)
+        k.obey(mut io, events, sites, gone)
         let more = k.send(mut io)
         k.filled = false
         k.hold(mut io)
