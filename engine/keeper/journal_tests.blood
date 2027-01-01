@@ -197,6 +197,22 @@ test "cookies come back as they were, the last line for each" {
     assert names(jar_of(base.own(std.bytes.to_str(cookie_lines(jar, 200)) ?? "")), 200) == "a=3 b=2 "
 }
 
+test "a crash at a site that is full costs no cookie that the site still had" {
+    let now = 9_000_000i64
+    let (jar, u) = (net.Jar.new(), std.url.parse("https://a.test/")?)
+    jar.set_line(u, "token=signed-in; Path=/", .Http, .Same, true, now - 9000)
+    for i in 1..180 { jar.set_line(u, "k$i=1; Path=/other", .Http, .Same, true, now - 9000 + i.to_i64()) }
+    jar.watch_changes(true)
+    let file = cookie_lines(jar, now)
+    // It is of use, which the file doesn't know. So others go when there is one more.
+    assert jar.header(u, .Same, true, now) == "token=signed-in"
+    jar.set_line(u, "more=1; Path=/", .Http, .Same, true, now)
+    for c in jar.take_changes() { file.push_str(cookie_line(c, now)); file.push_byte('\n') }
+    let back = net.Jar.new()
+    recall_cookies(mut back, file)
+    assert names(jar, now).contains("token") && names(back, now) == names(jar, now) && jar.all(now).len() == 150
+}
+
 test "a removal doesn't tell what it removed, and works without a name too" {
     let gone = cookie_line(cookie("sid", "secret", .Some(50)), 100)
     assert !gone.contains("secret") && gone.contains("\"gone\":true")

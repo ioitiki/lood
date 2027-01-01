@@ -1785,7 +1785,16 @@
      if !c.path.starts_with("/") || c.path.len() > 1024 || unsafe_field(c.path) { return false }
      if c.domain.is_empty() || c.domain.len() > 254 || c.domain.starts_with(".") || c.domain.contains("..") || unsafe_field(c.domain) { return false }
      if !c.host_only && (suffix(c.domain) == 0 || host_ip(c.domain) is .Some(_)) { return false }
-@@ -62,21 +84,112 @@
+@@ -56,27 +78,120 @@
+     true
+ }
+ 
+-pub fn Jar.put(mut jar: Jar, move c: Cookie, now: i64, local: bool = false) {
++/// With `whole` there is no limit to how many there may be: for who puts back what was kept. There it is all told in the
++/// order it happened, and what had to go for want of room goes when that comes.
++pub fn Jar.put(mut jar: Jar, move c: Cookie, now: i64, local: bool = false, whole: bool = false) {
+     if !valid_cookie(c) { return }
+     // Report only the accepted operation. The context applies its own
      // expiry and capacity limits, since this page may have an older jar.
      if local && jar.watching { note_cookie_change(mut jar.changes,c.clone(),now) }
      jar.list.retain({ x => !stale(x, now) })
@@ -1804,7 +1813,7 @@
 -    if count >= 180 { let _ = try jar.list.remove(first) }
 -    if jar.list.len() >= 3000 { let _ = try jar.list.remove(0) }
      jar.list.push(move c)
-+    jar.make_room(now)
++    if !whole { jar.make_room(now) }
 +}
 +
 +/// After a new cookie, which is the last one. What has expired is gone already.
@@ -1905,7 +1914,7 @@
  }
  
  /// Replacement and deletion share the full cookie scope, including partition and ancestor bit.
-@@ -101,7 +214,9 @@
+@@ -101,7 +216,9 @@
      if jar.changes.len() < COOKIE_CHANGE_BATCH { return [] }
      jar.take_changes()
  }
@@ -1916,7 +1925,7 @@
  pub fn Jar.take_changes(mut jar: Jar) -> Vec<Cookie> { std.mem.take(mut jar.changes) }
  
  /// Apply a page's mutations to the context jar in its existing creation
-@@ -176,13 +291,28 @@
+@@ -176,13 +293,28 @@
      .Some(std.time.days_from_civil(d) * 86400 + (h * 3600 + m * 60 + sec).to_i64())
  }
  
@@ -1947,7 +1956,7 @@
      if std.bytes.rfind_byte(u.path, '/') is .Some(last) && last > 0 { c.path = net.own(u.path[0..last]) }
      c.source_scheme = if u.scheme is "https" | "wss" { "Secure" } else { "NonSecure" }
      let root = false
-@@ -204,7 +334,7 @@
+@@ -204,7 +336,7 @@
              "domain" => domain = net.lower(val)
              "path" => { if val.starts_with("/") { c.path = val.clone(); root = val == "/" } }
              "max-age" => { if seconds(val) is .Some(n) { age = .Some(n) } }
@@ -1956,7 +1965,7 @@
              "samesite" => c.same_site = match net.lower(val) { "none" => "None", "lax" => "Lax", "strict" => "Strict", _ => "" }
              _ => {}
          }
-@@ -225,13 +355,25 @@
+@@ -225,13 +357,25 @@
      if c.secure && !secure { return }
      for old in jar.list {
          if old.partition != c.partition || old.cross_site_ancestor != c.cross_site_ancestor || old.name != c.name || stale(old, now) { continue }
@@ -1983,7 +1992,7 @@
      let site: Option<str> = .None
      let keys: Vec<u64> = []
      for i in 0..jar.list.len() {
-@@ -241,7 +383,8 @@
+@@ -241,7 +385,8 @@
              if c.cross_site_ancestor != ancestor || !(site is .Some(key) && c.partition == key) { continue }
          }
          if stale(c, now) || (script && c.http_only) || (c.secure && !is_trustworthy(u)) { continue }
@@ -1993,7 +2002,7 @@
          if u.host != c.domain && (c.host_only || !matches_domain(u.host, c.domain)) { continue }
          if matches_path(u.path, c.path) { keys.push(i) }
      }
-@@ -250,8 +393,15 @@
+@@ -250,8 +395,15 @@
          let y = jar.list[b].path.len()
          if x == y { a.cmp(b) } else { y.cmp(x) }
      })
@@ -2009,7 +2018,7 @@
          if !out.is_empty() { out.push("; ") }
          if !jar.list[i].name.is_empty() {
              out.push(jar.list[i].name)
-@@ -273,8 +423,8 @@
+@@ -273,8 +425,8 @@
  
  /// Every input path uses the same bounded publication queue. The page forwards
  /// full batches to its context before the tail returned by CookieChanges.
@@ -2020,7 +2029,7 @@
      let batch = io.jar.take_full_changes()
      if !batch.is_empty() { io.emit(.CookieBatch(move batch)) }
  }
-@@ -286,5 +436,8 @@
+@@ -286,5 +438,8 @@
      // In a frame below another site only `SameSite=None` cookies are there, for scripts too.
      let rel: SiteRel = if ancestor { .Cross } else { .Same }
      if !set.is_empty() { io.set_cookie(u, set, .Script, rel, false, io.unix,top,ancestor) }
@@ -2667,7 +2676,7 @@
 +}
 --- a/netio/lood_jar_tests.blood
 +++ b/netio/lood_jar_tests.blood
-@@ -0,0 +1,298 @@
+@@ -0,0 +1,312 @@
 +/// The cookie rules where the jar used to differ from Chrome.
 +namespace net
 +
@@ -2941,6 +2950,20 @@
 +    let all = merge_cookie_changes(move front, changes, 2000)
 +    assert all == jar.all(2000) && all.len() == 150
 +    assert all.any { c => c.name == "k0" && c.created == 2000 } && !all.any { c => c.name == "k2" }
++}
++
++test "who puts back what was kept has no limits, and neither loses nor brings back any" {
++    let now = 100 * DAY
++    let (jar, back) = (Jar.new(), Jar.new())
++    for i in 0..200 {
++        let c = Cookie { name: "k$i", value: "1", domain: "site.test", created: now + i.to_i64(), used: now + i.to_i64() }
++        back.put(c.clone(), now, false, true)
++        jar.put(move c, now)
++    }
++    assert jar.all(now).len() < 181 && back.all(now).len() == 200
++    // From the next one on there are again.
++    back.put(Cookie { name: "last", value: "1", domain: "site.test" }, now)
++    assert back.all(now).len() == 150
 +}
 +
 +/// What is left of an hour's cookie, and of one that is to be removed, of a server whose clock says `date`.
