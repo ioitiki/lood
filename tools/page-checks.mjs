@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 // Opens the pages in tools/checks/ in a `lood-page` and sees that each does what it should.
 //
-//   node tools/page-checks.mjs [--bin PATH] [--against PATH] [NAME ...]
+//   node tools/page-checks.mjs [--bin PATH] [--against PATH] [--net PATH] [NAME ...]
 //
 // --bin       the program to check, out/lood-page if it isn't given
 // --against   a second program: the pictures of both must be the same. Fonts differ from machine to machine, so
 //             pictures are only ever compared between two programs on the same one, never with stored files.
+// --net       a `lood-net`: the pages of the program to check go to the web through one, each through its own
 // NAME        only these checks
 //
 // Exits with 1 when anything fails. What the probe said and the pictures of what failed are kept; the answer tells
@@ -320,11 +321,11 @@ const checks = [
   },
 ]
 
-const opt = { bin: path.join(here, '../out/lood-page'), against: '' }
+const opt = { bin: path.join(here, '../out/lood-page'), against: '', net: '' }
 const names = []
 for (let i = 2; i < process.argv.length; i++) {
   const a = process.argv[i]
-  if (a === '--bin' || a === '--against') opt[a.slice(2)] = path.resolve(process.argv[++i] ?? '')
+  if (a === '--bin' || a === '--against' || a === '--net') opt[a.slice(2)] = path.resolve(process.argv[++i] ?? '')
   else if (a.startsWith('-')) stop(`unknown option ${a}`)
   else names.push(a)
 }
@@ -332,7 +333,7 @@ for (const n of names) {
   if (checks.some((c) => c.name === n)) continue
   stop(`no check is called ${n}. There are: ${checks.map((c) => c.name).join(' ')}`)
 }
-for (const bin of [opt.bin, opt.against]) {
+for (const bin of [opt.bin, opt.against, opt.net]) {
   if (bin && !fs.statSync(bin, { throwIfNoEntry: false })?.isFile()) stop(`there is no program ${bin}`)
 }
 function stop(why) { console.error(why); process.exit(2) }
@@ -397,6 +398,18 @@ let keep = false, runs = 0
 function end(probe) {
   try { process.kill(-probe.pid, 'SIGKILL') } catch { /* It has ended by itself. */ }
 }
+// The one that a page goes to the web through. It listens before the page is started, as in the window.
+async function network(tmp, dir) {
+  const sock = path.join(tmp, 'n')
+  const args = ['--socket', sock, '--profile', path.join(tmp, 'p'), '--cache', path.join(dir, 'cache/http')]
+  const net = spawn(opt.net, args, { stdio: ['ignore', 'ignore', 'pipe'], detached: true })
+  net.said = ''
+  net.stderr.setEncoding('utf8').on('data', (d) => { net.said += d })
+  probes.add(net)
+  net.gone = new Promise((r) => net.on('close', r))
+  while (!fs.existsSync(sock) && net.exitCode === null) await new Promise((r) => setTimeout(r, 5))
+  return net
+}
 process.on('exit', () => {
   for (const p of probes) end(p)
   if (!keep) fs.rmSync(scratch, { recursive: true, force: true })
@@ -423,6 +436,8 @@ async function play(check, bin, side) {
   if (shot) steps.push('shot:picture.png')
   const url = `http://127.0.0.1:${server.address().port}/${check.page}`
   const options = ['--bin', bin, '--out', dir, '--timeout', '10000', ...(check.args ?? [])]
+  const through = opt.net && side === 'bin' ? await network(tmp, dir) : null
+  if (through) options.push('--net', path.join(tmp, 'n'))
   const probe = spawn(process.execPath, [path.join(here, 'page-probe.mjs'), ...options, url, ...steps], {
     // A cache of its own: nothing is there yet, and nothing of what the user has is touched.
     // `settle` ends with a picture painted from nothing. With LOOD_CHECK the page itself compares each picture that
@@ -440,20 +455,31 @@ async function play(check, bin, side) {
   const code = await new Promise((r) => probe.on('close', r))
   clearTimeout(late)
   probes.delete(probe)
+  let alone = ''
+  if (through) {
+    const over = through.signalCode ?? through.exitCode
+    if (over !== null) alone = `lood-net had ended before the page did: ${over}`
+    else if (/nobody listens at/.test(faults)) alone = 'the page went to the web without lood-net'
+    end(through)
+    await through.gone
+    probes.delete(through)
+    faults += through.said
+  }
   fs.rmSync(path.join(dir, 'cache'), { recursive: true, force: true })
   fs.rmSync(tmp, { recursive: true, force: true })
   fs.writeFileSync(path.join(dir, 'said.txt'), said + faults)
   const picture = shot && fs.existsSync(shot) ? readPng(shot) : null
   const rate = Number(check.expect.rate?.of.exec(said)?.[1] ?? 0)
-  return { dir, picture, rate, ...judge(check, { said, faults, overdue, code, picture }) }
+  return { dir, picture, rate, ...judge(check, { said, faults, overdue, code, picture, alone }) }
 }
 
 // What is wrong, and whether all of it may be bad luck on a busy machine.
-function judge(check, { said, faults, overdue, code, picture }) {
+function judge(check, { said, faults, overdue, code, picture, alone }) {
   const { saw, said: lines = [], limits = [], never = [], colours = {} } = check.expect
   const wrong = [], off = []
   const patched = faults.match(/^check: .*(DIFFERENT| is not ).*$/gm)
   if (patched) wrong.push(`${patched.length} patched pictures aren't what painting everything gives: ${patched[0]}`)
+  if (alone) wrong.push(alone)
   if (overdue) wrong.push('it took over a minute and was ended')
   else if (code !== 0) wrong.push(`the probe broke off with exit code ${code}`)
   const stuck = /^\S+ ((TIMEOUT|BAD|FAULT|unknown|page has exited).*)$/m.exec(said)
