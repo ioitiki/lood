@@ -416,7 +416,7 @@
      WsSend { id: ReqId, text: bool, bytes: Vec<u8> }
      WsClose { id: ReqId, code: u16, reason: str }
      /// Only changes the configured proxy. Never attach these to a request.
-@@ -303,6 +303,10 @@
+@@ -303,6 +303,12 @@
      pub http_only: bool = false
      /// "Strict", "Lax", "None" or "" when the server didn't say.
      pub same_site: str = ""
@@ -424,10 +424,12 @@
 +    pub created: i64 = 0
 +    /// When it was last sent or read, to the minute.
 +    pub used: i64 = 0
++    /// A script has made it, and no server has ever set it: it may count something, and doesn't say who is signed in.
++    pub by_script: bool = false
  }
  
  pub struct Proxy {
-@@ -371,6 +375,9 @@
+@@ -371,6 +377,9 @@
      pub cache_bytes: u64 = 67_108_864
      /// Also keep cacheable responses in this directory. "" for memory only.
      pub cache_dir: str = ""

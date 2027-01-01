@@ -469,20 +469,27 @@
  }
  
  pub fn Cache.new(n: u64, dir: str) -> Cache { Cache { limit: n, dir: net.own(dir) } }
-@@ -121,12 +124,34 @@
+@@ -119,14 +122,41 @@
+     if a < b { .Some((a,b)) } else { .None }
+ }
  
- priv fn matches_vary(meta: Metadata, h: Vec<Header>) -> bool {
+-priv fn matches_vary(meta: Metadata, h: Vec<Header>) -> bool {
++priv fn matches_vary(meta: Metadata, h: Vec<Header>, account: str = "") -> bool {
      for key in meta.absent { if has_header(h,key) { return false } }
 -    for v in meta.vary { if header_all(h, v.name) != v.value { return false } }
-+    for v in meta.vary {
-+        let now = header_all(h, v.name)
-+        if (if v.name == "cookie" { sealed(now) } else { now }) != v.value { return false }
-+    }
++    for v in meta.vary { if asked_with(h, v.name, account) != v.value { return false } }
      true
  }
  
 -priv fn cache_path(dir: str, url: str) -> str {
 -    std.path.join(dir, "${std.enc.hex_32(std.hash.blake3(url))}.response")
++/// Stands for `Job.account` among the headers that an answer depends on. No header has such a name.
++priv const ACCOUNT: str = "cookie: served"
++
++priv fn asked_with(h: Vec<Header>, name: str, account: str) -> str {
++    if name == ACCOUNT { sealed(account) } else if name == "cookie" { sealed(header_all(h, name)) } else { header_all(h, name) }
++}
++
 +/// What an answer remembers of the cookies it was asked for with. It is enough to tell them from others, and who reads
 +/// the file can't sign in with it.
 +priv fn sealed(cookie: str) -> str { if cookie.is_empty() { "" } else { "blake3 ${std.enc.hex_32(std.hash.blake3(cookie))}" } }
@@ -499,15 +506,16 @@
 +    http.parse_date(header_all(headers, "expires")) is .Some(t) && t.ns / 1_000_000_000 > response_date(headers, now)
 +}
 +
-+/// Whether it is the same whoever asks: what a page is made of, when it says that it is for all or never changes. Cookies
-+/// that count what one looks at change with every page, and would keep it from ever being used again. What scripts ask
-+/// for stays with the cookies it was asked for with.
++/// Whether an answer is the same whatever scripts have written into cookies: what a page is made of, when it says that it
++/// is for all. Scripts count in them what one looks at, which changes with every page and would keep it from ever being
++/// used again. What servers have set still has to be the same, since one may be signed in with it: nobody gets what was
++/// sent to another account. What a script has fetched stays with all cookies it was asked for with.
 +priv fn same_for_all(dest: Dest, cc: str) -> bool {
-+    dest is .Script | .Style | .Image | .Font | .Media && !header_has(cc, "private") && (header_has(cc, "public") || header_has(cc, "immutable"))
++    dest is .Script | .Style | .Image | .Font | .Media && !header_has(cc, "private") && header_has(cc, "public")
  }
  
  priv fn cache_load(dir: str, url: str, limit: u64) -> Option<CacheKeep> needs { std.sys.Fs } {
-@@ -139,7 +164,7 @@
+@@ -139,7 +169,7 @@
      if n >= raw.len() || n > 524288 || raw.len() - n - 1 > limit { return .None }
      let .Some(meta) = (try std.json.decode<Metadata>(std.bytes.to_str(raw.view_of()[0..n]) ?? "")).ok() else { return .None }
      if meta.url != url || !meta.disk { return .None }
@@ -516,7 +524,7 @@
  }
  
  priv fn charge(k: CacheKeep) -> u64 {
-@@ -149,7 +174,7 @@
+@@ -149,7 +179,7 @@
      n
  }
  
@@ -525,7 +533,7 @@
      let si = s.to_u64()
      let prev = cache.slots[si].prev
      let next = cache.slots[si].next
-@@ -186,15 +211,12 @@
+@@ -186,15 +216,12 @@
      if cache.head != NONE { let _ = cache.unlink_slot(cache.head) }
  }
  
@@ -544,7 +552,7 @@
      }
      let dup: Vec<u32> = []
      if cache.by_url.get_view(k.meta.url) is .Some(list) {
-@@ -234,7 +256,7 @@
+@@ -234,7 +261,7 @@
  }
  
  priv fn disk_ok(io: Io, h: Vec<Header>) -> bool {
@@ -553,7 +561,34 @@
  }
  
  priv fn cache_redirect(status:u16,headers:Vec<Header>) -> bool {
-@@ -367,6 +389,7 @@
+@@ -287,7 +314,7 @@
+                     let s = bucket[i]
+                     let si = s.to_u64()
+                     if io.cache.slots[si].seq > best_seq && io.cache.slots[si].keep is .Some(entry) {
+-                        if entry.meta.partition == partition && matches_vary(entry.meta, sent) {
++                        if entry.meta.partition == partition && matches_vary(entry.meta, sent, io.jobs[ji].account) {
+                             best_slot = s
+                             best_seq = io.cache.slots[si].seq
+                             break
+@@ -305,7 +332,7 @@
+                     if io.cache.slots[si].keep is .Some(entry) {
+                         if entry.meta.partition == partition &&
+                            search_match(entry.meta.url, url, entry.meta.headers) &&
+-                           matches_vary(entry.meta, sent) &&
++                           matches_vary(entry.meta, sent, io.jobs[ji].account) &&
+                            (entry.meta.url == url || cache_reusable(entry.meta, io.jobs[ji].req, mode, io.unix)) {
+                             best_slot = s
+                             best_seq = io.cache.slots[si].seq
+@@ -317,7 +344,7 @@
+             if best_slot != NONE { item = io.cache.unlink_slot(best_slot) }
+             if item is .None && !io.cache.dir.is_empty() && disk_ok(io, sent) {
+                 let disk = cache_load(io.cache.dir, url, std.num.min(io.cache.limit, io.config.max_body))
+-                if disk is .Some(d) && d.meta.partition == partition && matches_vary(d.meta, sent) { item = move disk }
++                if disk is .Some(d) && d.meta.partition == partition && matches_vary(d.meta, sent, io.jobs[ji].account) { item = move disk }
+             }
+             if move item is .Some(k) {
+                 // The body of a followed redirect is never read. A manual
+@@ -367,6 +394,7 @@
          io.job_fail(j, .Cors, why)
          return
      }
@@ -561,7 +596,7 @@
      io.jobs[ji].hollow = false
      if !io.check_opaque(j,k.meta.status,k.meta.headers) {
          io.cache.save(move k,false)
-@@ -422,7 +445,9 @@
+@@ -422,7 +450,9 @@
          if replaced.insert(h.name.clone()) { k.meta.headers.retain({ old => old.name != h.name }) }
          k.meta.headers.push(h.clone())
      }
@@ -572,7 +607,7 @@
          k.meta.disk = false
          io.cache.invalidate(k.meta.url)
      }
-@@ -478,16 +503,19 @@
+@@ -478,16 +508,18 @@
      let until = lifetime(headers,status,io.unix)
      if until <= io.unix && cache_seconds(net.lower(cc),"max-age").is_none() && !has_header(headers, "expires") && !has_header(headers, "etag") && !has_header(headers, "last-modified") { return }
      let sent = std.mem.take(mut io.jobs[ji].sent)
@@ -583,19 +618,18 @@
      let absent: Vec<str> = []
      let range_key = if status == 206 { ",range" } else { "" }
 -    for key in "$names,cookie,authorization$range_key".split(",") {
-+    let asker = if same_for_all(io.jobs[ji].req.dest, cc) { "" } else { ",cookie" }
-+    for key in "$names$asker,authorization$range_key".split(",") {
++    let asker = if same_for_all(io.jobs[ji].req.dest, cc) { ACCOUNT } else { "cookie" }
++    for key in "$names,$asker,authorization$range_key".split(",") {
          let name = key.trim()
          if name.is_empty() { continue }
          if vary.len() > 64 || name == "priority" { return }
          if !has_header(sent,name) { absent.push(name.clone()) }
 -        vary.push(Header { name: name.clone(), value: header_all(sent, name) })
-+        let value = header_all(sent, name)
-+        vary.push(Header { name: name.clone(), value: if name == "cookie" { sealed(value) } else { value } })
++        vary.push(Header { name: name.clone(), value: asked_with(sent, name, io.jobs[ji].account) })
      }
      let h = headers.clone()
      h.retain({ field => field.name != "set-cookie" })
-@@ -504,6 +532,7 @@
+@@ -504,6 +536,7 @@
  
  pub fn Io.cache_end(mut io: Io, j: u64) needs { std.sys.Fs } {
      if move (try io.jobs[j].keep.pop()) is .Ok(k) { io.cache.save(move k, true) }
@@ -605,7 +639,7 @@
  /// Restore without writing to disk or bypassing eviction.
 --- a/netio/disk_cache.blood
 +++ b/netio/disk_cache.blood
-@@ -0,0 +1,234 @@
+@@ -0,0 +1,238 @@
 +/// The part of the HTTP cache that outlives the program: one file for each address, readable only by its owner. Its time
 +/// is when it was last of use, to the day. The files lie in 256 folders, by the first two digits of their names, so that
 +/// reading one folder never takes long.
@@ -660,7 +694,10 @@
 +priv fn is_answer(name: str) -> bool { name.len() == 73 && name.ends_with(".response") && all_hex(name[0..64]) }
 +
 +/// What a program that was ended while it wrote left behind.
-+priv fn is_leftover(name: str) -> bool { name.len() > 84 && name.byte(0) == '.' && is_answer(name[1..74]) && name[74..].starts_with(".blood-tmp-") }
++priv fn is_leftover(name: str) -> bool {
++    name.len() > 84 && name.byte(0) == '.' && name.is_char_boundary(74) && is_answer(name[1..74]) &&
++        name[74..].starts_with(".blood-tmp-")
++}
 +
 +priv fn write_for_owner(path: str, data: [u8]) -> bool needs { std.sys.Fs } {
 +    let .Ok(f) = move (try std.sys.AtomicFile.create(path, OWNER_FILE)) else { return false }
@@ -736,11 +773,12 @@
 +            }
 +        } else if is_leftover(name) { cache.tidy.files.push(CacheFile { path: move path }) }
 +        else if is_answer(name) {
-+            // From before there were folders.
++            // From before there were folders. What lies there already came later.
 +            let folder = cache_folder(cache.dir, name)
 +            let _ = try std.sys.Fs.create_dir_mode(folder, OWNER_FOLDER)
 +            let to = std.path.join(folder, name)
-+            if (try std.sys.Fs.rename(path, to)) is .Ok(_) { cache.tidy.files.push(CacheFile { path: move to }) }
++            if std.sys.Fs.exists(to) ?? false { let _ = try std.sys.Fs.remove(path) }
++            else if (try std.sys.Fs.rename(path, to)) is .Ok(_) { cache.tidy.files.push(CacheFile { path: move to }) }
 +        }
 +        return true
 +    }
@@ -905,17 +943,34 @@
  }
  
  pub fn Io.job_headers(mut io: Io, ji: u64, h2: bool) -> Vec<net.Header> {
-@@ -234,7 +242,8 @@
+@@ -231,16 +239,24 @@
+     let origin = io.job_origin(ji)
+     if io.jobs[ji].preflight { return io.preflight_headers(ji, origin) }
+     let cookie = ""
++    let account = ""
      if io.sends_cookies(ji) {
          let rel = io.cookie_rel(ji)
          let nav = io.jobs[ji].req.dest == .Document && (io.jobs[ji].method == "GET" || io.jobs[ji].method == "HEAD")
 -        cookie = io.jar.header(io.jobs[ji].url, rel, nav, io.unix, false, cookie_top(io.jobs[ji].req,io.jobs[ji].url),cookie_ancestor(io.jobs[ji].req,io.jobs[ji].url))
 +        let post = io.jobs[ji].req.dest == .Document && io.jobs[ji].method == "POST"
-+        cookie = io.jar.header(io.jobs[ji].url, rel, nav, io.unix, false, cookie_top(io.jobs[ji].req,io.jobs[ji].url),cookie_ancestor(io.jobs[ji].req,io.jobs[ji].url),post)
++        let keys = io.jar.pick(io.jobs[ji].url, rel, nav, io.unix, false, cookie_top(io.jobs[ji].req,io.jobs[ji].url),cookie_ancestor(io.jobs[ji].req,io.jobs[ji].url),post)
++        cookie = io.jar.text(keys)
++        account = io.jar.text(keys, true)
      }
      if io.jobs[ji].req.cookies is .Some(own) { cookie = own.clone() }
-     request_headers(HeaderInput {
-@@ -337,6 +346,7 @@
+-    request_headers(HeaderInput {
++    let out = request_headers(HeaderInput {
+         url: io.jobs[ji].url, req: io.jobs[ji].req, method: io.jobs[ji].method, config: io.config, page: io.jobs[ji].page
+         rel: io.jobs[ji].rel, origin, cookie, h2, extra: io.jobs[ji].extra
+     })
++    // Who asks may bring cookies along that are not from the jar. Then all of them count.
++    let sent = header_all(out, "cookie")
++    io.jobs[ji].account = if sent == cookie && io.jobs[ji].req.cookies.is_none() { account } else { sent }
++    out
+ }
+ 
+ /// Take a job off its connection. An HTTP/1.1 connection in the middle of an answer is lost.
+@@ -337,6 +353,7 @@
      needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
      let ji = j.to_u64()
      io.job_alive(ji)
@@ -923,15 +978,26 @@
      if io.jobs[ji].preflight {
          match io.preflight_answer(ji, status, headers) {
              .None => {
-@@ -524,7 +534,7 @@
+@@ -524,7 +541,7 @@
      io.job_free(j)
  }
  
 -priv fn Io.job_redirect(mut io: Io, j: u32, status: u16, location: str, reason: str, headers: Vec<Header>, protocol: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
-+pub fn Io.job_redirect(mut io: Io, j: u32, status: u16, location: str, reason: str, headers: Vec<Header>, protocol: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
++pub fn Io.job_redirect(mut io: Io, j: u32, status: u16, location: str, reason: str, headers: Vec<Header>, protocol: str, same_host: bool = false) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
      let ji = j.to_u64()
      io.jobs[ji].hops += 1
      if io.jobs[ji].hops > io.config.max_redirects { io.job_fail(j, .TooManyRedirects, "the server redirected more than ${io.config.max_redirects} times"); return }
+@@ -553,7 +570,9 @@
+     let next = origin_of(to)
+     if from != next {
+         io.jobs[ji].req.cookies = .None
+-        io.jobs[ji].req.headers.retain({ h => !std.text.eq_ignore_ascii_case(h.name, "authorization") && !std.text.eq_ignore_ascii_case(h.name, "cookie") })
++        io.jobs[ji].req.headers.retain({ h =>
++            (same_host || !std.text.eq_ignore_ascii_case(h.name, "authorization")) && !std.text.eq_ignore_ascii_case(h.name, "cookie")
++        })
+         if io.jobs[ji].page is .Some(p) && origin_of(p) != from { io.jobs[ji].tainted = true }
+     }
+     if io.jobs[ji].req.inspect {
 --- a/netio/files.blood
 +++ b/netio/files.blood
 @@ -96,9 +96,23 @@
@@ -1042,7 +1108,7 @@
  
 --- a/netio/hsts.blood
 +++ b/netio/hsts.blood
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,177 @@
 +/// Hosts that want nothing but https (RFC 6797, `Strict-Transport-Security`). Each tells it in an answer that came over
 +/// https, for how long, and whether for all names below its own too. Until then an `http` address there is never sent:
 +/// it becomes https before anything goes out, as a redirect that only we know of, which is how Chrome does it.
@@ -1139,14 +1205,24 @@
 +    if list.hosts.len() > HSTS_HOSTS { list.make_room() }
 +}
 +
-+/// Those that end first go first, and with them what has ended.
++/// What a site has beyond fifty goes first, the most crowded site first: one with thousands of names takes the places of
++/// no other. Then go those that end first, and with them what has ended.
 +priv fn Hsts.make_room(mut list: Hsts) {
-+    let order: Vec<(u64, str)> = []
-+    for host in move list.hosts.keys() { order.push((list.hosts.get_cloned(host) ?? 0, host)) }
-+    order.sort_by({ a, b => a.0.cmp(b.0) })
-+    for i in 0..order.len() - HSTS_KEPT {
-+        let _ = list.hosts.remove(order[i].1)
-+        if list.watching { list.changes.push(HstsHost { host: order[i].1.clone() }) }
++    let hosts: Vec<(u64, str)> = []
++    for host in move list.hosts.keys() { hosts.push((list.hosts.get_cloned(host) ?? 0, host)) }
++    hosts.sort_by({ a, b => b.0.cmp(a.0) })
++    let count = hosts.len()
++    let sites: Map<str, u64> = Map.new()
++    let order: Vec<(u64, i64, u64)> = []
++    for i in 0..count {
++        let n = count_in(mut sites, hosts[i].1)
++        order.push((if n > CROWD { count - n } else { count }, hosts[i].0.to_i64(), i))
++    }
++    first_to_go(mut order)
++    for k in 0..count - HSTS_KEPT {
++        let host = hosts[order[k].2].1.clone()
++        let _ = list.hosts.remove(host)
++        if list.watching { list.changes.push(HstsHost { host: move host }) }
 +    }
 +}
 +
@@ -1205,13 +1281,23 @@
 +                let told = request_referer(io.jobs[ji].req, page, io.jobs[ji].url)
 +                io.jobs[ji].req.referer_source = move told
 +            }
-+            io.job_redirect(j, 307, to, "Internal Redirect", headers, "cache")
++            // Nobody else hears of a name and password that were meant for this host.
++            io.job_redirect(j, 307, to, "Internal Redirect", headers, "cache", true)
 +        }
 +    }
 +}
 --- a/netio/io.blood
 +++ b/netio/io.blood
-@@ -118,6 +118,7 @@
+@@ -62,6 +62,8 @@
+     /// Validators and the like for this hop.
+     extra: Vec<net.Header> = []
+     sent: Vec<net.Header> = []
++    /// Of the cookies that go along those that a server has set: enough to tell one account from another.
++    account: str = ""
+     validation_protocol: str = ""
+     validation_headers: Vec<Header> = []
+     keep: Vec<CacheKeep> = []
+@@ -118,6 +120,7 @@
      roots_custom_ca: bool = false
      root_checks: Vec<RootCheck>
      jar: Jar
@@ -1219,7 +1305,7 @@
      cache: Cache
      permissions: Vec<PreflightPermission> = []
      sockets: Vec<WsState>
-@@ -267,7 +268,7 @@
+@@ -267,7 +270,7 @@
          conns: Vec.new_linear<Conn>(), free_conns: [], open: 0
          dns: blank_dns(sip), lookups: Vec.new_linear<DnsWait>()
          roots: [], root_checks: Vec.new_linear<RootCheck>()
@@ -1228,7 +1314,7 @@
          rng: move rng, now: std.sys.Clock.now(), unix: std.sys.Clock.wall().ns / 1_000_000_000, next: 0
          net_in: std.bytes.Bytes.with_capacity(65_536), quit: false
      }
-@@ -402,6 +403,8 @@
+@@ -402,6 +405,8 @@
          io.soon(io.jobs[i].end_ns)
          io.soon(io.jobs[i].idle_ns)
      }
@@ -1237,7 +1323,7 @@
      for i in 0..io.conns.len_linear() { io.conn_tick(i.to_u32()) }
      for i in 0..io.lookups.len_linear() { io.dns_tick(i) }
  }
-@@ -514,7 +517,7 @@
+@@ -514,7 +519,7 @@
              let hit = !watch.is_empty() && unchanged(watch) && unchanged(files)
              io.emit(.Fonts { id, files: move files, watch: move watch, hit })
          }
@@ -1248,7 +1334,7 @@
          .ProxyLogin { user, password } => {
 --- a/netio/jar.blood
 +++ b/netio/jar.blood
-@@ -1,13 +1,24 @@
+@@ -1,13 +1,30 @@
  namespace net
  
  priv const COOKIE_CHANGE_BATCH: u64 = 128
@@ -1263,6 +1349,12 @@
 +priv const MONTH: i64 = 2_592_000
 +priv const YOUNG: i64 = 120
 +priv const USE_STEP: i64 = 60
++/// The lowest rank of a cookie in use.
++priv const IN_USE: u64 = 8
++/// Where all sites together have too many, one that has more than this is crowded and gives before others do. Of those
++/// that scripts can't see each keeps this many to the end.
++priv const CROWD: u64 = 50
++priv const SAFE: u64 = 10
  
  @derive(Copy, Eq)
  pub enum CookieFrom { Http, Script }
@@ -1274,7 +1366,22 @@
  pub fn Jar.new() -> Jar { Jar { list: [] } }
  /// Loading a context snapshot replaces the visible list. Pending local
  /// mutations still have to reach the front, even if the snapshot arrived first.
-@@ -62,21 +73,77 @@
+@@ -40,8 +57,13 @@
+     false
+ }
+ 
++/// As many bytes as are sent, which are fewer than there are here when they are not UTF-8.
++priv fn too_long(c: Cookie) -> bool {
++    c.name.len() + c.value.len() > 4096 && raw_bytes(c.name).len() + raw_bytes(c.value).len() > 4096
++}
++
+ priv fn valid_cookie(c: Cookie) -> bool {
+-    if c.name.len() + c.value.len() > 4096 || (c.name.is_empty() && c.value.is_empty()) || c.name.contains("=") || unsafe_field(c.name) || unsafe_field(c.value) { return false }
++    if too_long(c) || (c.name.is_empty() && c.value.is_empty()) || c.name.contains("=") || unsafe_field(c.name) || unsafe_field(c.value) { return false }
+     if !c.path.starts_with("/") || c.path.len() > 1024 || unsafe_field(c.path) { return false }
+     if c.domain.is_empty() || c.domain.len() > 254 || c.domain.starts_with(".") || c.domain.contains("..") || unsafe_field(c.domain) { return false }
+     if !c.host_only && (suffix(c.domain) == 0 || host_ip(c.domain) is .Some(_)) { return false }
+@@ -62,21 +84,112 @@
      // expiry and capacity limits, since this page may have an older jar.
      if local && jar.watching { note_cookie_change(mut jar.changes,c.clone(),now) }
      jar.list.retain({ x => !stale(x, now) })
@@ -1308,28 +1415,63 @@
 +    }
 +    // Names below a public suffix can look like hosts of who owns the suffix. Only here it is worth a closer look.
 +    if own.len() > SITE_COOKIES { own.retain({ i => in_site(jar.list[i].domain, site) }) }
-+    if own.len() > SITE_COOKIES { jar.evict(own, own.len() - SITE_KEPT, now, true) }
-+    if jar.list.len() > ALL_COOKIES {
-+        let all: Vec<u64> = []
-+        for i in 0..jar.list.len() { all.push(i) }
-+        jar.evict(all, jar.list.len() - ALL_KEPT, now, false)
-+    }
++    if own.len() > SITE_COOKIES { let order = jar.by_worth(own, now); jar.evict(move order, own.len() - SITE_KEPT) }
++    if jar.list.len() > ALL_COOKIES { jar.make_room_in_all(now) }
 +}
 +
-+/// Takes `n` of the cookies at `from` out, the longest unused ones first. With `ranked`, those not used for a month go
-+/// before the others, and among either those not `Secure` before the `Secure` ones, as in Chrome. But what scripts can
-+/// see goes before all `HttpOnly` ones: a script may set as many as it likes and doesn't sign anybody out.
-+priv fn Jar.evict(mut jar: Jar, from: [u64], n: u64, now: i64, ranked: bool) {
++/// The cookies at `from`, each with its rank and its last use, and what can best be done without first. What wasn't used
++/// for a month goes before the rest, and among either what is not `Secure` before what is, as in Chrome. But what scripts
++/// can see goes before all `HttpOnly` ones: a script may set as many as it likes and doesn't sign anybody out.
++priv fn Jar.by_worth(jar: Jar, from: [u64], now: i64) -> Vec<(u64, i64, u64)> {
 +    let order: Vec<(u64, i64, u64)> = []
 +    for i in from {
 +        let c = jar.list[i]
 +        let used = std.num.max(c.used, c.created)
-+        let rank: u64 = if used > now - MONTH { 4 } else { 0 }
++        let rank: u64 = if used > now - MONTH { IN_USE } else { 0 }
++        // What a site has set for itself counts for more than what it has set in others that show it.
++        if c.partition == "" { rank += 4 }
 +        if c.http_only { rank += 2 }
 +        if c.secure { rank += 1 }
-+        order.push((if ranked { rank } else { 0 }, used, i))
++        order.push((rank, used, i))
 +    }
++    first_to_go(mut order)
++    order
++}
++
++priv fn first_to_go(mut order: Vec<(u64, i64, u64)>) {
 +    order.sort_by({ a, b => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } })
++}
++
++/// Counts one more for the site of `host`, and gives how many it has by now.
++priv fn count_in(mut sites: Map<str, u64>, host: str) -> u64 {
++    let site = site_of(host)
++    let n = (sites.get_cloned(site) ?? 0) + 1
++    sites.insert(move site, n)
++    n
++}
++
++/// For when all sites together have too many. What wasn't used for a month goes first, as in Chrome, where that is all.
++/// Here there is an end to it, and still neither a page that sets them without end nor a few busy days sign anybody out.
++/// So next goes what a site has beyond fifty, the most crowded site first, then what scripts can see, and the ten best
++/// `HttpOnly` ones of each site at the very end. Among equals the longest unused go first.
++priv fn Jar.make_room_in_all(mut jar: Jar, now: i64) {
++    let all: Vec<u64> = []
++    for i in 0..jar.list.len() { all.push(i) }
++    let order = jar.by_worth(all, now)
++    let count = order.len()
++    let sites: Map<str, u64> = Map.new()
++    for k in 1..count + 1 {
++        let at = count - k
++        let c = jar.list[order[at].2]
++        let n = count_in(mut sites, c.domain)
++        order[at].0 = if order[at].0 < IN_USE { 0 } else if c.http_only && n <= SAFE { count + 1 }
++            else if n > CROWD { count - n + 1 } else { count }
++    }
++    first_to_go(mut order)
++    jar.evict(move order, count - ALL_KEPT)
++}
++
++priv fn Jar.evict(mut jar: Jar, move order: Vec<(u64, i64, u64)>, n: u64) {
 +    order.truncate(n)
 +    let gone = order.map { x => x.2 }
 +    jar.take_out(gone, jar.evictions)
@@ -1359,7 +1501,7 @@
  }
  
  /// Replacement and deletion share the full cookie scope, including partition and ancestor bit.
-@@ -101,7 +168,9 @@
+@@ -101,7 +214,9 @@
      if jar.changes.len() < COOKIE_CHANGE_BATCH { return [] }
      jar.take_changes()
  }
@@ -1370,21 +1512,22 @@
  pub fn Jar.take_changes(mut jar: Jar) -> Vec<Cookie> { std.mem.take(mut jar.changes) }
  
  /// Apply a page's mutations to the context jar in its existing creation
-@@ -182,7 +251,7 @@
+@@ -182,7 +297,7 @@
      if parts.is_empty() { return }
      // Without "=" it is a value without a name.
      let (name, value) = if (try parts[0].find("=")) is .Ok(eq) { (net.own(parts[0][0..eq]).trim(), net.own(parts[0][eq + 1..]).trim()) } else { ("", parts[0].trim()) }
 -    let c = Cookie { name: move name, value: move value, domain: u.host.clone(), host_only: true }
-+    let c = Cookie { name: move name, value: move value, domain: u.host.clone(), host_only: true, created: now, used: now }
++    let c = Cookie { name: move name, value: move value, domain: u.host.clone(), host_only: true, created: now, used: now, by_script: src == .Script }
      if std.bytes.rfind_byte(u.path, '/') is .Some(last) && last > 0 { c.path = net.own(u.path[0..last]) }
      c.source_scheme = if u.scheme is "https" | "wss" { "Secure" } else { "NonSecure" }
      let root = false
-@@ -225,13 +294,17 @@
+@@ -225,13 +340,25 @@
      if c.secure && !secure { return }
      for old in jar.list {
          if old.partition != c.partition || old.cross_site_ancestor != c.cross_site_ancestor || old.name != c.name || stale(old, now) { continue }
 +        // As in Chrome: with the same value it is the same cookie, whatever else is said of it, and another value is new.
 +        if old.value == c.value && same_cookie(old, c) { c.created = old.created }
++        if !old.by_script && same_cookie(old, c) { c.by_script = false }
          if src == .Script && old.http_only && c.domain == old.domain && c.path == old.path { return }
          if !secure && old.secure && (matches_domain(c.domain, old.domain) || matches_domain(old.domain, c.domain)) && matches_path(c.path, old.path) { return }
      }
@@ -1395,10 +1538,17 @@
 +/// `post` is for a page that a form of another site asks for. Who signs in somewhere often comes back with one, so as in
 +/// Chrome it takes along what was set just before and says nothing of `SameSite`.
 +pub fn Jar.header(mut jar: Jar, u: std.url.Url, rel: SiteRel, nav: bool, now: i64, script: bool = false, top: str = "", ancestor: bool = false, post: bool = false) -> str {
++    let keys = jar.pick(u, rel, nav, now, script, top, ancestor, post)
++    jar.text(keys)
++}
++
++/// Where the cookies are that go along, in their order.
++pub fn Jar.pick(mut jar: Jar, u: std.url.Url, rel: SiteRel, nav: bool, now: i64, script: bool, top: str, ancestor: bool,
++    post: bool) -> Vec<u64> {
      let site: Option<str> = .None
      let keys: Vec<u64> = []
      for i in 0..jar.list.len() {
-@@ -241,7 +314,8 @@
+@@ -241,7 +368,8 @@
              if c.cross_site_ancestor != ancestor || !(site is .Some(key) && c.partition == key) { continue }
          }
          if stale(c, now) || (script && c.http_only) || (c.secure && !is_trustworthy(u)) { continue }
@@ -1408,15 +1558,23 @@
          if u.host != c.domain && (c.host_only || !matches_domain(u.host, c.domain)) { continue }
          if matches_path(u.path, c.path) { keys.push(i) }
      }
-@@ -252,6 +326,7 @@
+@@ -250,8 +378,15 @@
+         let y = jar.list[b].path.len()
+         if x == y { a.cmp(b) } else { y.cmp(x) }
      })
++    for i in keys { if now - jar.list[i].used >= USE_STEP { jar.list[i].used = now } }
++    keys
++}
++
++/// The cookies at these places as one line. With `served` only those that a server has set.
++pub fn Jar.text(jar: Jar, keys: [u64], served: bool = false) -> str {
      let out = ""
      for i in keys {
-+        if now - jar.list[i].used >= USE_STEP { jar.list[i].used = now }
++        if served && jar.list[i].by_script { continue }
          if !out.is_empty() { out.push("; ") }
          if !jar.list[i].name.is_empty() {
              out.push(jar.list[i].name)
-@@ -286,5 +361,8 @@
+@@ -286,5 +421,8 @@
      // In a frame below another site only `SameSite=None` cookies are there, for scripts too.
      let rel: SiteRel = if ancestor { .Cross } else { .Same }
      if !set.is_empty() { io.set_cookie(u, set, .Script, rel, false, io.unix,top,ancestor) }
@@ -1428,7 +1586,7 @@
  }
 --- a/netio/lood_cache_tests.blood
 +++ b/netio/lood_cache_tests.blood
-@@ -0,0 +1,283 @@
+@@ -0,0 +1,373 @@
 +/// The HTTP cache on disk: what may lie there, for whom, and how much of it.
 +namespace net
 +
@@ -1529,7 +1687,6 @@
 +        let mine = Request { url: "https://a.test/me.json", dest: .Fetch, credentials: .Include, referrer: "https://a.test/" }
 +        let face = Request { url: "https://a.test/face.png", dest: .Image, mode: .NoCors, credentials: .Include, referrer: "https://a.test/" }
 +        let code = Request { url: "https://a.test/app.js", dest: .Script, mode: .NoCors, credentials: .Include, referrer: "https://a.test/" }
-+        let count: u64 = 0
 +        for who in ["alice", "bob", "", "alice"] {
 +            let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
 +            defer events.release()
@@ -1538,13 +1695,11 @@
 +            io.unix = AT
 +            if who != "" { signed_in(mut io, who) }
 +            // What bob asked for took the place of what alice had, on disk as in memory.
-+            assert kept(mut io, events, mine)? == "" && kept(mut io, events, face)? == ""
-+            assert kept(mut io, events, code)? == (if count == 0 { "" } else { "code" })
++            assert kept(mut io, events, mine)? == "" && kept(mut io, events, face)? == "" && kept(mut io, events, code)? == ""
 +            answered(mut io, mine, "cache-control: max-age=600", "mail of $who")?
 +            answered(mut io, face, "cache-control: max-age=600", "face of $who")?
-+            answered(mut io, code, "cache-control: public, max-age=600", "code")?
-+            assert kept(mut io, events, mine)? == "mail of $who" && kept(mut io, events, face)? == "face of $who"
-+            count += 1
++            answered(mut io, code, "cache-control: public, max-age=600", "code of $who")?
++            assert kept(mut io, events, mine)? == "mail of $who" && kept(mut io, events, face)? == "face of $who" && kept(mut io, events, code)? == "code of $who"
 +            // The same one again, in a program that has just begun.
 +            let later: std.sync.Channel<Event> = std.sync.Channel.unbounded()
 +            defer later.release()
@@ -1552,10 +1707,92 @@
 +            defer next.close()
 +            next.unix = AT
 +            if who != "" { signed_in(mut next, who) }
-+            assert kept(mut next, later, mine)? == "mail of $who" && kept(mut next, later, face)? == "face of $who"
++            assert kept(mut next, later, mine)? == "mail of $who" && kept(mut next, later, face)? == "face of $who" && kept(mut next, later, code)? == "code of $who"
 +            // Signing in as another without a new start.
 +            signed_in(mut next, "carol")
-+            assert kept(mut next, later, mine)? == "" && kept(mut next, later, face)? == "" && kept(mut next, later, code)? == "code"
++            assert kept(mut next, later, mine)? == "" && kept(mut next, later, face)? == "" && kept(mut next, later, code)? == ""
++        }
++    }
++}
++
++test "what is for all still goes to one account only, whatever it is asked for as and however one is signed in" {
++    provide { std.sys.Host } {
++        for control in ["public, max-age=600", "max-age=600, immutable", "max-age=600, immutable, public"] {
++            for (more, by) in [("; Secure; HttpOnly", CookieFrom.Http), ("", .Http), ("", .Script)] {
++                let dir = std.r#test.TempDir.new()?
++                defer dir.close_quiet()
++                let config = Config { cache_dir: net.own(dir.path()) }
++                let u = std.url.parse("https://a.test/")?
++                let face = Request { url: "https://a.test/me/face", dest: .Image, mode: .NoCors, credentials: .Include, referrer: "https://a.test/" }
++                let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
++                defer events.release()
++                let io = quiet_io(config, events)?
++                defer io.close()
++                io.unix = AT
++                io.jar.set_line(u, "sid=alice$more", .Http, .Same, true, AT)
++                answered(mut io, face, "cache-control: $control", "face of alice")?
++                assert kept(mut io, events, face)? == "face of alice" && kept(mut io, events, Request { dest: .Fetch, ..face.clone() })? == "face of alice"
++                // A script may be what signs in, by writing into what the server has set.
++                io.jar.set_line(u, "sid=bob$more", by, .Same, true, AT)
++                let later: std.sync.Channel<Event> = std.sync.Channel.unbounded()
++                defer later.release()
++                let next = quiet_io(config, later)?
++                defer next.close()
++                next.unix = AT
++                for c in io.jar.all(AT) { next.jar.put(c.clone(), AT) }
++                for dest in [Dest.Image, .Script, .Fetch] {
++                    assert kept(mut io, events, Request { dest, ..face.clone() })? == "" && kept(mut next, later, Request { dest, ..face.clone() })? == ""
++                }
++            }
++        }
++    }
++}
++
++/// A request with a cookie that isn't from the jar: as the whole of what it sends, or as one of its headers.
++priv fn bringing(who: str, whole: bool) -> Request {
++    let req = Request { url: "https://a.test/$whole", dest: .Image, mode: .NoCors, credentials: .Include }
++    if whole { req.cookies = .Some("sid=$who") } else { req.headers.push(Header { name: "Cookie", value: "sid=$who" }) }
++    req
++}
++
++test "cookies that a request brings along itself all count" {
++    provide { std.sys.Host } {
++        let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
++        defer events.release()
++        let io = quiet_io(Config {}, events)?
++        defer io.close()
++        io.unix = AT
++        for whole in [true, false] {
++            answered(mut io, bringing("alice", whole), "cache-control: public, max-age=600", "face of alice")?
++            assert kept(mut io, events, bringing("alice", whole))? == "face of alice" && kept(mut io, events, bringing("bob", whole))? == ""
++        }
++    }
++}
++
++test "what scripts count in cookies keeps nothing from being used again that is for all" {
++    provide { std.sys.Host } {
++        let dir = std.r#test.TempDir.new()?
++        defer dir.close_quiet()
++        let u = std.url.parse("https://a.test/")?
++        let config = Config { cache_dir: net.own(dir.path()) }
++        for (dest, control, again) in [(Dest.Script, "public, max-age=600", true), (.Style, "public, max-age=600", true), (.Fetch, "public, max-age=600", false), (.Script, "max-age=600, immutable", false)] {
++            let req = Request { url: "https://a.test/app?$again${dest == .Style}${dest == .Fetch}", dest, mode: .NoCors, credentials: .Include, referrer: "https://a.test/" }
++            let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
++            defer events.release()
++            let io = quiet_io(config, events)?
++            defer io.close()
++            signed_in(mut io, "alice")
++            io.jar.set_line(u, "_ga=1", .Script, .Same, true, AT)
++            answered(mut io, req, "cache-control: $control", "code")?
++            io.jar.set_line(u, "_ga=2", .Script, .Same, true, AT)
++            assert kept(mut io, events, req)? == (if again { "code" } else { "" })
++            let later: std.sync.Channel<Event> = std.sync.Channel.unbounded()
++            defer later.release()
++            let next = quiet_io(config, later)?
++            defer next.close()
++            signed_in(mut next, "alice")
++            next.jar.set_line(u, "_ga=3", .Script, .Same, true, AT)
++            assert kept(mut next, later, req)? == (if again { "code" } else { "" })
 +        }
 +    }
 +}
@@ -1614,7 +1851,8 @@
 +        let files: Vec<str> = []
 +        for i in 0..40 { files.push(put_file(place, "https://a.test/$i", 1000, 40 - i.to_i64())) }
 +        // Not ours, whatever they look like: they stay and don't count.
-+        let others = ["$place/notes.txt", "$place/ab.response", "$place/${files[0][files[0].len() - 73..]}.bak", "$place/zz/1"]
++        // One of them is as long as what a write leaves behind, with a letter of two bytes where its name would end.
++        let others = ["$place/notes.txt", "$place/ab.response", "$place/${files[0][files[0].len() - 73..]}.bak", "$place/zz/1", "$place/.${std.text.repeat("a", 72)}\u{e9}${std.text.repeat("b", 20)}"]
 +        std.sys.Fs.make_dir_all("$place/zz")?
 +        for o in others { std.sys.Fs.write_atomic(o, Vec.filled(50_000, 1u8))? }
 +        let c = Cache.new(1_000_000, place)
@@ -1629,6 +1867,9 @@
 +        let left: u64 = 0
 +        for f in files { if there(f) { left += std.sys.Fs.stat(f)?.len } }
 +        assert left <= 15_000 && left > 13_000 && there(files[39])
++        for o in others { assert there(o) }
++        let c2 = Cache.new(1_000_000, place)
++        c2.forget("a.test")
 +        for o in others { assert there(o) }
 +    }
 +}
@@ -1659,12 +1900,19 @@
 +        let path = put_file(place, "https://a.test/old", 10, 3)
 +        let name = net.own(path[path.len() - 73..])
 +        std.sys.Fs.rename(path, "$place/$name")?
++        // Asked for again before the old file was found: what came then is newer.
++        let late = put_file(place, "https://a.test/late", 10, 3)
++        let flat = "$place/${late[late.len() - 73..]}"
++        std.sys.Fs.rename(late, flat)?
++        let _ = put_file(place, "https://a.test/late", 20, 0)
 +        for (at, age) in [("$place/.$name.blood-tmp-1-2", 3i64), ("$place/${name[0..2]}/.$name.blood-tmp-1-2", 3), ("$place/.$name.blood-tmp-7-7", 0)] {
 +            std.sys.Fs.write_atomic(at, Vec.filled(5, 1u8))?
 +            std.sys.Fs.set_times(at, .Omit, .At { value: std.time.Timestamp { ns: AT * 1_000_000_000 - age * DAY_NS } })?
 +        }
 +        let c = Cache.new(1_000_000, place)
 +        let _ = tidied(mut c, Config { disk_files: 100 }, 1)
++        assert !there(flat) && cache_load(place, "https://a.test/late", 1_000_000) is .Some(k) && k.bytes.len() == 20
++        std.sys.Fs.remove(late)?
 +        assert files_in(place) == ["$place/.$name.blood-tmp-7-7", path.clone()]
 +        assert cache_load(place, "https://a.test/old", 1_000_000) is .Some(k) && k.bytes.len() == 10 && k.touched == AT - 3 * 86_400
 +    }
@@ -1714,7 +1962,7 @@
 +}
 --- a/netio/lood_hsts_tests.blood
 +++ b/netio/lood_hsts_tests.blood
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,200 @@
 +/// Hosts that want https only: what is heard, and what becomes of an address.
 +namespace net
 +
@@ -1796,6 +2044,16 @@
 +    assert told.len() == 1002 && told[0].host == "last.test" && told[1].host == "h9999.test" && told[1].until == 0
 +}
 +
++test "a site with many hosts takes the places of no other" {
++    let list = Hsts.new()
++    list.watch_changes()
++    for i in 0..50 { list.hear("www.bank$i.test", "max-age=31536000", 1000) }
++    for i in 0..25_000 { list.hear("h$i.evil.test", "max-age=31536000", 700_000 + i.to_i64()) }
++    for i in 0..50 { assert list.wants("www.bank$i.test", 800_000) }
++    assert list.all(800_000).len() <= 10_000 && list.wants("h24999.evil.test", 800_000) && !list.wants("h0.evil.test", 800_000)
++    assert !list.take_changes().any({ e => e.until == 0 && !e.host.ends_with("evil.test") })
++}
++
 +test "an address keeps all but its scheme and port 80" {
 +    for (from, to) in [
 +        ("http://a.test/x?y=1#z", "https://a.test/x?y=1"), ("http://a.test:80/", "https://a.test/"), ("http://a.test:8080/", "https://a.test:8080/")
@@ -1849,6 +2107,31 @@
 +    }
 +}
 +
++test "who is named in the address or by the page stays so on the way to https" {
++    provide { std.sys.Host } {
++        let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
++        defer events.release()
++        let io = quiet_io(Config {}, events)?
++        defer io.close()
++        io.hsts.hear("a.test", "max-age=1000", io.unix)
++        let key = Header { name: "Authorization", value: "Bearer x" }
++        for (from, own, want) in [("http://me:pw@a.test/", false, "Basic bWU6cHc="), ("http://a.test/", true, "Bearer x"), ("http://a.test:8080/", true, "Bearer x"), ("http://a.test/", false, "")] {
++            let id = ReqId { raw: 78 }
++            io.job_start(id, Request { url: net.own(from), dest: .Image, mode: .NoCors, credentials: .Include, headers: if own { [key.clone()] } else { [] } })
++            let .Some(j) = io.ids.get_cloned(78) else { assert false; return }
++            assert io.jobs[j.to_u64()].url.scheme == "https" && io.jobs[j.to_u64()].url.userinfo == ""
++            assert header_all(io.job_headers(j.to_u64(), false), "authorization") == want
++            io.job_fail(j, .Aborted, "seen enough")
++        }
++        // A server that sends us elsewhere with the same words doesn't get it there.
++        let at = Request { url: "https://b.test/", dest: .Image, mode: .NoCors, credentials: .Include, headers: [key.clone()] }
++        let j = io.job_place(Job { id: ReqId { raw: 79 }, method: "GET", req: move at, url: std.url.parse("https://b.test/")?, phase: .Sent })
++        let _ = io.job_head(j, 307, "Internal Redirect", [Header { name: "location", value: "https://c.test/" }, Header { name: "non-authoritative-reason", value: "HSTS" }], "cache")
++        assert io.jobs[j.to_u64()].url.host == "c.test" && header_all(io.job_headers(j.to_u64(), false), "authorization") == ""
++        io.job_fail(j, .Aborted, "seen enough")
++    }
++}
++
 +test "only a good certificate makes a host heard" {
 +    provide { std.sys.Host } {
 +        for (url, insecure, from, heard) in [
@@ -1882,7 +2165,7 @@
 +}
 --- a/netio/lood_jar_tests.blood
 +++ b/netio/lood_jar_tests.blood
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,274 @@
 +/// The cookie rules where the jar used to differ from Chrome.
 +namespace net
 +
@@ -1933,8 +2216,8 @@
 +
 +test "cookies written down before they had times can still be read" {
 +    let c = std.json.decode<Cookie>("{\"name\":\"a\",\"value\":\"1\",\"domain\":\"site.test\"}")?
-+    assert c.created == 0 && c.used == 0
-+    let timed = Cookie { created: 5, used: 6, ..c.clone() }
++    assert c.created == 0 && c.used == 0 && !c.by_script
++    let timed = Cookie { created: 5, used: 6, by_script: true, ..c.clone() }
 +    assert std.json.decode<Cookie>(std.json.encode(timed))? == timed
 +}
 +
@@ -2046,6 +2329,64 @@
 +    assert fewer.len() == 2700 && fewer[0].domain == "s201.test" && fewer[1798].domain == "s1999.test" && fewer[1799].domain == "s2400.test"
 +}
 +
++/// Forty sites where one is signed in, last used at `at`. Each has something that scripts can see as well.
++priv fn signed_in_at(at: i64) -> Jar fails { std.Malformed } {
++    let jar = Jar.new()
++    jar.watch_changes(true)
++    for i in 0..40 {
++        let u = std.url.parse("https://www.home$i.test/")?
++        jar.set_line(u, "sid=secret; Secure; HttpOnly; Path=/; Max-Age=31536000", .Http, .Same, true, at)
++        jar.set_line(u, "look=dark", .Script, .Same, false, at)
++    }
++    jar
++}
++
++priv fn count_of(jar: Jar, name: str, now: i64) -> u64 { names(jar, now).filter({ n => n == name }).len() }
++
++test "a page that fills the jar from many sites signs nobody out" {
++    let now = 100 * DAY
++    // Used an hour ago, and not for three weeks. From few sites it costs the others nothing at all.
++    for (sites, more, at) in [(17u64, "", now - 3600), (17, "; HttpOnly", now - 21 * DAY), (60, "; HttpOnly", now - 21 * DAY)] {
++        let jar = signed_in_at(at)?
++        for s in 0..sites {
++            let u = std.url.parse("https://frame$s.test/")?
++            for i in 0..(if sites < 20 { 180u64 } else { 60 }) { jar.set_line(u, "junk$i=1; Secure; SameSite=None$more", .Http, .Cross, false, now, "https://evil.test/", true) }
++        }
++        assert count_of(jar, "sid", now) == 40 && jar.all(now).len() <= 3000 && jar.all(now).len() >= 2700
++        assert count_of(jar, "look", now) == 40 || sites == 60
++        assert !jar.take_changes().any({ c => c.name == "sid" && c.expires == .Some(0) })
++    }
++    // What is set inside of other sites counts with the rest of who sets it, in however many of them.
++    let jar = signed_in_at(now - 3600)?
++    for s in 0..9 {
++        let u = std.url.parse("https://frame$s.test/")?
++        for top in 0..3 { for i in 0..180 { jar.set_line(u, "junk$i=1; Secure; SameSite=None; HttpOnly; Partitioned", .Http, .Cross, false, now, "https://evil$top.test/", true) } }
++    }
++    assert count_of(jar, "sid", now) == 40 && count_of(jar, "look", now) == 40
++}
++
++test "a few days of looking around sign nobody out" {
++    let now = 100 * DAY
++    let jar = signed_in_at(now - 7 * DAY)?
++    for s in 0..400 {
++        let u = std.url.parse("https://site$s.test/")?
++        for i in 0..20 { jar.set_line(u, "c$i=1", .Http, .Same, true, now - 400 + s.to_i64()) }
++    }
++    assert count_of(jar, "sid", now) == 40 && jar.all(now).len() <= 3000
++}
++
++test "a site that others show everywhere keeps what it set for itself" {
++    let now = 100 * DAY
++    let jar = signed_in_at(now - 7 * DAY)?
++    let home = std.url.parse("https://www.home0.test/")?
++    for i in 0..500 { jar.set_line(home, "seen=1; Secure; HttpOnly; SameSite=None; Partitioned", .Http, .Cross, false, now, "https://top$i.test/", true) }
++    for s in 0..140 {
++        let u = std.url.parse("https://site$s.test/")?
++        for i in 0..20 { jar.set_line(u, "c$i=1", .Http, .Same, true, now) }
++    }
++    assert count_of(jar, "sid", now) == 40 && count_of(jar, "seen", now) < 500
++}
++
 +test "who keeps the cookies can hear of those that had to go" {
 +    let u = std.url.parse("https://site.test/")?
 +    let jar = crowd(u, 180, 1000, "")
@@ -2101,7 +2442,7 @@
 +}
 --- a/netio/lood_requests_tests.blood
 +++ b/netio/lood_requests_tests.blood
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,126 @@
 +/// What goes out with a request: which cookies, and from which addresses.
 +namespace net
 +
@@ -2185,6 +2526,17 @@
 +    push_http_field(mut out, cookie, Request { url: "https://a.test/" })
 +    assert out.view_of() == b"Cookie: a=\xe9\x80x\xff; b=\xc3\xa9\r\n"
 +    assert h2_field(cookie).value == b"a=\xe9\x80x\xff; b=\xc3\xa9"
++}
++
++test "a cookie is as long as what is sent of it" {
++    let u = std.url.parse("https://a.test/")?
++    for (bytes, fits) in [(1400u64, true), (4094, true), (4095, false)] {
++        let jar = Jar.new()
++        let line = std.bytes.of_str("ab=")
++        for _ in 0..bytes { line.push_byte(0xe9) }
++        jar.set_line(u, header_value("set-cookie", line), .Http, .Same, true, 10)
++        assert raw_bytes(jar.header(u, .Same, true, 10)).len() == (if fits { bytes + 3 } else { 0 })
++    }
 +}
 +
 +test "scripts read such a cookie as they did, one character for each byte" {
