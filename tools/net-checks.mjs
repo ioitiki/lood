@@ -1906,6 +1906,25 @@ const checks = {
     }
   },
 
+  // `lood-net` may be silent for a while: it has something large of another page to do, or the whole machine stands
+  // still. A script that got nothing then would begin anew for a stranger, and that would count in every tab.
+  async frozen(p) {
+    await p.start()
+    const [a, b, c] = await Promise.all([1, 2, 3].map(() => p.tab(`${p.site()}/page`)))
+    await a.run("document.cookie = 'sid=real'; localStorage.token = 'real'; await text('/small')")
+    p.net.kill('SIGSTOP')
+    const began = performance.now()
+    const looks = Promise.all([
+      b.run("const sid = document.cookie; if (!sid) document.cookie = 'sid=guest'; return sid"),
+      c.run("const { token } = localStorage; localStorage.token ??= 'guest'; return token ?? null")])
+    await sleep(3000)
+    p.net.kill('SIGCONT')
+    same('what scripts saw', await looks, ['sid=real', 'real'])
+    holds('they had to wait for it', performance.now() - began > 2900)
+    await Promise.all([b, c].map((t) => t.run("await text('/small')")))
+    same('what is there then', await a.run('return [document.cookie, localStorage.token]'), ['sid=real', 'real'])
+  },
+
   // When it dies while a script waits for its cookies, the next one answers.
   async reread(p) {
     await p.start()

@@ -1,6 +1,6 @@
 --- a/engine/web/lood_storage_tests.blood
 +++ b/engine/web/lood_storage_tests.blood
-@@ -0,0 +1,487 @@
+@@ -0,0 +1,508 @@
 +/// `localStorage` that somebody outside keeps. Here that is the test itself: it reads what the page says, and answers.
 +namespace web
 +
@@ -129,14 +129,34 @@
 +test "shared storage: nobody answers, the page goes on, and what comes late is put in" {
 +    provide { std.sys.Host } {
 +        let s = shared()?
++        let _ = s.run(HEAR)
 +        let from = now()
-+        let _ = s.run("$HEAR;localStorage.mine='1'")
-+        assert now() - from >= 1_900_000_000 && now() - from < 20_000_000_000
++        let _ = s.run("localStorage.length")
++        assert now() - from >= 4_900_000_000 && now() - from < 20_000_000_000
++        // It waits only once.
++        from = now()
++        let _ = s.run("localStorage.mine='1'")
++        assert now() - from < 4_000_000_000
 +        s.p.host.publish_storage()
 +        s.tell(news(.Whole, 0, [op("mine", "0"), op("other", "x")]))
 +        s.settle()
 +        assert s.run("localStorage.mine+localStorage.other+JSON.stringify(heard)")
 +            == "1x[[\"other\",null,\"x\",\"https://a.test/\"]]"
++        s.close()
++    }
++}
++
++test "shared storage: a script waits longer for cookies that are kept outside than for those of its own network" {
++    provide { std.sys.Host } {
++        let s = shared()?
++        for outside in [true, false] {
++            s.p.host.tools.storage_shared = outside
++            let from = now()
++            let _ = s.run("document.cookie")
++            let took = now() - from
++            assert took >= (if outside { 4_900_000_000 } else { 1_900_000_000 })
++            assert took < (if outside { 20_000_000_000 } else { 4_800_000_000 })
++        }
 +        s.close()
 +    }
 +}
@@ -378,7 +398,8 @@
 +        let s = shared()?
 +        s.tell(news(.Whole, 0, [op("a", "1")]))
 +        // Nobody answers about the cookies, and what comes meanwhile is put aside.
-+        assert s.run("$HEAR;document.cookie;localStorage.a+heard.length") == "10"
++        let _ = s.run("$HEAR;document.cookie")
++        assert s.run("localStorage.a+heard.length") == "10"
 +        assert s.said().len() == 1
 +        s.close()
 +    }
@@ -523,14 +544,17 @@
      let slot = add_storage(mut rt, Storage { area: index })
      let v = wrap_storage(mut rt, slot)
      let _ = rt.root(v)
-@@ -131,6 +132,7 @@
+@@ -131,8 +132,9 @@
      let id = h.io.fresh_id()
      let top = request_client(h,frame_top(h,h.at))
      let above = frames_between(h, h.at)
 +    h.publish_storage()
      h.io.send(.Cookie { id, url: h.doc.url.clone(), set: base.own(line), top, above })
-     let stop = std.num.min(h.deadline, now() + 2_000_000_000)
+-    let stop = std.num.min(h.deadline, now() + 2_000_000_000)
++    let stop = std.num.min(h.deadline, now() + look_ns(h))
      loop {
+         let .Some(e) = h.io.next_until(stop) else { return "" }
+         if e is .CookieBatch(batch) { h.drain_cookie_batches(); h.publish_cookie_batch(batch); continue }
 --- a/engine/web/storage_control.blood
 +++ b/engine/web/storage_control.blood
 @@ -113,6 +113,8 @@
@@ -599,7 +623,7 @@
      init.storage_area = storage_area(mut rt,session)?
 --- a/engine/web/storage_shared.blood
 +++ b/engine/web/storage_shared.blood
-@@ -0,0 +1,304 @@
+@@ -0,0 +1,309 @@
 +/// `localStorage` that all pages share, kept by somebody outside of them. Scripts read and write a copy that is here,
 +/// as they always did. What they write goes out by itself and what others wrote comes in, both as `net.StorageNews`.
 +/// Off unless `Tools.storage_shared`, and then `Tools.on` has to be too. Added by lood.
@@ -755,6 +779,11 @@
 +    let _ = ask_storage(mut h, origin)
 +}
 +
++/// How long a script waits for what it looks at. Who gets nothing takes whoever is signed in for a stranger and begins
++/// anew, and where the cookies and the storage are kept for all pages, that is then so in all of them, for good. So
++/// there it waits longer: whoever keeps them may be busy with something large of another page, or the whole machine is.
++priv fn look_ns(h: Host) -> u64 { if h.tools.storage_shared { 5_000_000_000 } else { 2_000_000_000 } }
++
 +/// The copy of an origin that a script looks at for the first time. It waits for that as `document.cookie` does; what
 +/// comes later is put into the copy then. `None` when nothing came, or nothing is there for this page.
 +priv fn storage_fetch(mut h: Host, origin: str) -> Option<StorageData> {
@@ -764,7 +793,7 @@
 +        if !storage_about(h.backlog[i], origin) { continue }
 +        if move (try h.backlog.remove(i)) is .Ok(e) { return storage_arrives(mut h, e) }
 +    }
-+    let stop = std.num.min(h.deadline, now() + 2_000_000_000)
++    let stop = std.num.min(h.deadline, now() + look_ns(h))
 +    loop {
 +        let .Some(e) = h.io.next_until(stop) else { return .None }
 +        if storage_about(e, origin) { return storage_arrives(mut h, e) }
