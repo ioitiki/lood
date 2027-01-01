@@ -209,7 +209,17 @@
 +}
 --- a/engine/web/host.blood
 +++ b/engine/web/host.blood
-@@ -63,6 +63,8 @@
+@@ -34,6 +34,9 @@
+     pub standalone: bool = false
+     /// The time between two frames of a page: its animation callbacks, animations and observers.
+     pub frame_ns: u64 = FRAME_NS
++    /// Idle callbacks come in periods and timers set by timers wait 4 ms, as in a browser with a window (lood). Off, both
++    /// run as soon as nothing else is due: whoever only wants the finished page gets it sooner.
++    pub paced: bool = false
+     pub pointing: PointingDevice = .Mouse
+     /// Optional replay seed for Math.random only. WebCrypto still needs fresh entropy.
+     pub random_seed: str = ""
+@@ -63,6 +66,8 @@
      /// Off when only the text matters: no image, font or frame is loaded, and with `styles` off no
      /// stylesheet either.
      pub visuals: bool = true
@@ -218,7 +228,7 @@
      pub styles: bool = true
      /// Styles are for the extractors alone (css/reader.blood): no page or caller script runs, and nothing is laid out.
      pub reader: bool = false
-@@ -158,6 +160,8 @@
+@@ -158,6 +163,8 @@
      /// The viewport of a phone: geom_phone.blood.
      pub phone: Option<Phone> = .None
      pub phone_dirty: bool = true
@@ -227,7 +237,7 @@
      pub scripts: Scripts = Scripts {}
      /// The debugger of this document's target needs script source records.
      pub debug_evals: bool = false
-@@ -189,6 +193,8 @@
+@@ -189,6 +196,8 @@
      /// `allow-top-navigation`.
      boxed: bool = false
      no_top: bool = false
@@ -236,7 +246,7 @@
      pub opaque_origin: bool = false
      pub context: u32 = NO_SLOT
      /// Of a popup's blank document: the document that opened it, whose origin it has.
-@@ -226,6 +232,8 @@
+@@ -226,6 +235,8 @@
      scroll_due: Option<base.Point> = .None
      /// A reload restore that was clamped while late content is still settling.
      scroll_pending: Option<base.Point> = .None
@@ -245,7 +255,7 @@
      /// It hears `beforeunload` or `unload` now, and has heard that it goes: win_unload.blood.
      /// `javascript:` addresses it was sent to.
      script_urls: Vec<(str, NavigationSource)> = []
-@@ -329,6 +337,8 @@
+@@ -329,6 +340,8 @@
      pub scroll: base.Point = base.Point { x: 0.0, y: 0.0 }
      /// Counts style passes, and the one whose images were last looked for.
      pub style_pass: u64 = 0
@@ -254,7 +264,7 @@
      /// Continuous document versions already checked by a synchronous
      /// style read without any effective tree change.
      priv inert_start: u64 = 0
-@@ -338,6 +348,12 @@
+@@ -338,6 +351,12 @@
      priv swarms: Map<Kin, Swarm> = Map.new()
      pub selected_range: Option<AbstractRange> = .None
      pub style_images_at: u64 = 0
@@ -267,7 +277,7 @@
      /// Nodes with `content-visibility: auto` that are near what shows. Whether all are, for a picture of the whole page.
      pub sections: Set<u32> = Set.new()
      pub sections_all: bool = false
-@@ -493,6 +509,15 @@
+@@ -493,6 +512,15 @@
      pub css_pictures: bool = false
      pub pictures: paint.Images
      pub paint_cache: paint.Cache
@@ -283,7 +293,7 @@
      pub db: fonts.FontDb
      pub font: FontState
      /// Events that came while something waited for others: handled first.
-@@ -568,6 +593,7 @@
+@@ -568,6 +596,7 @@
      }
      h.at = ix
      h.db.enter_document(ix)
@@ -620,3 +630,52 @@
 +    p.host.cssom.dozing = dozing
      !resized.is_empty()
  }
+--- a/engine/web/page_timers.blood
++++ b/engine/web/page_timers.blood
+@@ -1,7 +1,8 @@
+ /// The JS function and arguments of a timer stay rooted across tasks.
+ namespace web
+ 
+-pub struct Timer { pub cause: Cause = Cause {}, pub ours: bool = false, pub timeout: u64 = std.u64.MAX, pub fn_root: js.Root, pub args: Vec<js.Root>, pub repeat: bool, pub kind: Callback }
++/// `level`: with `paced`, how many timers set each other before this one. An interval counts its own runs too.
++pub struct Timer { pub cause: Cause = Cause {}, pub ours: bool = false, pub level: u32 = 0, pub timeout: u64 = std.u64.MAX, pub fn_root: js.Root, pub args: Vec<js.Root>, pub repeat: bool, pub kind: Callback }
+ priv fn install_loop(mut rt: js.Runtime, doc: js.Value) {
+     let m = rt.add_mod(js.NativeMod { f: loop_call })
+     let g = rt.global()
+@@ -48,6 +49,8 @@
+         f = rt.str(text)
+     }
+     let delay = if kind is .Timer && a.argc > 1 { rt.to_number(rt.arg(a, 1))?.to_u32() } else { 0 }
++    let level = rt.host.scheduler.nest
++    delay = std.num.max(delay, least_delay(level))
+     let args: Vec<js.Root> = []
+     if kind is .Timer && a.argc > 2 {
+         for i in 2..a.argc { args.push(rt.root(rt.arg(a, i))) }
+@@ -56,11 +59,26 @@
+     rt.host.scheduler.next = rt.host.scheduler.next.wrapping_add(1)
+     let handle = rt.host.scheduler.next
+     let repeat = id == 2
+-    rt.host.view.scripts.callbacks.insert(handle, Timer { cause: rt.host.cause, fn_root, args, repeat, kind })
++    rt.host.view.scripts.callbacks.insert(handle, Timer { cause: rt.host.cause, level, fn_root, args, repeat, kind })
+     rt.host.schedule(kind, handle, delay, repeat)
+     js.Value.num(handle.to_f64())
+ }
+ 
++/// The shortest delay in ms of a timer that is `level` deep in others: what the HTML standard has against pages that
++/// call themselves without a rest.
++priv fn least_delay(level: u32) -> u32 { if level >= 5 { 4 } else { 0 } }
++
++/// How deep the timers are that this one sets when it runs now. Its own next run is that deep as well.
++priv fn nest_timer(mut h: Host, handle: u32) -> u32 {
++    let .Some(t) = h.view.scripts.callbacks.get_view(handle) else { return 0 }
++    if t.ours { return 0 }
++    let level = t.level.saturating_add(1)
++    if h.view.scripts.callbacks.index_of_opt(handle) is .Some(i) {
++        h.view.scripts.callbacks.with_value_mut(i, { mut timer => timer.level = level })
++    }
++    level
++}
++
+ /// Call `f` in a task of its own.
+ pub fn run_later(mut rt: js.Runtime, f: js.Value) {
+     let fn_root = rt.root(f)

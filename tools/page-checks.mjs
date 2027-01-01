@@ -33,6 +33,7 @@ const pages = path.join(here, 'checks')
 //           never: what the page must not have said
 // timed     it is about time: it runs by itself when the others are done, a second time if it fails, and pictures
 //           aren't compared on the way
+// rate      a number that the probe prints: with --against it is at least half of the other program's
 // picture   whether --against compares the last picture
 // known     why it is all right for now that what is expected doesn't come: it is told, and doesn't fail
 const checks = [
@@ -182,6 +183,17 @@ const checks = [
       saw: { woff2: 240, ttf: 240, made: 240, check: 'true false', late: 1 },
       colours: { '40,45': '#30a040', '160,45': '#ffffff', '40,105': '#3050c0', '40,165': '#d03030' },
     },
+  },
+  {
+    // Numbers are the page's own: how many times a second something ran, or true when that is as it should be.
+    name: 'timers', page: 'timers.html', picture: false,
+    steps: ['until:messages: ', 'title', 'click:60,40'],
+    expect: { saw: { nested: true, first: true, promised: true, interval: true, message: true },
+      rate: / title "messages: (\d+)"/ },
+  },
+  {
+    name: 'idle', page: 'idle.html', picture: false, steps: [],
+    expect: { saw: { loop: true, frames: true, hundred: true, timeout: true } },
   },
   {
     name: 'network', page: 'network.html', picture: false,
@@ -402,7 +414,8 @@ async function play(check, bin, side) {
   fs.rmSync(path.join(dir, 'tmp'), { recursive: true, force: true })
   fs.writeFileSync(path.join(dir, 'said.txt'), said + faults)
   const picture = shot && fs.existsSync(shot) ? readPng(shot) : null
-  return { dir, picture, wrong: judge(check, { said, faults, overdue, code, picture }) }
+  const rate = Number(check.expect.rate?.exec(said)?.[1] ?? 0)
+  return { dir, picture, rate, wrong: judge(check, { said, faults, overdue, code, picture }) }
 }
 
 function judge(check, { said, faults, overdue, code, picture }) {
@@ -499,6 +512,10 @@ async function run(check) {
   if (differs) {
     word = 'FAILS'
     lines.push(differs, `  ${one.dir}/picture.png`, `  ${two.dir}/picture.png`)
+  }
+  if (two && one.rate < two.rate / 2) {
+    word = 'FAILS'
+    lines.push(`${one.rate} a second, less than half of the other program's ${two.rate}`)
   }
   // The other isn't the one being checked, but whoever compares the two wants to know.
   if (two) for (const w of two.wrong) lines.push(`(the other program: ${w})`)

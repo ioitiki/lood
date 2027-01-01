@@ -1,0 +1,46 @@
+<!doctype html><script src="report.js"></script>
+<h1>Timers that set timers</h1>
+<script>
+// How often `begin` got its callback called in `ms`, and the times of the first calls. `begin` is given the callback
+// and calls it again and again until it answers false.
+const count = (begin, ms) => new Promise((done) => {
+  const from = performance.now(), at = []
+  begin(() => {
+    const now = performance.now()
+    at.push(now)
+    if (now - from < ms) return true
+    done({ rate: at.length / (now - from) * 1000, at: [from, ...at.slice(0, 4)] })
+    return false
+  })
+})
+const again = (set) => (f) => { const step = () => { if (f()) set(step) }; set(step) }
+const message = (f) => {
+  const c = new MessageChannel()
+  c.port1.onmessage = () => { if (f()) c.port2.postMessage(0) }
+  c.port2.postMessage(0)
+}
+const interval = (f) => { const h = setInterval(() => { if (!f()) clearInterval(h) }, 0) }
+// Other programs make a page late, never early: the fastest of several short runs is the one that tells.
+async function best(begin) {
+  const runs = []
+  for (let i = 0; i < 5; i++) {
+    // From a message, or the first timer would be set by the last one of the run before.
+    await new Promise((r) => { const c = new MessageChannel(); c.port1.onmessage = r; c.port2.postMessage(0) })
+    runs.push(await count(begin, 250))
+  }
+  const gaps = runs.map(({ at }) => Math.max(...at.slice(1).map((t, i) => t - at[i])))
+  return { rate: Math.max(...runs.map((r) => r.rate)), gap: Math.min(...gaps) }
+}
+const within = (rate, low, high) => rate >= low && rate <= high || Math.round(rate)
+onload = async () => {
+  const nested = await best(again((f) => setTimeout(f, 0)))
+  saw('nested', within(nested.rate, 180, 260))
+  saw('first', nested.gap < 4 || nested.gap)
+  saw('promised', within((await best(again((f) => new Promise((r) => setTimeout(r)).then(f)))).rate, 180, 260))
+  saw('interval', within((await best(interval)).rate, 180, 260))
+  const messages = (await best(message)).rate
+  // The probe says it for the comparison of two programs.
+  document.title = `messages: ${Math.round(messages)}`
+  document.body.onclick = () => saw('message', messages > 1000 || Math.round(messages))
+}
+</script>

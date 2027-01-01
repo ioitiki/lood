@@ -319,7 +319,28 @@
          if due_scripts(mut p) { changed = true }
 --- a/engine/web/page_tasks.blood
 +++ b/engine/web/page_tasks.blood
-@@ -67,6 +67,9 @@
+@@ -52,12 +52,20 @@
+     // Order among ready tasks only. Zero uses the ordinary deadline.
+     rank: u64 = 0
+     interval: u64
++    /// For an idle callback, the idle period that it was asked for in or after.
++    period: u64 = 0
+ }
+ 
+ pub struct Scheduler {
+     priv alarms: Vec<Alarm> = []
+     priv micro: Vec<(u32, u32)> = []
+     priv next: u32 = 0
++    /// With `paced`, how deep in timers a timer is that is set now: 0 outside of a timer's callback.
++    priv nest: u32 = 0
++    /// With `paced`, the last idle period: its number, when it began and when it ends.
++    priv period: u64 = 0
++    priv idle_from: u64 = 0
++    priv idle_stop: u64 = 0
+     priv epoch: u64 = 0
+     /// CDP's page clock, in the same units as alarm deadlines. Zero follows real time.
+     priv virtual_ns: u64 = 0
+@@ -67,6 +75,9 @@
      priv frames: Map<u32,(u64,u64)> = Map.new()
      /// The tick that the last frame of a document was for: `frame_slot`.
      priv ticks: Map<u32,u64> = Map.new()
@@ -329,6 +350,86 @@
      priv checking: bool = false
      priv turn: u64 = 0
      /// Next refresh deadline for the document currently dispatching a frame.
+@@ -99,6 +110,9 @@
+ 
+ priv const FRAME_NS: u64 = 16_666_667
+ 
++/// The longest idle period, and the time from the beginning of one to the next.
++priv const IDLE_PERIOD_NS: u64 = 50_000_000
++
+ /// When a frame that the current document asks for at `t` is due. Ticks come at the rate of a screen, and each has room
+ /// for one frame. As in Chrome, a page that had none since the last tick gets that one at once, with the tick's time
+ /// stamp: only a page that already draws has to wait for the next, and one that is still being parsed.
+@@ -146,7 +160,7 @@
+         // already due when it was registered must keep its place.
+         t
+     } else { 0 }
+-    h.scheduler.alarms.push(Alarm { doc: h.at, kind, handle, at, rank, interval })
++    h.scheduler.alarms.push(Alarm { doc: h.at, kind, handle, at, rank, interval, period: h.scheduler.period })
+ }
+ 
+ pub fn Host.cancel_callback(mut h: Host, kind: Callback, handle: u32) {
+@@ -339,11 +353,19 @@
+     // of skipping straight to the next virtual deadline.
+     let limit = if frozen || p.host.hurry && until <= t && t < p.host.deadline { t + 1 } else { until }
+     let wake = limit
++    // Callbacks run in an idle period that they were not asked for in. While time is moved by hand there are none.
++    let paced = p.host.o.paced && !frozen && !p.host.hurry
++    let begins = t >= p.host.scheduler.idle_from.saturating_add(IDLE_PERIOD_NS)
++    let lasts = t < p.host.scheduler.idle_stop
++    // When an idle callback that has to wait can run.
++    let later = std.u64.MAX
+     for i in 0..n {
+         let a: view Alarm = p.host.scheduler.alarms[i]
+         if frozen && !p.host.scheduler.stepping && a.kind is .Timer | .Idle | .Animation { continue }
+         if a.kind is .Idle && a.at > t {
+-            if idle == n { idle = i }
++            if paced && !begins && !(lasts && a.period != p.host.scheduler.period) {
++                later = std.num.min(later, std.num.min(a.at, p.host.scheduler.idle_from + IDLE_PERIOD_NS))
++            } else if idle == n { idle = i }
+         } else if a.at < limit && (pick == n || ready_before(a, p.host.scheduler.alarms[pick], t)) {
+             pick = i
+             wake = a.at
+@@ -351,12 +373,17 @@
+     }
+     if wake > t {
+         // The caller sleeps against a real deadline. Frozen time cannot wake it.
+-        if idle == n { return if frozen { until } else { wake } }
++        if idle == n { return if frozen { until } else { std.num.min(wake, later) } }
+         if p.host.io.next(0) is .Some(ev) {
+             p.host.on_event(move ev)
+             return 0
+         }
+         pick = idle
++        if paced && begins {
++            p.host.scheduler.period += 1
++            p.host.scheduler.idle_from = t
++            p.host.scheduler.idle_stop = t + IDLE_PERIOD_NS
++        }
+     }
+     if pick >= n { return wake }
+     let a = p.host.scheduler.alarms.remove(pick) catch { NotFound {} => return wake }
+@@ -401,7 +428,9 @@
+         p.host.enter(back)
+         return 0
+     }
++    let nest = if kind is .Timer && p.host.o.paced { nest_timer(mut p.host, handle) } else { 0 }
+     if a.interval > 0 {
++        a.interval = std.num.max(a.interval, least_delay(nest).to_u64() * 1_000_000)
+         a.at = t + a.interval
+         a.rank = 0
+         p.host.scheduler.alarms.push(move a)
+@@ -424,7 +453,10 @@
+         p.host.enter(back)
+         return 0
+     }
++    let outer = p.host.scheduler.nest
++    p.host.scheduler.nest = nest
+     let _ = dispatch(mut p, .Callback { kind, handle, stamp_ms })
++    p.host.scheduler.nest = outer
+     p.host.enter(back)
+     0
+ }
 --- a/netio/exchange.blood
 +++ b/netio/exchange.blood
 @@ -156,7 +156,7 @@

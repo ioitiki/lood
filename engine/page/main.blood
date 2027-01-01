@@ -85,7 +85,7 @@ fn run(o: Options, settings: net.Config, zone: str, trace: bool, check: bool, fd
         let b = match move (try boot.recv()) { .Ok(b) => b, .Err(_) => net.Boot.disabled(0.0, [0u8; 32]) }
         let p = web.Page.open(net.Handle.make(move tx, move events, move b), web.PageOptions {
             width: o.w, height: o.h, scale: o.scale, dark: o.dark, scripts: true, visuals: true, styles: true
-            native_depth: 640, memory_limit: 6_442_450_944, webgl: o.webgl
+            native_depth: 640, memory_limit: 6_442_450_944, webgl: o.webgl, paced: true
         })
         p.host.tools.connect(out.sink(), .None)
         p.host.tools.desk = true

@@ -1,0 +1,53 @@
+<!doctype html><script src="report.js"></script>
+<h1>Idle callbacks</h1>
+<script>
+const wait = (ms) => new Promise((r) => setTimeout(r, ms))
+// An idle loop, and how often it ran in a second. `beside` runs at the same time.
+async function loop(ms, beside) {
+  let n = 0, on = true
+  const f = () => { if (on) { n++; requestIdleCallback(f) } }
+  const from = performance.now()
+  requestIdleCallback(f)
+  await Promise.all([wait(ms), beside])
+  on = false
+  return n / (performance.now() - from) * 1000
+}
+async function frames(ms) {
+  let n = 0
+  const from = performance.now()
+  while (performance.now() - from < ms) { await new Promise(requestAnimationFrame); n++ }
+  return n / (performance.now() - from) * 1000
+}
+const work = (ms) => { const until = performance.now() + ms; while (performance.now() < until); }
+onload = async () => {
+  await wait(200)
+  const alone = await loop(1000)
+  saw('loop', alone >= 10 && alone <= 25 || Math.round(alone))
+
+  // Other programs take frames away, never give any: the best of three runs is the one that tells.
+  let most = 0
+  for (let i = 0; i < 3 && most < 50; i++) {
+    const run = frames(700)
+    await loop(700, run)
+    most = Math.max(most, await run)
+  }
+  saw('frames', most >= 50 || Math.round(most))
+
+  const ran = [], from = performance.now()
+  await new Promise((done) => {
+    for (let i = 0; i < 100; i++) requestIdleCallback(() => { if (ran.push(i) === 100) done() })
+  })
+  const took = performance.now() - from
+  saw('hundred', ran.every((x, i) => x === i) && took < 300 || `${Math.round(took)} ms: ${ran}`)
+
+  // This interval is due again whenever it ends, so there is no idle time at all.
+  const busy = setInterval(() => work(8), 1)
+  await wait(50)
+  const asked = performance.now()
+  const late = await new Promise((r) => {
+    requestIdleCallback((d) => r([d.didTimeout, performance.now() - asked]), { timeout: 100 })
+  })
+  clearInterval(busy)
+  saw('timeout', late[0] && late[1] >= 99 && late[1] <= 400 || late)
+}
+</script>
