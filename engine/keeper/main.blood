@@ -134,8 +134,8 @@ fn run(o: Options, sure: bool, files: u64, ear: std.os.Fd) -> bool
     let sink = events.sink()
     let boot = std.sync.Channel.unbounded<net.Boot>()
     let syncs = std.sync.Channel.unbounded<str>()
-    let sites = std.sync.Channel.unbounded<str>()
-    let gone = std.sync.Channel.unbounded<str>()
+    let looks = std.sync.Channel.unbounded<Look>()
+    let over = std.sync.Channel.unbounded<bool>()
     let fine = match move (try net.io_open(config, sink, boot)) {
         .Err(e) => {
             std.sys.Stdio.eprintln("lood-net: $e")
@@ -171,12 +171,12 @@ fn run(o: Options, sure: bool, files: u64, ear: std.os.Fd) -> bool
             }
             let served = scope {
                 let t = fork { sync_files(syncs) }
-                let u = fork { forget_files(o.cache, sites, gone, waker) }
-                let served = k.serve(mut io, events, ear, signals, syncs, sites, gone)
+                let u = fork { look_through(o.cache, looks, over, waker) }
+                let served = k.serve(mut io, events, ear, signals, syncs, looks, over)
                 // Writing may take a while from here on. Who comes now must not find us, but wait for the next one.
                 std.os.unlink_bytes_quiet(std.bytes.of_str(o.socket))
                 std.sync.Channel.close(syncs)
-                std.sync.Channel.close(sites)
+                std.sync.Channel.close(looks)
                 std.tasks.Task.join_ok(move t)
                 std.tasks.Task.join_ok(move u)
                 served
@@ -195,8 +195,8 @@ fn run(o: Options, sure: bool, files: u64, ear: std.os.Fd) -> bool
         }
     }
     syncs.release()
-    sites.release()
-    gone.release()
+    looks.release()
+    over.release()
     std.sync.Channel.close_drain(move boot, { move b => b.release() })
     sink.release()
     events.release()

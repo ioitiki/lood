@@ -1,0 +1,48 @@
+/// The files of the cache are looked into on a thread of its own when something of a site is to go: there may be many
+/// thousands, and a slow disk would hold up every page. One look is enough for all who have asked before it begins.
+/// Somebody waits for what a window has asked for. What sites want gone, and one page can ask hundreds of them, makes
+/// way for that and holds nobody up.
+namespace keeper
+
+/// Whose answers are to go, and who waits for that: a window, the number it gave, and whether the rest went well.
+/// Nobody when the site itself has asked.
+struct Sweep { site: str, serial: u64 = 0, id: u64 = 0, ok: bool = true }
+
+/// Those a look is under way for, and those that came too late for it.
+struct Sweeps { now: Vec<Sweep> = [], then: Vec<Sweep> = [] }
+
+/// One look at all files. One that isn't urgent makes way for one that is.
+struct Look { sites: Vec<str>, urgent: bool }
+
+/// Begin the next look, unless one is under way.
+fn Sweeps.begin(mut s: Sweeps, looks: std.sync.Channel<Look>, urgent: bool) {
+    if !s.now.is_empty() || s.then.is_empty() { return }
+    s.now = std.mem.take(mut s.then)
+    let _ = looks.try_send(Look { sites: s.now.map({ x => x.site.clone() }), urgent })
+}
+
+fn Sweeps.is_quiet(s: Sweeps) -> bool { s.now.is_empty() && s.then.is_empty() }
+
+/// The thread. Of each look it says that it is over, and whether it was an urgent one. There is never more than one of
+/// either sort on its way.
+fn look_through(dir: str, looks: std.sync.Channel<Look>, over: std.sync.Channel<bool>, waker: Option<std.sys.Waker>)
+    needs { std.sys.Fs } {
+    while move (try looks.recv()) is .Ok(l) { look(dir, l, looks, over, waker) }
+}
+
+priv fn look(dir: str, l: Look, looks: std.sync.Channel<Look>, over: std.sync.Channel<bool>,
+    waker: Option<std.sys.Waker>) needs { std.sys.Fs } {
+    for at in 0..net.CACHE_FOLDERS {
+        if !l.urgent {
+            match move looks.try_recv() {
+                .Ok(first) => look(dir, first, looks, over, waker)
+                // This program is ending, and the next one can't begin before it has.
+                .Err(.Closed) => return
+                .Err(.Empty) => {}
+            }
+        }
+        net.forget_folder(dir, at, l.sites)
+    }
+    let _ = over.try_send(l.urgent)
+    if waker is .Some(w) { w.wake() }
+}

@@ -772,7 +772,7 @@
  /// Something went wrong with a connection: its jobs are retried where that is safe, or failed.
 --- a/netio/disk_cache.blood
 +++ b/netio/disk_cache.blood
-@@ -0,0 +1,260 @@
+@@ -0,0 +1,268 @@
 +/// The part of the HTTP cache that outlives the program: one file for each address, readable only by its owner. Its time
 +/// is when it was last of use, to the day. The files lie in 256 folders, by the first two digits of their names, so that
 +/// reading one folder never takes long.
@@ -973,7 +973,7 @@
 +    false
 +}
 +
-+priv fn file_of_site(path: str, site: str) -> bool needs { std.sys.Fs } {
++priv fn file_of_sites(path: str, sites: Vec<str>) -> bool needs { std.sys.Fs } {
 +    let .Ok(fd) = move (try std.sys.Fs.open(path, .Read)) else { return false }
 +    let raw = std.bytes.Bytes.new()
 +    let end: u64 = 0
@@ -985,9 +985,9 @@
 +    }
 +    std.sys.Fs.close_quiet(move fd)
 +    let head = std.bytes.to_str(raw.view_range(0, end)) ?? ""
-+    // Few have anything to do with the site, and its name would be in there.
-+    if !head.contains(site) { return false }
-+    if (try std.json.decode<Metadata>(head)) is .Ok(meta) { of_site(meta, site) } else { true }
++    // Few have anything to do with the sites, and a name would be in there.
++    if !sites.any({ s => head.contains(s) }) { return false }
++    if (try std.json.decode<Metadata>(head)) is .Ok(meta) { sites.any({ s => of_site(meta, s) }) } else { true }
 +}
 +
 +/// Forgets what a site has sent and what its pages have asked for, in memory and on disk. `site` is a registrable domain, or
@@ -995,7 +995,7 @@
 +/// calls `forget_files` on another thread, and ends it when that is done.
 +pub fn Cache.forget(mut cache: Cache, site: str) needs { std.sys.Fs } {
 +    cache.begin_forget(site)
-+    forget_files(cache.dir, site)
++    forget_files(cache.dir, [net.own(site)])
 +    cache.end_forget(site)
 +}
 +
@@ -1015,23 +1015,31 @@
 +
 +pub fn Cache.is_leaving(cache: Cache, meta: Metadata) -> bool { cache.leaving.any({ s => s == "" || of_site(meta, s) }) }
 +
-+pub fn forget_files(dir: str, site: str) needs { std.sys.Fs } {
-+    if dir.is_empty() { return }
-+    // First what lies in the folder itself. It may be moved into one of the others meanwhile, and these come after it,
-+    // whether they were there before or not.
-+    for e in std.sys.Fs.list(dir) ?? [] { forget_file(std.path.join(dir, e.name), e.name, site) }
-+    let digits = "0123456789abcdef"
-+    for a in 0..16u64 {
-+        for b in 0..16u64 {
-+            let folder = std.path.join(dir, "${digits[a..a + 1]}${digits[b..b + 1]}")
-+            for f in std.sys.Fs.list(folder) ?? [] { forget_file(std.path.join(folder, f.name), f.name, site) }
-+        }
-+    }
++/// The folder itself, and the 256 in it.
++pub const CACHE_FOLDERS: u64 = 257
++
++/// Removes the files that have to do with one of the sites.
++pub fn forget_files(dir: str, sites: Vec<str>) needs { std.sys.Fs } {
++    for at in 0..CACHE_FOLDERS { forget_folder(dir, at, sites) }
 +}
 +
-+priv fn forget_file(path: str, name: str, site: str) needs { std.sys.Fs } {
-+    if !is_answer(name) && !is_leftover(name) { return }
-+    if site == "" || file_of_site(path, site) { let _ = try std.sys.Fs.remove(path) }
++/// The same in one of the folders, for who has other things to do in between. First comes the folder itself: what lies
++/// in there may be moved into one of the others meanwhile, and they come after it, whether they were there before or
++/// not.
++pub fn forget_folder(dir: str, at: u64, sites: Vec<str>) needs { std.sys.Fs } {
++    if dir.is_empty() { return }
++    let folder = net.own(dir)
++    if at > 0 {
++        let digits = "0123456789abcdef"
++        let (a, b) = ((at - 1) / 16, (at - 1) % 16)
++        folder = std.path.join(dir, "${digits[a..a + 1]}${digits[b..b + 1]}")
++    }
++    let all = sites.contains("")
++    for e in std.sys.Fs.list(folder) ?? [] {
++        if !is_answer(e.name) && !is_leftover(e.name) { continue }
++        let path = std.path.join(folder, e.name)
++        if all || file_of_sites(path, sites) { let _ = try std.sys.Fs.remove(path) }
++    }
 +}
 --- a/netio/exchange.blood
 +++ b/netio/exchange.blood
@@ -2498,7 +2506,7 @@
 +        defer last.close()
 +        assert kept(mut last, events, own)? == "body"
 +        last.cache.begin_forget("a.test")
-+        forget_files(dir.path(), "a.test")
++        forget_files(dir.path(), ["a.test"])
 +        last.cache.end_forget("a.test")
 +        assert kept(mut last, events, own)? == "" && kept(mut last, events, other)? == "body"
 +    }
