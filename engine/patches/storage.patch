@@ -1,6 +1,6 @@
 --- a/engine/web/lood_storage_tests.blood
 +++ b/engine/web/lood_storage_tests.blood
-@@ -0,0 +1,508 @@
+@@ -0,0 +1,534 @@
 +/// `localStorage` that somebody outside keeps. Here that is the test itself: it reads what the page says, and answers.
 +namespace web
 +
@@ -363,6 +363,32 @@
 +    }
 +}
 +
++test "shared storage: a change is heard in documents of that store only, however much their names are alike" {
++    provide { std.sys.Host } {
++        let one = "<iframe srcdoc='<body onstorage=1>in'></iframe>"
++        let s = shared(false, "<body onstorage=1>$one$one$one$one")?
++        assert s.p.host.documents() == 5
++        // Each has the beginning of another one's name, and a store of its own.
++        let all = ["https://a.test.evil", "https://a.test:8443", "https://a.tes", HERE]
++        for i in 0u32..4 { s.p.host.parked[i + 1].doc.url = "${all[i]}/in" }
++        let names: Vec<str> = []
++        for i in 0u32..5 { names.push(storage_key(s.p.host, i)) }
++        assert names == [HERE, "https://a.test.evil^https://a.test", "https://a.test:8443", "https://a.tes^https://a.test", HERE]
++        for name in names {
++            let at = s.p.host.platform.areas.len().to_u32()
++            s.p.host.platform.areas.push(StorageArea { origin: name.clone(), session: false, data: StorageData {} })
++            queue_storage_events(mut s.p.host, at, .Some("k"), .None, .Some("1"), HERE, NO_SLOT)
++            for i in 0u32..5 {
++                s.p.host.enter(i)
++                let heard = std.mem.take(mut s.p.host.platform.realm.changes)
++                assert heard.len() == (if names[i] == name { 1 } else { 0 })
++            }
++            s.p.host.enter(0)
++        }
++        s.close()
++    }
++}
++
 +test "shared storage: who only listens has it asked for, and hears" {
 +    provide { std.sys.Host } {
 +        let set = "document.body.setAttribute('onstorage','hear(event)')"
@@ -603,16 +629,19 @@
      }
      if !h.o.scripts || h.documents() <= 1 { return }
      let sender = h.at
-@@ -33,7 +33,7 @@
+@@ -33,7 +33,10 @@
          // an onstorage attribute even when it has no realm yet.
          if h.view.scripts.realm == NO_SLOT && h.doc.atoms.find("onstorage").is_none() || h.platform.realm.worker_cls != 0 { continue }
          if h.platform.realm.changes.len() >= 1024 || h.platform.realm.change_bytes + bytes > 16777216 { continue }
 -        if frame_origin(h,h.at) != h.platform.areas[area].origin { continue }
++        // The name of a store begins with an origin, and in a page with many frames most are of others. Working out the
++        // whole name takes longer, and it is needed only then: another origin may begin with the same letters.
++        if !h.platform.areas[area].origin.starts_with(frame_origin(h,h.at)) { continue }
 +        if storage_key(h,h.at) != h.platform.areas[area].origin { continue }
          let init = StorageEventInit { url: url.clone(), key: key.clone(), old_value: old.clone(), new_value: value.clone() }
          h.platform.realm.changes.push(StorageChange { area, init: move init, bytes })
          h.platform.realm.change_bytes += bytes
-@@ -47,7 +47,7 @@
+@@ -47,7 +50,7 @@
      let c = rt.host.platform.realm.changes.remove(0) catch { NotFound {} => return }
      rt.host.platform.realm.change_bytes -= c.bytes
      if !rt.host.o.scripts || rt.host.platform.realm.worker_cls != 0 { return }
