@@ -175,14 +175,26 @@ their addresses. When there is none for 5 s they come back all the same, the win
 and starts anew when it comes back there. What pages of the site have under way ends, wherever it goes, but not a page
 that one of them has opened in a tab of its own elsewhere.
 
+They don't start all at once. Many sites give whoever comes without a cookie a session of its own and put its number
+into the form for signing in. Of several pages that come together only the last one's session is kept, and on the
+others nobody could sign in. So the page on show starts first, and the others of that site when it has drawn something,
+has loaded or has failed, or after 3 s.
+
 Without the program nothing can be forgotten either. When DIR still has cookies, or anything in `storage/`, the window
 says that signing out didn't work, and why: once the program is back, so are the sign-ins.
 
 Signing out is for all windows. When `lood-net` has done a `forget` it tells every other window by a frame of kind 66.
-Each of them ends its pages of that site, as if someone had signed out there, says so, and sends a `forget` of its own
-with `"again":true`, since its pages may have put something back in between. `lood-net` does that one like any other but
+Each of them ends its pages of that site, as if someone had signed out there, and sends a `forget` of its own with
+`"again":true`, since its pages may have put something back in between. `lood-net` does that one like any other but
 tells nobody, or two windows would go on answering each other. Without `again` it is false, and a window that doesn't
 know kind 66 passes over it. One whose line is broken at that moment doesn't hear of it, and its pages go on.
+
+No window starts pages before all have ended theirs. Sooner the first ones could come back signed in by a page of
+another window that was still there, or lose to that one's `forget` the session they had just got. So `lood-net` does
+each `forget` at once, but keeps the answers: the first window has its answer when all the others have sent theirs, or
+after 2 s if one of them hangs. The others follow when a page has come in the meantime, be it that it failed, and no
+page waits for its document any more, or after another 2 s. So all of them get the session of the first. What a window
+that hung sends after that is done all the same, and takes what the first has got since.
 
 Frames of a site in tabs of other sites go on after "Sign out of SITE". They could only end with the tab they are in,
 and what someone is doing there would be lost, on a site nobody has signed out of. What `lood-net` had for them is gone
@@ -210,7 +222,7 @@ A page adds its tickets, in `documents` and `frames`.
 | 1 to 7 | page to `lood-net` | requests, `document.cookie`, uploads and WebSockets, named in `engine/link/frames.blood` |
 | 16 to 25 | back | what came of them, in pieces |
 | 64 | window to `lood-net` | `{"op":"forget","site":"example.com","again":false}`: cookies, storage and cache of that site go, and what others stored in its pages; with an empty `site` those of all and the list of sites that want `https`. `again`: because of a 66 |
-| 65 | back | `{"ok":true}` with the same `request`, once that is on disk, or `{"ok":false}` |
+| 65 | back | `{"ok":true}` with the same `request`, once that is on disk and it is this window's turn, or `{"ok":false}` |
 | 66 | to the other windows | `{"site":"example.com"}` with `request` 0: a window has signed out of that site, or of all when it is empty |
 | 70 | page to `lood-net` | `localStorage`: a page asks for what an origin has, or tells what a script has written, see `engine/link/copies.blood` |
 | 71 | back | all that the origin has, what other pages have written, that what this one wrote is kept, or that there is nothing for this page. That last one isn't for good: the page's next document may ask again |
