@@ -9,7 +9,8 @@
 # `window` leaves the page program and lood-net that are there. LOOD_AT is another folder in the home directory of the
 # Mac than `lood`, to try something without touching the app that is in use. Both have the same tabs and sign-ins, and
 # both use the lood-net of the one that was opened first: close that one and wait ten seconds before you open the other.
-# They have nothing to do with each other if LOOD_SESSION names another file when the one on trial is started.
+# To keep them apart, start the one on trial with LOOD_SESSION naming a file in another folder. Another file in the same
+# folder isn't enough: sign-ins are in profiles/ beside the file, and go with the folder.
 # The app is signed for that Mac alone; sign.sh, which comes to lie beside it, does it properly.
 set -euo pipefail
 cd "$(dirname "$0")/../.."; root=$PWD; mac=$1; what=${2:-all}; at=${LOOD_AT:-lood}

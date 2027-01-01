@@ -219,7 +219,7 @@ all. It needs the page program too, and takes about 15 seconds.
 | `LOOD_PAGE` | the page program, if it isn't beside `lood` |
 | `LOOD_NET` | the same for `lood-net` |
 | `LOOD_ASSETS` | the font folder |
-| `LOOD_SESSION` | the file tabs and history are kept in, with the sign-ins beside it; empty keeps none of them, but pages still go into the cache |
+| `LOOD_SESSION` | the file tabs and history are kept in. Sign-ins are in the folder `profiles/` beside it, so to have others, name a file in another folder. Empty keeps none of them, but pages still go into the cache |
 | `LOOD_FONTS` | extra font folders for pages, separated by `:` |
 
 Tabs, pins, spaces and the last 500 pages you opened are in `~/.local/state/lood/session.json`, on a Mac in
