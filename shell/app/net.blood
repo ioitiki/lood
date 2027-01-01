@@ -8,9 +8,10 @@ priv const NET_FIRST: u64 = NET_SECOND / 10
 priv const NET_LAST: u64 = 5 * NET_SECOND
 /// It ends with this when another one has the same profile.
 priv const NET_TAKEN: i32 = 3
-/// So many falls in so long, and nobody is told any more that it's about to come back.
+/// So many falls in so long, or nobody there for so long, and it is not about to come back.
 priv const NET_FALLS: u64 = 5
 priv const NET_SPAN: u64 = 60 * NET_SECOND
+const NET_ALONE: u64 = 15 * NET_SECOND
 /// How long a wish to forget waits for an answer.
 priv const NET_PATIENCE: u64 = 5 * NET_SECOND
 priv const NET_HEAD: u64 = 13
@@ -28,13 +29,11 @@ priv struct Wish { n: u64, site: str, due: u64, told: bool = false }
 
 pub struct Net {
     plan: NetPlan
-    /// There is a line to it, and since when.
+    /// There is a line to it or there is none, and since when.
     up: bool = false
     since: u64 = 0
     /// The one that was started here, while it runs.
     pid: u32 = 0
-    /// Another one has the profile, and only has to be found.
-    taken: bool = false
     /// When to try next, and how long to wait after that.
     due: u64 = 0
     wait: u64 = NET_FIRST
@@ -48,7 +47,7 @@ pub struct Net {
     next: u64 = 1
 }
 
-fn Net.new(plan: NetPlan) -> Net { Net { plan: plan.clone() } }
+fn Net.new(plan: NetPlan, now: u64) -> Net { Net { plan: plan.clone(), since: now } }
 
 /// Where the sign-ins are kept, beside the session; nowhere when there is none.
 fn profile_dir(session: str) -> str needs { std.sys.FsSys } {
@@ -100,8 +99,19 @@ fn Net.next_wait(mut n: Net) -> u64 {
 fn Net.fell(mut n: Net, now: u64) -> bool {
     n.falls.push(now)
     n.falls.retain { at => now - at < NET_SPAN }
-    let news = !n.hopeless && n.falls.len() >= NET_FALLS
-    n.hopeless = n.hopeless || news
+    let many = n.falls.len() >= NET_FALLS
+    n.despairs(many)
+}
+
+/// Nobody answered, this time either. As above.
+fn Net.missed(mut n: Net, now: u64) -> bool {
+    let long = now - n.since >= NET_ALONE
+    n.despairs(long)
+}
+
+priv fn Net.despairs(mut n: Net, over: bool) -> bool {
+    let news = over && !n.hopeless
+    n.hopeless = n.hopeless || over
     news
 }
 
@@ -161,13 +171,15 @@ priv fn net_reap(mut h: Hub, now: u64) needs { std.sys.ProcSys } {
     let got = std.sys.ProcSys.wait(h.net.pid.to_i32(), mut status, 1) catch { _ => -1 }
     if got == 0 { return }
     h.net.pid = 0
-    h.net.taken = status.value & 0x7f == 0 && (status.value >> 8) & 0xff == NET_TAKEN
+    // That isn't a fall: another one has the profile, and only has to be found.
+    if status.value & 0x7f == 0 && (status.value >> 8) & 0xff == NET_TAKEN { return }
     net_fell(mut h, now)
 }
 
 priv fn net_fell(mut h: Hub, now: u64) { if h.net.fell(now) { h.news.push(.Keeps { on: false }) } }
 
-/// Whoever answers at the socket is the right one. Only when nobody does, and nobody is on the way, one is started.
+/// Whoever answers at the socket is the right one. Only when nobody does, and none is on the way, one is started. It
+/// ends at once should there be another that isn't listening yet, or not any more.
 priv fn net_try(mut h: Hub, mut line: Vec<std.os.Fd>, mut poller: std.sys.Poller, now: u64) needs { std.os.Libc, std.sys.Poll, std.sys.Process } {
     match try std.os.unix_connect_nonblocking(h.net.plan.path) {
         .Ok(fd) => {
@@ -183,7 +195,10 @@ priv fn net_try(mut h: Hub, mut line: Vec<std.os.Fd>, mut poller: std.sys.Poller
                 return
             }
         }
-        .Err(_) => if h.net.pid != 0 {} else if h.net.taken { h.net.taken = false } else { net_start(mut h, now) }
+        .Err(_) => {
+            if h.net.missed(now) { h.news.push(.Keeps { on: false }) }
+            if h.net.pid == 0 { net_start(mut h, now) }
+        }
     }
     h.net.due = now + h.net.next_wait()
 }
@@ -273,6 +288,7 @@ priv fn net_lose(mut h: Hub, mut line: Vec<std.os.Fd>, mut poller: std.sys.Polle
     h.net.outbox = []
     // One that had held for a while is soon back. One that falls each time it is up is not to be hurried.
     if now - h.net.since > NET_LAST { h.net.wait = NET_FIRST }
+    h.net.since = now
     // Of one that was started here the end will be heard.
     if h.net.pid == 0 { net_fell(mut h, now) }
     h.net.due = now + h.net.next_wait()

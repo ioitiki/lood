@@ -89,7 +89,7 @@ fn hub_run(post: Shared<Mutex<Vec<Post>>>, bells: std.sync.Sink<std.sys.Waker>, 
     let poller = std.sys.Poll.open() catch { _ => return }
     let bell = poller.waker(std.sys.Token { raw: BELL }) catch { _ => return }
     match move bells.send(move bell) { .Ok(_) => {}, .Err(.Full(w) | .Closed(w)) => { std.sys.Waker.release(move w); return } }
-    let h = Hub { dir: dir.clone(), program: program.clone(), net: Net.new(net) }
+    let h = Hub { dir: dir.clone(), program: program.clone(), net: Net.new(net, std.perf.now_ns()) }
     let fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
     // To `lood-net`, or none.
     let line: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()

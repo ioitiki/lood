@@ -2863,7 +2863,7 @@ test "every window finds the same socket for a profile" {
 }
 
 test "lood-net is tried again later each time, and given up after five falls in a minute" {
-    let n = Net.new(NetPlan { program: "lood-net", path: "/x" })
+    let n = Net.new(NetPlan { program: "lood-net", path: "/x" }, 0)
     let waits: Vec<u64> = []
     for _i in 0..8u64 { waits.push(n.next_wait() / 1_000_000) }
     assert waits == [100, 200, 400, 800, 1600, 3200, 5000, 5000]
@@ -2877,4 +2877,15 @@ test "lood-net is tried again later each time, and given up after five falls in 
     assert n.fell(late) && n.hopeless
     // It is news only once.
     assert !n.fell(late + NET_SECOND)
+    assert !n.serves() && !n.missed(late + 100 * NET_SECOND)
+}
+
+test "nor is a lood-net waited for that never falls and never answers" {
+    let n = Net.new(NetPlan { program: "lood-net", path: "/x" }, 7 * NET_SECOND)
+    assert !n.missed(7 * NET_SECOND) && !n.missed(6 * NET_SECOND + NET_ALONE) && n.serves()
+    assert n.missed(7 * NET_SECOND + NET_ALONE) && !n.serves()
+    assert !n.missed(9 * NET_SECOND + NET_ALONE)
+    // Pages are told of it again once it is there.
+    n.up = true
+    assert n.serves() && !Net.new(NetPlan {}, 0).serves()
 }
