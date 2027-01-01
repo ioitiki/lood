@@ -392,16 +392,34 @@ fn referrer_of(req: net.Request, head: net.Head) -> str {
     if head.navigation_referrer is .Some(v) { v.clone() } else { net.inspector_referer(req) }
 }
 
+/// An address as a server hears it, without the name and password that may be in it.
+fn without_login(url: str) -> str {
+    let u = std.url.parse(url) ?? return base.own(url)
+    if u.userinfo.is_empty() { return base.own(url) }
+    "${u.scheme}://${u.text[u.scheme.len() + 4 + u.userinfo.len()..]}"
+}
+
+/// The address a redirect leads to, with the name and password from the one before when it is the same server: it has
+/// just had them, and will want them again. That a host wants https is no answer of a server, we know it ourselves, and
+/// then https is the same server too. Nobody else gets them.
+fn with_login(to: std.url.Url, before: str, head: net.Head) -> str {
+    let from = std.url.parse(before) ?? return to.text.clone()
+    let ours = head.protocol == "cache" && web.header(head, "non-authoritative-reason") == "HSTS"
+    let same = to.origin() == from.origin() || ours && from.scheme == "http" && to.text == net.secure_address(from, "https")
+    if from.userinfo.is_empty() || !same { return to.text.clone() }
+    "${to.scheme}://${from.userinfo}@${to.text[to.scheme.len() + 3..]}"
+}
+
 /// The answer to the navigation: show it, follow it, or stay.
 fn arrived(mut t: Tab, mut p: web.Page, head: net.Head) {
     let .Some(nav) = t.nav.clone() else { return }
     let place = web.header(head, "location")
     if is_redirect(head.status) && place != "" {
         p.host.io.send(.Cancel(net.ReqId { raw: nav.raw }))
-        let .Ok(u) = (try std.url.resolve(nav.req.url, place)) else { t.nav_failed(nav, "This page sent us to an address that makes no sense."); return }
+        let .Ok(u) = (try std.url.resolve(without_login(nav.req.url), place)) else { t.nav_failed(nav, "This page sent us to an address that makes no sense."); return }
         if nav.hops >= MAX_HOPS { t.nav_failed(nav, "This page keeps sending us in circles."); return }
         if !(u.scheme is "http" | "https") || !u.userinfo.is_empty() { t.nav_failed(nav, "This page sent us to an address that isn't safe to open."); return }
-        let to = u.text.clone()
+        let to = with_login(u, nav.req.url, head)
         if nav.req.url.contains("#") && !to.contains("#") { to.push(nav.req.url[nav.req.url.find("#") ?? 0..]) }
         let req = net.Request { url: move to, dest: .Document, mode: .Navigate, stream: true, referrer: nav.req.referrer.clone(), redirect: .Manual }
         carry(mut req, nav.req, head.status)

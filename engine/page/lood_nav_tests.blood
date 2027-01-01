@@ -49,3 +49,31 @@ test "an address belongs to the part of its name that someone registered" {
     assert belongs("http://127.0.0.1:8080/x") == "127.0.0.1"
     for url in ["about:blank", "file:///a.b", "data:text/html,a.b", "https:///", ""] { assert belongs(url) == "" }
 }
+
+fn answer_by(protocol: str, why: str) -> net.Head {
+    let headers: Vec<net.Header> = []
+    if why != "" { headers.push(net.Header { name: "non-authoritative-reason", value: base.own(why) }) }
+    net.Head { status: 307, status_text: "", url: "", redirected: false, headers: move headers
+        protocol: base.own(protocol) }
+}
+
+test "a name and password stay with their server, also on the way to https" {
+    let own = answer_by("cache", "HSTS")
+    for (before, place, after) in [
+        ("http://me:pw@a.test/x?q#f", "https://a.test/x?q", "https://me:pw@a.test/x?q")
+        ("http://me@a.test:80/", "https://a.test/", "https://me@a.test/")
+        ("http://me:p%40w@a.test:8080/", "https://a.test:8080/", "https://me:p%40w@a.test:8080/")
+        ("http://a.test/", "https://a.test/", "https://a.test/")
+        ("http://me:pw@a.test/", "https://b.test/", "https://b.test/")
+        ("http://me:pw@a.test/", "https://a.test:8443/", "https://a.test:8443/")
+        ("https://me:pw@a.test/", "http://a.test/", "http://a.test/")
+    ] { assert with_login(std.url.parse(place)?, before, own) == after }
+    // Whoever only says that it is so is a server and not us. Within itself it may send us where it likes.
+    for head in [answer_by("h2", "HSTS"), answer_by("cache", "")] {
+        assert with_login(std.url.parse("https://a.test/")?, "http://me:pw@a.test/", head) == "https://a.test/"
+        assert with_login(std.url.parse("https://a.test/y")?, "https://:pw@a.test/x", head) == "https://:pw@a.test/y"
+        assert with_login(std.url.parse("https://a.test:8443/")?, "https://me@a.test/", head) == "https://a.test:8443/"
+    }
+    assert without_login("https://me:p%40w@a.test/x?q#f") == "https://a.test/x?q#f"
+    assert without_login("https://a.test/@x") == "https://a.test/@x" && without_login("about:blank") == "about:blank"
+}
