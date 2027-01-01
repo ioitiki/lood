@@ -1,6 +1,6 @@
 --- a/engine/web/lood_storage_tests.blood
 +++ b/engine/web/lood_storage_tests.blood
-@@ -0,0 +1,290 @@
+@@ -0,0 +1,292 @@
 +/// `localStorage` that somebody outside keeps. Here that is the test itself: it reads what the page says, and answers.
 +namespace web
 +
@@ -27,6 +27,8 @@
 +    let s = Shared { p: move p, asked: move asked, says: move says, poller: move poller }
 +    s.p.host.tools.on = true
 +    s.p.host.tools.storage_shared = true
++    // Nobody here has the list of fonts that a frame would wait for.
++    s.p.host.font.phase = .Ready
 +    let _ = s.p.set_content(if frame { "<iframe srcdoc='<p>in'></iframe>" } else { "<p>page" }, "$HERE/p")
 +    s.p.wait(.Load, 5000) catch { LoadError { .. } => {} }
 +    s.p.host.deadline = deadline_in(60_000)
