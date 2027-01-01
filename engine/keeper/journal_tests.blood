@@ -1,0 +1,221 @@
+namespace keeper
+
+/// Run `body` with a new folder, and remove that after.
+fn with_folder(body: |str| -> ()) needs { std.os.Libc, std.sys.Fs } {
+    let dir = "/tmp/lood-net-tests-${std.perf.now_ns()}"
+    let _ = try std.os.mkdir(dir, 0o700)
+    body(dir)
+    for e in std.os.list_dir(dir) ?? [] { std.os.unlink_bytes_quiet(std.bytes.of_str("$dir/${e.name}")) }
+    let _ = try std.os.rmdir(dir)
+}
+
+fn whole(path: str) -> str needs { std.os.Libc } {
+    let b = std.bytes.Bytes.new()
+    let _ = try std.os.read_file(path, mut b)
+    base.own(std.bytes.to_str(b) ?? "?")
+}
+
+fn mode(path: str) -> u16 needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) { .Ok(st) => st.mode & 0o777, .Err(_) => 0 }
+}
+
+test "lines are added, and the file is only for its owner" {
+    provide { std.sys.Host, std.os.Libc } { with_folder({ dir =>
+        let path = "$dir/f"
+        let (j, was) = Journal.open(path)
+        assert was.is_empty()
+        j.start(was, [], 5)
+        assert mode(path) == 0o600
+        j.note("one")
+        assert whole(path) == ""
+        j.write(6)
+        j.note("two")
+        j.write(7)
+        assert whole(path) == "one\ntwo\n"
+        j.close()
+        let (k, again) = Journal.open(path)
+        assert (std.bytes.to_str(again) ?? "") == "one\ntwo\n"
+        k.start(again, std.bytes.of_str("one\ntwo\n"), 5)
+        k.note("three")
+        k.write(6)
+        assert whole(path) == "one\ntwo\nthree\n"
+        k.close()
+    }) }
+}
+
+test "a file that isn't as it should be is written anew, and loses what others may do with it" {
+    provide { std.sys.Host, std.os.Libc } { with_folder({ dir =>
+        let path = "$dir/f"
+        let _ = try std.os.save_atomic(path, std.bytes.of_str("one\ntw"))
+        let fd = std.os.open(path, std.os.O_RDONLY, 0) catch { _ => { assert false; return } }
+        let _ = try std.os.fchmod(fd.borrow().raw_fd(), 0o644)
+        std.os.close_quiet(move fd)
+        let (j, was) = Journal.open(path)
+        j.start(was, std.bytes.of_str("one\n"), 5)
+        assert whole(path) == "one\n"
+        assert mode(path) == 0o600
+        j.close()
+    }) }
+}
+
+test "the file is written anew when most of it is over, not before" {
+    provide { std.sys.Host, std.os.Libc } { with_folder({ dir =>
+        let (j, was) = Journal.open("$dir/f")
+        j.start(was, std.bytes.of_str("x\n"), 5)
+        let line = ""
+        for _ in 0..1023 { line.push("y") }
+        for _ in 0..4096 { j.note(line) }
+        j.write(6)
+        assert j.size == 2 + ROOM
+        assert j.overdue(6)
+        assert j.renew(std.bytes.of_str("$line\n"), 7)
+        assert j.size == 1024 && !j.overdue(8)
+        // A file that needs its size isn't written again and again.
+        j.size = ROOM * 2
+        j.need = ROOM
+        assert !j.overdue(8)
+        j.close()
+    }) }
+}
+
+test "a sync is asked for once a second at most, and only when there is something to sync" {
+    provide { std.sys.Host, std.os.Libc } { with_folder({ dir =>
+        let syncs = std.sync.Channel.unbounded<str>()
+        let (j, was) = Journal.open("$dir/f")
+        let t = SYNC_EVERY * 10
+        j.start(was, [], t)
+        j.tick(t * 2, syncs)
+        assert std.sync.Channel.len(syncs) == 0 && j.next() == std.u64.MAX
+        j.note("a")
+        j.write(t + 5)
+        assert j.next() == t + SYNC_EVERY
+        j.tick(t + 5, syncs)
+        assert std.sync.Channel.len(syncs) == 0
+        j.tick(t + SYNC_EVERY, syncs)
+        assert std.sync.Channel.len(syncs) == 1 && j.next() == std.u64.MAX
+        // The last one isn't done: the disk is slow. Another would only wait behind it.
+        j.note("b")
+        j.write(t + SYNC_EVERY + 1)
+        j.tick(t + SYNC_EVERY * 2, syncs)
+        assert std.sync.Channel.len(syncs) == 1 && j.next() == t + SYNC_EVERY * 3
+        let _ = try syncs.recv()
+        j.tick(t + SYNC_EVERY * 3, syncs)
+        assert std.sync.Channel.len(syncs) == 1
+        j.close()
+        syncs.release()
+    }) }
+}
+
+test "a disk that is full costs what is kept, not what runs" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, std.os.Libc } { with_folder({ dir =>
+        let (j, was) = Journal.open("$dir/f")
+        j.start(was, [], 5)
+        // Every write to this one fails as on a full disk.
+        if move (try j.fd.pop_linear()) is .Ok(old) { std.os.close_quiet(move old) }
+        let full = std.os.open("/dev/full", std.os.O_WRONLY, 0) catch { _ => { assert false; j.close(); return } }
+        j.fd.push_linear(move full)
+        j.note("a")
+        j.write(6)
+        assert j.lame && j.said && !j.dirty
+        assert !j.overdue(7) && j.next() == 6 + RETRY_EVERY
+        j.note("b")
+        j.write(8)
+        assert whole("$dir/f") == ""
+        // Later there is room again, and nothing is missing.
+        assert j.overdue(6 + RETRY_EVERY)
+        assert j.renew(std.bytes.of_str("a\nb\n"), 6 + RETRY_EVERY)
+        assert !j.lame && whole("$dir/f") == "a\nb\n"
+        j.note("c")
+        j.write(9)
+        assert whole("$dir/f") == "a\nb\nc\n"
+        j.close()
+    }) }
+}
+
+test "what is no file is left alone" {
+    provide { std.sys.Host, std.os.Libc } { with_folder({ dir =>
+        let _ = try std.os.mkdir("$dir/f", 0o700)
+        let (j, was) = Journal.open("$dir/f")
+        assert was.is_empty() && j.path == ""
+        j.start(was, [], 5)
+        j.note("a")
+        j.write(6)
+        assert j.next() == std.u64.MAX
+        // And nobody is told that what it may hold is gone.
+        assert !j.renew([], 7)
+        j.close()
+        let _ = try std.os.rmdir("$dir/f")
+    }) }
+}
+
+test "where nothing is kept nothing can be left" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (j, was) = Journal.open("")
+        j.start(was, [], 5)
+        assert j.renew([], 6)
+        j.close()
+    }
+}
+
+test "what a crash left half written is swept away" {
+    provide { std.sys.Host, std.os.Libc } { with_folder({ dir =>
+        for name in [".f.blood-tmp-12-1", "f", ".other.blood-tmp-1-1"] {
+            let _ = try std.os.save_atomic("$dir/$name", [1])
+        }
+        sweep(dir, "f")
+        assert mode("$dir/.f.blood-tmp-12-1") == 0 && mode("$dir/f") == 0o600
+            && mode("$dir/.other.blood-tmp-1-1") == 0o600
+    }) }
+}
+
+fn jar_of(text: str) -> net.Jar { let jar = net.Jar.new(); recall_cookies(mut jar, std.bytes.of_str(text)); jar }
+
+fn names(jar: net.Jar, now: i64) -> str {
+    let out = ""
+    for c in jar.all(now) { out.push("${c.name}=${c.value} ") }
+    out
+}
+
+fn cookie(name: str, value: str, expires: Option<i64> = .None) -> net.Cookie {
+    net.Cookie { name: base.own(name), value: base.own(value), domain: "a.test", host_only: true, expires,
+        http_only: true, secure: true, same_site: "Lax" }
+}
+
+test "cookies come back as they were, the last line for each" {
+    let text = ""
+    for c in [cookie("a", "1"), cookie("b", "2", .Some(500)), cookie("a", "3"), cookie("c", "4"),
+        cookie("c", "", .Some(50)), cookie("d", "5", .Some(150))] {
+        text.push("${cookie_line(c, 100)}\n")
+    }
+    let jar = jar_of(text)
+    assert names(jar, 100) == "a=3 b=2 d=5 "
+    assert names(jar, 200) == "a=3 b=2 "
+    let all = jar.all(100)
+    assert all[0] == cookie("a", "3") && all[1] == cookie("b", "2", .Some(500))
+    // Written anew it says the same.
+    assert names(jar_of(base.own(std.bytes.to_str(cookie_lines(jar, 200)) ?? "")), 200) == "a=3 b=2 "
+}
+
+test "a removal doesn't tell what it removed, and works without a name too" {
+    let gone = cookie_line(cookie("sid", "secret", .Some(50)), 100)
+    assert !gone.contains("secret") && gone.contains("\"gone\":true")
+    let text = "${cookie_line(cookie("", "secret"), 100)}\n${cookie_line(cookie("x", "1"), 100)}\n"
+    assert names(jar_of(text), 100) == "=secret x=1 "
+    text.push("${cookie_line(cookie("", "secret", .Some(0)), 101)}\n")
+    assert names(jar_of(text), 101) == "x=1 "
+}
+
+test "a line that can't be read costs only itself" {
+    let a = cookie_line(cookie("a", "1"), 100)
+    let b = cookie_line(cookie("b", "2"), 100)
+    for bad in [base.own(a[..a.len() - 9]), "", "{}", "\0\0\0\0", "[1]", "{\"at\":1,\"cookie\":{\"name\":\"z\"}}"] {
+        assert names(jar_of("$a\n$bad\n$b\n"), 100) == "a=1 b=2 "
+        assert names(jar_of("$a\n$b\n$bad"), 100) == "a=1 b=2 "
+    }
+}
+
+test "what is written later is known to this version as far as it goes" {
+    let cookie = "{\"name\":\"z\",\"value\":\"1\",\"domain\":\"a.test\",\"later\":7}"
+    assert names(jar_of("{\"at\":1,\"new\":[1,{}],\"cookie\":$cookie}\n"), 5) == "z=1 "
+}

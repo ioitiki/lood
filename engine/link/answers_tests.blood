@@ -1,0 +1,93 @@
+namespace link
+
+/// All events a page hears for what `lood-net` says.
+priv fn heard(e: net.Event) -> Vec<net.Event> {
+    let p = Pipe {}
+    put_event(mut p, e, 7, "tick")
+    let out: Vec<net.Event> = []
+    let before: Vec<u8> = []
+    while p.len() > 0 {
+        let block = std.slice.to_vec(p.front())
+        p.went(block.len())
+        let at: u64 = 0
+        while next_frame(block, at) is .Whole { kind, id, from, to } {
+            assert to - from <= PIECE + 1
+            at = to
+            let k = Kind.of(kind) ?? continue
+            if k == .Part { before.push_bytes(block[from..to]); continue }
+            if move event_of(k, id, block[from..to], std.mem.take(mut before)) is .Some((ev, ticket)) {
+                assert event_id(ev) == 7
+                if k == .Head { assert ticket == "tick" } else { assert ticket == "" }
+                out.push(move ev)
+            }
+        }
+        assert at == block.len()
+    }
+    out
+}
+
+priv fn many(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for i in 0..n { v.push((i * 31 % 251).to_u8()) }
+    v
+}
+
+const ID: net.ReqId = net.ReqId { raw: 7 }
+
+test "the head of an answer arrives without its cookies" {
+    let evs = heard(.Head { id: ID, head: net.Head {
+        status: 404, status_text: "Not here", url: "http://a.test/", redirected: true, protocol: "h2", opaque: true
+        corp_blocked: true, cors: true, cookies: true
+        navigation_referrer: .Some("http://b.test/"), packed: "br"
+        headers: [net.Header { name: "set-cookie", value: "secret=1" }, net.Header { name: "x", value: "y" },
+            net.Header { name: "Set-Cookie2", value: "secret=2" }]
+    } })
+    let .Head { head: h, .. } = evs[0] else { assert false; return }
+    assert h.status == 404 && h.status_text == "Not here" && h.url == "http://a.test/" && h.redirected
+        && h.protocol == "h2"
+    assert h.opaque && h.corp_blocked && h.cors && h.cookies && h.navigation_referrer == .Some("http://b.test/")
+        && h.packed == "br"
+    assert h.headers == [net.Header { name: "x", value: "y" }]
+}
+
+test "what failed doesn't tell what was sent" {
+    let evs = heard(.Failed { id: ID, kind: .Dns, message: "no such name",
+        sent: [net.Header { name: "cookie", value: "secret=1" }], cookies: true, blocked_url: "u" })
+    let .Failed { kind, message, sent, cookies, blocked_url, .. } = evs[0] else { assert false; return }
+    assert kind == .Dns && message == "no such name" && sent.is_empty() && cookies && blocked_url == "u"
+}
+
+test "a long body goes in pieces and is whole again" {
+    for n in [0u64, 1, PIECE, PIECE + 1, PIECE * 3 + 5] {
+        let evs = heard(.Done { id: ID, bytes: many(n) })
+        assert evs.len() == 1
+        let .Done { bytes, .. } = evs[0] else { assert false; return }
+        assert bytes == many(n)
+        let said = heard(.WsMessage { id: ID, text: true, bytes: many(n) })
+        assert said.len() == 1
+        let .WsMessage { text, bytes: message, .. } = said[0] else { assert false; return }
+        assert text && message == many(n)
+        let all: Vec<u8> = []
+        for ev in heard(.Data { id: ID, bytes: many(n) }) {
+            if ev is .Data { bytes: some, .. } { all.push_bytes(some) }
+        }
+        assert all == many(n)
+    }
+}
+
+test "the small events arrive" {
+    let .Cookies { text, .. } = heard(.Cookies { id: ID, text: "a=ü" })[0] else { assert false; return }
+    assert text == "a=ü"
+    assert heard(.UploadReady(ID))[0] is .UploadReady(_)
+    let .WsOpened { protocol, .. } = heard(.WsOpened { id: ID, protocol: "p" })[0] else { assert false; return }
+    assert protocol == "p"
+    let .WsClosed { code, reason, clean, .. } = heard(.WsClosed { id: ID, code: 1001, reason: "bye",
+        clean: true })[0] else { assert false; return }
+    assert code == 1001 && reason == "bye" && clean
+}
+
+test "a page never hears of anything else" {
+    assert heard(.CookieList { id: ID, cookies: [] }).is_empty()
+    assert heard(.CookieBatch([])).is_empty()
+    assert event_id(.CookieList { id: ID, cookies: [] }) == 0
+}

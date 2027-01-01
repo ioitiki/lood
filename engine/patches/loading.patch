@@ -451,9 +451,12 @@
  @derive(std.Json)
  priv struct Metadata {
      url: str
-@@ -16,7 +17,8 @@
+@@ -15,8 +16,11 @@
+     vary: Vec<Header>
      until: i64
      disk: bool
++    /// The `Content-Encoding` that the bytes still have.
++    packed: str = ""
  }
 -priv struct CacheKeep { meta: Metadata, bytes: Vec<u8> = [] }
 +/// `touched` is the time of its file, in Unix seconds.
@@ -461,7 +464,7 @@
  priv struct CacheSlot {
      keep: Option<CacheKeep> = .None
      has_nvs: bool = false
-@@ -37,6 +39,7 @@
+@@ -37,6 +41,7 @@
      seq: u64 = 0
      by_url: Map<str, Vec<u32>> = Map.new()
      nvs_slots: Vec<u32> = []
@@ -469,7 +472,7 @@
  }
  
  pub fn Cache.new(n: u64, dir: str) -> Cache { Cache { limit: n, dir: net.own(dir) } }
-@@ -119,14 +122,41 @@
+@@ -119,17 +124,45 @@
      if a < b { .Some((a,b)) } else { .None }
  }
  
@@ -514,17 +517,24 @@
 +    dest is .Script | .Style | .Image | .Font | .Media && !header_has(cc, "private") && header_has(cc, "public")
  }
  
- priv fn cache_load(dir: str, url: str, limit: u64) -> Option<CacheKeep> needs { std.sys.Fs } {
-@@ -139,7 +169,7 @@
+-priv fn cache_load(dir: str, url: str, limit: u64) -> Option<CacheKeep> needs { std.sys.Fs } {
++/// What another network left `packed` is only for one that passes it on.
++priv fn cache_load(dir: str, url: str, limit: u64, packed: bool = false) -> Option<CacheKeep> needs { std.sys.Fs } {
+     let path = cache_path(dir, url)
+     let .Some(s) = (try std.sys.Fs.stat(path)).ok() else { return .None }
+     if !(s.kind is .File) || (s.len > limit && s.len - limit > 524288) { return .None }
+@@ -138,8 +171,8 @@
+     let n = std.bytes.find_byte(raw, 0, raw.len(), '\n')
      if n >= raw.len() || n > 524288 || raw.len() - n - 1 > limit { return .None }
      let .Some(meta) = (try std.json.decode<Metadata>(std.bytes.to_str(raw.view_of()[0..n]) ?? "")).ok() else { return .None }
-     if meta.url != url || !meta.disk { return .None }
+-    if meta.url != url || !meta.disk { return .None }
 -    .Some(CacheKeep { meta: move meta, bytes: raw.slice(n + 1, raw.len()) })
++    if meta.url != url || !meta.disk || meta.packed != "" && !packed { return .None }
 +    .Some(CacheKeep { meta: move meta, bytes: raw.slice(n + 1, raw.len()), touched: s.modified.ns / 1_000_000_000 })
  }
  
  priv fn charge(k: CacheKeep) -> u64 {
-@@ -149,7 +179,7 @@
+@@ -149,7 +182,7 @@
      n
  }
  
@@ -533,7 +543,7 @@
      let si = s.to_u64()
      let prev = cache.slots[si].prev
      let next = cache.slots[si].next
-@@ -186,15 +216,12 @@
+@@ -186,15 +219,12 @@
      if cache.head != NONE { let _ = cache.unlink_slot(cache.head) }
  }
  
@@ -552,7 +562,7 @@
      }
      let dup: Vec<u32> = []
      if cache.by_url.get_view(k.meta.url) is .Some(list) {
-@@ -234,7 +261,7 @@
+@@ -234,7 +264,7 @@
  }
  
  priv fn disk_ok(io: Io, h: Vec<Header>) -> bool {
@@ -561,7 +571,7 @@
  }
  
  priv fn cache_redirect(status:u16,headers:Vec<Header>) -> bool {
-@@ -287,7 +314,7 @@
+@@ -287,7 +317,7 @@
                      let s = bucket[i]
                      let si = s.to_u64()
                      if io.cache.slots[si].seq > best_seq && io.cache.slots[si].keep is .Some(entry) {
@@ -570,7 +580,7 @@
                              best_slot = s
                              best_seq = io.cache.slots[si].seq
                              break
-@@ -305,7 +332,7 @@
+@@ -305,7 +335,7 @@
                      if io.cache.slots[si].keep is .Some(entry) {
                          if entry.meta.partition == partition &&
                             search_match(entry.meta.url, url, entry.meta.headers) &&
@@ -579,16 +589,18 @@
                             (entry.meta.url == url || cache_reusable(entry.meta, io.jobs[ji].req, mode, io.unix)) {
                              best_slot = s
                              best_seq = io.cache.slots[si].seq
-@@ -317,7 +344,7 @@
+@@ -316,8 +346,8 @@
+             }
              if best_slot != NONE { item = io.cache.unlink_slot(best_slot) }
              if item is .None && !io.cache.dir.is_empty() && disk_ok(io, sent) {
-                 let disk = cache_load(io.cache.dir, url, std.num.min(io.cache.limit, io.config.max_body))
+-                let disk = cache_load(io.cache.dir, url, std.num.min(io.cache.limit, io.config.max_body))
 -                if disk is .Some(d) && d.meta.partition == partition && matches_vary(d.meta, sent) { item = move disk }
++                let disk = cache_load(io.cache.dir, url, std.num.min(io.cache.limit, io.config.max_body), io.config.pass_bodies)
 +                if disk is .Some(d) && d.meta.partition == partition && matches_vary(d.meta, sent, io.jobs[ji].account) { item = move disk }
              }
              if move item is .Some(k) {
                  // The body of a followed redirect is never read. A manual
-@@ -367,6 +394,7 @@
+@@ -367,6 +397,7 @@
          io.job_fail(j, .Cors, why)
          return
      }
@@ -596,7 +608,15 @@
      io.jobs[ji].hollow = false
      if !io.check_opaque(j,k.meta.status,k.meta.headers) {
          io.cache.save(move k,false)
-@@ -422,7 +450,9 @@
+@@ -384,6 +415,7 @@
+         let _ = io.job_head(j,status,reason,fields,"cache")
+         return
+     }
++    io.jobs[ji].packed = k.meta.packed.clone()
+     // A validated hit has a 304 on the wire and a usable 200 for the
+     // consumer. Only inspector metadata reports the validation exchange.
+     let protocol = io.jobs[ji].validation_protocol.clone()
+@@ -422,7 +454,9 @@
          if replaced.insert(h.name.clone()) { k.meta.headers.retain({ old => old.name != h.name }) }
          k.meta.headers.push(h.clone())
      }
@@ -607,7 +627,7 @@
          k.meta.disk = false
          io.cache.invalidate(k.meta.url)
      }
-@@ -478,16 +508,18 @@
+@@ -478,22 +512,24 @@
      let until = lifetime(headers,status,io.unix)
      if until <= io.unix && cache_seconds(net.lower(cc),"max-age").is_none() && !has_header(headers, "expires") && !has_header(headers, "etag") && !has_header(headers, "last-modified") { return }
      let sent = std.mem.take(mut io.jobs[ji].sent)
@@ -629,7 +649,14 @@
      }
      let h = headers.clone()
      h.retain({ field => field.name != "set-cookie" })
-@@ -504,6 +536,7 @@
+     let partition = cache_partition(io,ji)
+     let age = response_age(headers,io.unix)
+-    io.jobs[ji].keep.push(CacheKeep { meta: Metadata { partition:move partition,stored:io.unix,age,absent:move absent,status,url: move url, reason: net.own(reason), headers: move h, vary: move vary, until, disk } })
++    io.jobs[ji].keep.push(CacheKeep { meta: Metadata { partition:move partition,stored:io.unix,age,absent:move absent,status,url: move url, reason: net.own(reason), headers: move h, vary: move vary, until, disk, packed: io.jobs[ji].packed.clone() } })
+ }
+ 
+ pub fn Io.cache_body(mut io: Io, j: u64, bytes: [u8]) {
+@@ -504,6 +540,7 @@
  
  pub fn Io.cache_end(mut io: Io, j: u64) needs { std.sys.Fs } {
      if move (try io.jobs[j].keep.pop()) is .Ok(k) { io.cache.save(move k, true) }
@@ -637,6 +664,70 @@
  }
  
  /// Restore without writing to disk or bypassing eviction.
+--- a/netio/conn.blood
++++ b/netio/conn.blood
+@@ -26,7 +26,7 @@
+ /// More than this left of a body nobody wants, and the connection is closed instead.
+ priv const DRAIN_MAX: u64 = 65_536
+ priv const READ_SIZE: u64 = 131_072
+-priv const MAIN_ATTEMPT: u64 = 255
++pub const MAIN_ATTEMPT: u64 = 255
+ 
+ /// Vectors that hold linear things (`fd`, `outer`, `inner`, `h2`) hold none or one of them.
+ pub struct Conn {
+@@ -38,6 +38,8 @@
+     live: bool
+     gen: u32
+     group: u32
++    /// The page it was opened for, see `Io.page_of`, until it has had some work.
++    page: u64 = 0
+     host: str
+     port: u16
+     secure: bool
+@@ -94,7 +96,7 @@
+     Vec.drain_with(move fd, { move f => std.sys.Net.close_quiet(move f) })
+ }
+ 
+-priv fn conn_token(ci: u32, gen: u32, attempt: u64) -> std.sys.Token {
++pub fn conn_token(ci: u32, gen: u32, attempt: u64) -> std.sys.Token {
+     std.sys.Token { raw: TOKEN_CONN | (gen.to_u64() << 32) | (attempt << 24) | ci.to_u64() }
+ }
+ 
+@@ -113,7 +115,7 @@
+ }
+ 
+ /// Open a connection for a group, or for a WebSocket when `ws` is not `NONE`.
+-pub fn Io.conn_open(mut io: Io, group: u32, host: str, port: u16, secure: bool, ws: u32) -> u32
++pub fn Io.conn_open(mut io: Io, group: u32, host: str, port: u16, secure: bool, ws: u32, page: u64 = 0) -> u32
+     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+     let via = via_for(io.config, host, port, secure, secure || ws != NONE)
+     // Tunnels and SOCKS may resolve both target and proxy, even if the
+@@ -128,7 +130,7 @@
+         fresh = false
+     } else { slot = io.conns.len_linear().to_u32() }
+     let c = Conn {
+-        opening_ns: io.now, live: true, began_ns: io.now, gen, group, host: net.own(host), port, secure, via
++        opening_ns: io.now, live: true, began_ns: io.now, gen, group, page, host: net.own(host), port, secure, via
+         stage: if via == .Socks || (via != .Direct && !io.config.allow_private) { .AskTarget } else { .AskHost }
+         dials: Vec.new_linear<Vec<std.os.Fd>>(), fd: Vec.new_linear<std.os.Fd>()
+         outer: [], inner: []
+@@ -692,7 +694,6 @@
+     io.conns[c].asking = ""
+     io.conns[c].live = false
+     io.conns[c].job = NONE
+-    let full = io.open >= MAX_SOCKETS
+     io.open -= 1
+     io.free_conns.push(ci)
+     let g = io.conns[c].group
+@@ -700,7 +701,7 @@
+         io.groups[g.to_u64()].conns.retain({ x => x != ci })
+         io.touch(g)
+     }
+-    if full { for i in 0..io.groups.len() { if !io.groups[i].waiting.is_empty() { io.touch(i.to_u32()) } } }
++    io.made_room()
+ }
+ 
+ /// Something went wrong with a connection: its jobs are retried where that is safe, or failed.
 --- a/netio/disk_cache.blood
 +++ b/netio/disk_cache.blood
 @@ -0,0 +1,238 @@
@@ -889,7 +980,15 @@
      if !origin_allowed(io.config,io.jobs[ji].url) { io.job_fail(j,.Blocked,"Origin outside the configured allowlist"); return }
      if io.jobs[ji].hops > 0 && io.jobs[ji].req.worker_policy is .Some(policy) && !policy.allows(io.jobs[ji].url) {
          io.job_fail(j, .Blocked, "Worker script redirect blocked by Content Security Policy", true)
-@@ -156,7 +158,7 @@
+@@ -116,6 +118,7 @@
+     io.jobs[ji].status = 0
+     io.jobs[ji].body = []
+     io.jobs[ji].decoding = []
++    io.jobs[ji].packed = ""
+     io.jobs[ji].total = 0
+     io.jobs[ji].encoded = 0
+     io.jobs[ji].extra = []
+@@ -156,7 +159,7 @@
      let g = io.jobs[j.to_u64()].group
      // A stream has no total deadline. It must still time out if the peer
      // opens a connection but never permits another stream.
@@ -898,7 +997,7 @@
      io.soon(io.jobs[j.to_u64()].idle_ns)
      io.jobs[j.to_u64()].phase = .Waiting
      io.jobs[j.to_u64()].conn = NONE
-@@ -164,9 +166,15 @@
+@@ -164,9 +167,15 @@
      io.touch(g)
  }
  
@@ -915,7 +1014,7 @@
      io.soon(io.jobs[ji].idle_ns)
  }
  
-@@ -203,18 +211,18 @@
+@@ -203,18 +212,18 @@
      if req.top.is_empty() { req.referrer.clone() } else { req.top.clone() }
  }
  
@@ -943,7 +1042,7 @@
  }
  
  pub fn Io.job_headers(mut io: Io, ji: u64, h2: bool) -> Vec<net.Header> {
-@@ -231,16 +239,24 @@
+@@ -231,16 +240,24 @@
      let origin = io.job_origin(ji)
      if io.jobs[ji].preflight { return io.preflight_headers(ji, origin) }
      let cookie = ""
@@ -970,7 +1069,7 @@
  }
  
  /// Take a job off its connection. An HTTP/1.1 connection in the middle of an answer is lost.
-@@ -337,6 +353,7 @@
+@@ -337,6 +354,7 @@
      needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
      let ji = j.to_u64()
      io.job_alive(ji)
@@ -978,7 +1077,46 @@
      if io.jobs[ji].preflight {
          match io.preflight_answer(ji, status, headers) {
              .None => {
-@@ -524,7 +541,7 @@
+@@ -396,7 +414,9 @@
+         if (std.num.parse_u64(n) ?? 0) > io.config.max_body { io.job_fail(j, .TooLarge, "the answer is larger than allowed ($n bytes)"); return false }
+     }
+     if status != 204 && status != 304 && io.jobs[ji].method != "HEAD" && has_header(headers, "content-encoding") {
+-        if move Decoding.from_header(header_all(headers, "content-encoding"), io.config.max_body) is .Some(d) { io.jobs[ji].decoding.push(move d) }
++        if move Decoding.from_header(header_all(headers, "content-encoding"), io.config.max_body) is .Some(d) {
++            if io.passes_on(ji) { io.jobs[ji].packed = header_all(headers, "content-encoding") } else { io.jobs[ji].decoding.push(move d) }
++        }
+     }
+     io.jobs[ji].status = status
+     io.jobs[ji].phase = .Body
+@@ -407,6 +427,9 @@
+     true
+ }
+ 
++/// Whether the body goes on as it comes. A certificate we fetch for ourselves is for nobody else.
++priv fn Io.passes_on(io: Io, ji: u64) -> bool { io.config.pass_bodies && !io.jobs[ji].issuer }
++
+ /// Whether what the page gets is a CORS-opaque answer.
+ priv fn Io.job_opaque(io: Io, ji: u64) -> bool { io.jobs[ji].req.mode == .NoCors && io.jobs[ji].rel != .Same }
+ 
+@@ -455,7 +478,7 @@
+     io.emit(.Head { id: io.jobs[ji].id, head: net.Head {
+         navigation_referrer: move referrer, timing: move timing, wire: move wire, status, status_text: net.own(reason), url: io.jobs[ji].url.text.clone(), redirected: io.jobs[ji].hops > 0
+         headers: move list, protocol: net.own(protocol), opaque: io.job_opaque(ji), cors:io.jobs[ji].cors, cookies: io.jobs[ji].cookies
+-        corp_blocked: io.job_opaque(ji) && corp_blocks(headers, io.jobs[ji].url, io.jobs[ji].rel)
++        corp_blocked: io.job_opaque(ji) && corp_blocks(headers, io.jobs[ji].url, io.jobs[ji].rel), packed: io.jobs[ji].packed.clone()
+     } })
+ }
+ 
+@@ -470,7 +493,7 @@
+         if bytes.len() > io.config.max_body || io.jobs[ji].total > io.config.max_body - bytes.len() { io.job_fail(j, .TooLarge, "the answer is larger than allowed"); return }
+         io.jobs[ji].total += bytes.len()
+         io.cache_body(ji, bytes)
+-        if io.jobs[ji].req.stream {
++        if io.jobs[ji].req.stream || io.passes_on(ji) {
+             let v: Vec<u8> = []
+             v.push_bytes(bytes)
+             io.emit(.Data { id: io.jobs[ji].id, bytes: move v })
+@@ -524,7 +547,7 @@
      io.job_free(j)
  }
  
@@ -987,7 +1125,7 @@
      let ji = j.to_u64()
      io.jobs[ji].hops += 1
      if io.jobs[ji].hops > io.config.max_redirects { io.job_fail(j, .TooManyRedirects, "the server redirected more than ${io.config.max_redirects} times"); return }
-@@ -553,7 +570,9 @@
+@@ -553,7 +576,9 @@
      let next = origin_of(to)
      if from != next {
          io.jobs[ji].req.cookies = .None
@@ -1095,9 +1233,50 @@
      let hex: [u8; 16] = b"0123456789ABCDEF"
      let out = std.bytes.Bytes.new()
      for c in v {
+--- a/netio/h2.blood
++++ b/netio/h2.blood
+@@ -125,6 +125,9 @@
+ /// The server takes no new streams on this connection.
+ pub fn H2.draining(h: H2) -> bool { h.draining || h.next > H2_LAST_ID }
+ 
++/// The server allows no more streams for now.
++pub fn H2.full(h: H2) -> bool { h.streams.len() >= h.peer_streams }
++
+ /// Open no more streams here; those under way go on.
+ pub fn H2.retire(mut h: H2) { h.draining = true }
+ 
 --- a/netio/headers.blood
 +++ b/netio/headers.blood
-@@ -219,7 +219,7 @@
+@@ -153,9 +153,12 @@
+             _ => { if header_ok(m) { out.push(m.clone()) } }
+         }
+     }
+-    for k in 0..i.req.headers.len() { add_header(mut out, i.req.headers[k]) }
++    // A script can set thousands, so they aren't looked for among all others.
++    let there: Set<str> = Set.new()
++    for h in out { let _ = there.insert(net.lower(h.name)) }
++    for k in 0..i.req.headers.len() { add_header(mut out, mut there, i.req.headers[k]) }
+     for h in i.config.headers {
+-        if !client_reserved(net.lower(h.name), i.h2) { add_header(mut out, h, true) }
++        if !client_reserved(net.lower(h.name), i.h2) { add_header(mut out, mut there, h, true) }
+     }
+     out
+ }
+@@ -163,10 +166,11 @@
+ /// Like Chrome, the program that drives the browser may also set these two. HTTP/2 has no `Connection`.
+ priv fn client_reserved(name: str, h2: bool) -> bool { header_reserved(name) && name != "origin" && (name != "connection" || h2) }
+ 
+-priv fn add_header(mut out: Vec<net.Header>, h: net.Header, client: bool = false) {
++priv fn add_header(mut out: Vec<net.Header>, mut there: Set<str>, h: net.Header, client: bool = false) {
+     let name = net.lower(h.name)
+-    if !header_ok(h) || header_reserved(name) && !client || has_header(out, name) { return }
++    if !header_ok(h) || header_reserved(name) && !client || there.contains(name) { return }
+     if h.value.is_empty() && (name == "referer" || name == "origin" || name == "accept" || name == "user-agent") { return }
++    let _ = there.insert(name.clone())
+     out.push(net.Header { name: move name, value: net.own(h.value) })
+ }
+ 
+@@ -219,7 +223,7 @@
              if c > 255 { let _ = out.push_scalar(c) }
              else { out.push_byte(c.to_u8()) }
          }
@@ -1288,7 +1467,28 @@
 +}
 --- a/netio/io.blood
 +++ b/netio/io.blood
-@@ -62,6 +62,8 @@
+@@ -11,9 +11,8 @@
+ priv const NONE: u32 = 0xffff_ffff
+ priv const WAKE: u64 = 1
+ /// Token layout: kind in the top bits, then generation, attempt and slot.
+-priv const TOKEN_CONN: u64 = 1u64 << 62
+-priv const TOKEN_DNS: u64 = 1u64 << 61
+-priv const MAX_SOCKETS: u64 = 512
++pub const TOKEN_CONN: u64 = 1u64 << 62
++pub const TOKEN_DNS: u64 = 1u64 << 61
+ priv const SEC: u64 = 1_000_000_000
+ 
+ @derive(Copy, Eq, Show)
+@@ -52,6 +51,8 @@
+     hollow: bool = false
+     status: u16 = 0
+     decoding: Vec<Decoding> = []
++    /// The body goes on with this `Content-Encoding`.
++    packed: str = ""
+     body: Vec<u8> = []
+     encoded: u64 = 0
+     total: u64 = 0
+@@ -62,6 +63,8 @@
      /// Validators and the like for this hop.
      extra: Vec<net.Header> = []
      sent: Vec<net.Header> = []
@@ -1297,7 +1497,16 @@
      validation_protocol: str = ""
      validation_headers: Vec<Header> = []
      keep: Vec<CacheKeep> = []
-@@ -118,6 +120,7 @@
+@@ -110,6 +113,8 @@
+     conns: Vec<Conn>
+     free_conns: Vec<u32>
+     open: u64
++    /// Somebody could have no connection because too many are open.
++    short: bool = false
+     dns: Dns
+     lookups: Vec<DnsWait>
+     roots: Vec<tls12.Client>
+@@ -118,6 +123,7 @@
      roots_custom_ca: bool = false
      root_checks: Vec<RootCheck>
      jar: Jar
@@ -1305,7 +1514,16 @@
      cache: Cache
      permissions: Vec<PreflightPermission> = []
      sockets: Vec<WsState>
-@@ -267,7 +270,7 @@
+@@ -237,7 +243,7 @@
+     }
+ }
+ 
+-priv fn io_open(config: net.Config, events: std.sync.Sink<net.Event>, boot: std.sync.Channel<net.Boot>) -> Io
++pub fn io_open(config: net.Config, events: std.sync.Sink<net.Event>, boot: std.sync.Channel<net.Boot>) -> Io
+     needs { std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+     let rng = Entropy { pool: [], at: 0 }
+     let seed: [u8; 32] = [0u8; 32]
+@@ -267,7 +273,7 @@
          conns: Vec.new_linear<Conn>(), free_conns: [], open: 0
          dns: blank_dns(sip), lookups: Vec.new_linear<DnsWait>()
          roots: [], root_checks: Vec.new_linear<RootCheck>()
@@ -1314,7 +1532,25 @@
          rng: move rng, now: std.sys.Clock.now(), unix: std.sys.Clock.wall().ns / 1_000_000_000, next: 0
          net_in: std.bytes.Bytes.with_capacity(65_536), quit: false
      }
-@@ -402,6 +405,8 @@
+@@ -356,7 +362,7 @@
+ pub fn Io.soon(mut io: Io, at: u64) { if at < io.next { io.next = at } }
+ 
+ /// Give waiting jobs their connections until nothing changes.
+-priv fn Io.settle(mut io: Io)
++pub fn Io.settle(mut io: Io)
+     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
+     let rounds: u64 = 0
+     while !io.dirty.is_empty() && rounds < 10_000 {
+@@ -381,7 +387,7 @@
+ }
+ 
+ /// Everything whose time has come, and when to look next.
+-priv fn Io.tick(mut io: Io) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
++pub fn Io.tick(mut io: Io) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
+     io.next = std.u64.MAX
+     if !io.font_lock.is_empty_linear() {
+         if io.now >= io.font_expiry { io.release_fonts() }
+@@ -402,6 +408,8 @@
          io.soon(io.jobs[i].end_ns)
          io.soon(io.jobs[i].idle_ns)
      }
@@ -1323,7 +1559,16 @@
      for i in 0..io.conns.len_linear() { io.conn_tick(i.to_u32()) }
      for i in 0..io.lookups.len_linear() { io.dns_tick(i) }
  }
-@@ -514,7 +519,7 @@
+@@ -451,7 +459,7 @@
+     io.emit(.Fonts { id, files: move files, watch: move w.entries, index: move index })
+ }
+ 
+-priv fn Io.command(mut io: Io, move c: net.Cmd)
++pub fn Io.command(mut io: Io, move c: net.Cmd)
+     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
+     match move c {
+         .ParkPage(ticket) => park_page(mut io,ticket)
+@@ -514,7 +522,7 @@
              let hit = !watch.is_empty() && unchanged(watch) && unchanged(files)
              io.emit(.Fonts { id, files: move files, watch: move watch, hit })
          }
@@ -1332,6 +1577,73 @@
          .WsSend { id, text, bytes } => io.ws_send(id, text, bytes)
          .WsClose { id, code, reason } => io.ws_close(id, code, reason)
          .ProxyLogin { user, password } => {
+@@ -622,7 +630,7 @@
+     }
+ }
+ 
+-priv fn Io.dns_event(mut io: Io, i: u64, gen: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
++pub fn Io.dns_event(mut io: Io, i: u64, gen: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+     if i >= io.lookups.len_linear() || !io.lookups[i].live || io.lookups[i].look.gen != gen { return }
+     if io.lookups[i].look.stream { io.dns_stream_event(i); return }
+     for _ in 0..32 {
+--- a/netio/issuer.blood
++++ b/netio/issuer.blood
+@@ -1,6 +1,7 @@
+ /// Certificates that servers forget to send. A chain needs those between the server's own and a root; a server
+ /// that leaves one out works in browsers that fetch it from the address its certificate names. So do we, once per
+-/// address. What comes is a candidate and never trusted by itself: the chain must still lead to a root.
++/// address, and now and then again where nothing came. What comes is a candidate and never trusted by itself: the chain
++/// must still lead to a root.
+ ///
+ /// The address is the server's choice, so the request is an ordinary one under the same rules as a page's
+ /// (blocked hosts, private networks), without cookies, small, and its answer reaches nobody.
+@@ -9,21 +10,33 @@
+ priv const ISSUERS: u64 = 64
+ priv const ISSUER_BYTES: u64 = 65_536
+ priv const ISSUER_NS: u64 = 10_000_000_000
++/// So long after nothing came it is asked for again.
++priv const ISSUER_AGAIN: u64 = 30_000_000_000
+ 
+ pub struct Issuer {
+     url: str
+     /// When its answer was there; 0 before.
+     done_ns: u64 = 0
++    came: bool = false
+     /// The servers that wait for it.
+     groups: Vec<u32> = []
+ }
+ 
++/// Takes out what is of no more use: the one for `url` if nothing came and it is time to try again, and the oldest one
++/// that is over when there are too many. What came isn't needed here any more.
++priv fn tidy_issuers(mut list: Vec<Issuer>, url: str, now: u64) {
++    list.retain({ i => i.url != url || i.done_ns == 0 || i.came || now < i.done_ns + ISSUER_AGAIN })
++    if list.len() < ISSUERS || list.any({ i => i.url == url }) { return }
++    if list.find_index({ i => i.done_ns != 0 }) is .Some(i) { let _ = try list.remove(i) }
++}
++
+ /// A handshake failed for want of the certificate at `url`. `true` when the connection has been dropped and its
+ /// requests wait for another try; `false` when there is nothing left to try.
+ pub fn Io.issuer_wanted(mut io: Io, ci: u32, url: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+     let c = ci.to_u64()
+     let g = io.conns[c].group
+     if g == NONE { return false }
++    tidy_issuers(mut io.issuers, url, io.now)
+     let at = NONE.to_u64()
+     for i in 0..io.issuers.len() { if io.issuers[i].url == url { at = i } }
+     if at < io.issuers.len() && io.issuers[at].done_ns != 0 {
+@@ -60,10 +73,11 @@
+     let ji = j.to_u64()
+     let url = io.jobs[ji].req.url.clone()
+     io.job_free(j)
+-    if der.len() > 0 && der.len() <= ISSUER_BYTES && !io.roots.is_empty() { let _ = io.roots[0].add_intermediate(der) }
++    let came = der.len() > 0 && der.len() <= ISSUER_BYTES && !io.roots.is_empty() && io.roots[0].add_intermediate(der)
+     for i in 0..io.issuers.len() {
+         if io.issuers[i].url != url { continue }
+         io.issuers[i].done_ns = std.num.max(io.now, 1)
++        io.issuers[i].came = came
+         let groups = std.mem.take(mut io.issuers[i].groups)
+         for g in groups {
+             io.groups[g.to_u64()].paused = false
 --- a/netio/jar.blood
 +++ b/netio/jar.blood
 @@ -1,13 +1,30 @@
@@ -2570,9 +2882,297 @@
 +        assert jar.header(u, rel, false, 10, false, frame, inside) == (if want == "all" { net.own(all) } else { net.own(want) })
 +    }
 +}
+--- a/netio/lood_shared_tests.blood
++++ b/netio/lood_shared_tests.blood
+@@ -0,0 +1,141 @@
++namespace net
++
++/// A network with a server that answers nobody, and its address.
++priv fn with_network(config: Config, body: |mut Io, str, std.sync.Channel<Event>| -> ())
++    needs { std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
++    let here = std.sys.SocketAddr.localhost(0)
++    let .Ok(ear) = move (try std.sys.Net.listen(here, std.sys.ListenOptions { backlog: 128 }))
++        else { assert false; return }
++    let port = std.sys.Net.local_port(ear) ?? 0
++    let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
++    let sink = events.sink()
++    let boot: std.sync.Channel<Boot> = std.sync.Channel.unbounded()
++    let opened = try io_open(config, sink, boot)
++    sink.release()
++    std.sync.Channel.close_drain(move boot, { move b => b.release() })
++    match move opened {
++        .Ok(o) => { let io = o; body(mut io, "http://127.0.0.1:$port", events); io.close() }
++        .Err(_) => assert false
++    }
++    events.release()
++    std.sys.Net.close_quiet(move ear)
++}
++
++priv fn open_of(io: Io, page: u64) -> u64 {
++    let n: u64 = 0
++    for c in 0..io.conns.len_linear() { if io.conns[c].live && io.conns[c].page == page { n += 1 } }
++    n
++}
++
++test "every page has connections of its own to a server" {
++    provide { std.sys.Host } {
++        with_network(Config { page_bits: 8, max_per_host: 2 }, { mut io, at, _ =>
++            for page in 1..4u64 {
++                for i in 0..5u64 {
++                    io.command(.Start { id: ReqId { raw: page << 8 | i }, req: Request { url: "${at}/$i" } })
++                }
++            }
++            io.settle()
++            for page in 1..4u64 { assert open_of(io, page) == 2 }
++        })
++        with_network(Config { max_per_host: 2 }, { mut io, at, _ =>
++            for i in 1..900u64 { io.command(.Start { id: ReqId { raw: i }, req: Request { url: "${at}/$i" } }) }
++            io.settle()
++            assert io.open == 2
++        })
++    }
++}
++
++test "no page can have all connections there are" {
++    provide { std.sys.Host } {
++        let few = Config { page_bits: 8, max_page_open: 3, max_open: 5 }
++        with_network(few, { mut io, at, _ =>
++            let port = at[at.rfind(":") ?? 0..]
++            for page in 1..4u64 {
++                for i in 1..9u64 {
++                    let url = "http://127.0.0.$i$port/"
++                    io.command(.Start { id: ReqId { raw: page << 8 | i }, req: Request { url: move url } })
++                }
++                io.settle()
++            }
++            assert open_of(io, 1) == 3 && open_of(io, 2) == 2 && open_of(io, 3) == 0 && io.short
++            // When connections go whoever waits has its turn, and the page that has enough gets no more.
++            for i in 1..9u64 { io.command(.Cancel(ReqId { raw: 1 << 8 | i })) }
++            for c in 0..io.conns.len_linear() { if io.conns[c].page == 1 { io.conn_shut(c.to_u32(), false) } }
++            io.settle()
++            assert open_of(io, 2) == 3 && open_of(io, 3) >= 1 && io.open == 5
++        })
++    }
++}
++
++/// What the network said of a body, shortly.
++priv fn said(events: std.sync.Channel<Event>) -> str {
++    let out = ""
++    while move events.try_recv() is .Ok(e) {
++        out.push(match e {
++            .Head { head, .. } => "head ${head.status} ${head.packed} "
++            .Data { bytes, .. } => "data ${bytes.len()} "
++            .Done { bytes, .. } => "done ${bytes.len()} "
++            _ => "other "
++        })
++    }
++    out
++}
++
++/// Ask for something, and have its server answer with these bytes, in two pieces.
++priv fn answered(mut io: Io, raw: u64, url: str, stream: bool, packing: str, bytes: [u8]) needs { std.sys.Fs,
++    std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots } {
++    io.command(.Start { id: ReqId { raw }, req: Request { url: net.own(url), stream } })
++    let .Some(j) = io.ids.get_cloned(raw) else { return }
++    let headers: Vec<Header> = [Header { name: "cache-control", value: "max-age=1000" }]
++    if packing != "" { headers.push(Header { name: "content-encoding", value: net.own(packing) }) }
++    if !io.job_head(j, 200, "OK", headers, "http/1.1") { return }
++    io.job_body(j, bytes[..2])
++    io.job_body(j, bytes[2..])
++    io.job_end(j)
++}
++
++test "a shared network passes bodies on as they come, and its cache keeps them so" {
++    provide { std.sys.Host } {
++        let packed = std.compress.gzip.compress(std.bytes.of_str(std.text.repeat("lood ", 1000)))
++        let n = packed.len()
++        for stream in [false, true] {
++            with_network(Config { pass_bodies: true }, { mut io, at, events =>
++                answered(mut io, 1, "$at/a", stream, "gzip", packed)
++                assert said(events) == "head 200 gzip data 2 data ${n - 2} done 0 "
++                // The second time nobody is asked.
++                answered(mut io, 2, "$at/a", stream, "", [])
++                let again = if stream { "data $n done 0 " } else { "done $n " }
++                assert said(events) == "head 200 gzip $again"
++                answered(mut io, 3, "$at/b", stream, "", packed)
++                assert said(events) == "head 200  data 2 data ${n - 2} done 0 "
++            })
++        }
++        with_network(Config {}, { mut io, at, events =>
++            for raw in 1..3u64 {
++                answered(mut io, raw, "$at/a", false, "gzip", packed)
++                assert said(events) == "head 200  done 5000 "
++            }
++        })
++    }
++}
++
++priv fn urls_of(list: Vec<Issuer>) -> Vec<str> { list.map({ i => i.url.clone() }) }
++
++test "an intermediate certificate that didn't come is asked for again, and the list stays short" {
++    let list: Vec<Issuer> = [Issuer { url: "a", done_ns: 5 }, Issuer { url: "b", done_ns: 5, came: true }]
++    list.push(Issuer { url: "c" })
++    for url in ["a", "b", "c", "d"] { tidy_issuers(mut list, url, 4 + ISSUER_AGAIN) }
++    assert urls_of(list) == ["a", "b", "c"]
++    for url in ["d", "b", "c", "a"] { tidy_issuers(mut list, url, 5 + ISSUER_AGAIN) }
++    assert urls_of(list) == ["b", "c"]
++    for i in 2..ISSUERS { list.push(Issuer { url: "$i" }) }
++    tidy_issuers(mut list, "c", 6)
++    assert list.len() == ISSUERS
++    tidy_issuers(mut list, "new", 6)
++    assert list.len() == ISSUERS - 1 && list[0].url == "c"
++    list.push(Issuer { url: "new" })
++    // Nothing is taken out that somebody waits for.
++    tidy_issuers(mut list, "newer", 6)
++    assert list.len() == ISSUERS
++}
 --- a/netio/wire.blood
 +++ b/netio/wire.blood
-@@ -169,6 +169,10 @@
+@@ -23,41 +23,64 @@
+         if !io.conn_flush(ci) { return }
+     } else if g != NONE { io.groups[g.to_u64()].proto = .H1 }
+     if g != NONE { io.touch(g) }
++    io.made_room()
+ }
+ 
+-/// Hand waiting jobs to connections, and open more connections while they would help.
++/// Hand waiting jobs to connections, and open more connections while they would help. Where many pages share them, each
++/// has its own limits, and what one has never keeps another from having some.
+ pub fn Io.dispatch(mut io: Io, g: u32)
+     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
+     let gi = g.to_u64()
+     if io.groups[gi].paused || io.groups[gi].root_pending { return }
++    // Pages that can have no more here for now, or have enough on the way.
++    let sated: Vec<u64> = []
+     while !io.groups[gi].waiting.is_empty() {
+-        let best: u64 = 0
++        let best = io.groups[gi].waiting.len()
+         let rank: u32 = 99
+         for i in 0..io.groups[gi].waiting.len() {
+-            let req: view net.Request = io.jobs[io.groups[gi].waiting[i].to_u64()].req
+-            let r = request_rank(req)
++            let job: view Job = io.jobs[io.groups[gi].waiting[i].to_u64()]
++            if !sated.is_empty() && sated.contains(io.page_of(job.id)) { continue }
++            let r = request_rank(job.req)
+             if r < rank { rank = r; best = i }
+         }
++        if best == io.groups[gi].waiting.len() { return }
+         let j = io.groups[gi].waiting[best]
++        let page = io.page_of(io.jobs[j.to_u64()].id)
++        // Until we know how a server speaks one connection has to do, and with HTTP/2 it does for good.
++        let one = io.groups[gi].proto == .H2 || (io.groups[gi].proto == .Unknown && io.groups[gi].secure && io.config.http2)
++        let share = std.num.max(io.config.max_per_host.to_u64(), 1)
+         let connecting: u64 = 0
+         let usable: u64 = 0
++        let busy: u64 = 0
+         let pick = NONE
+         for k in 0..io.groups[gi].conns.len() {
+             let ci = io.groups[gi].conns[k]
+             let c = ci.to_u64()
+-            if io.conns[c].stage != .Ready { connecting += 1; usable += 1; continue }
++            if io.conns[c].stage != .Ready {
++                if one || io.conns[c].page == page { connecting += 1; usable += 1 }
++                continue
++            }
+             if !io.conns[c].h2.is_empty() {
+                 if io.conns[c].h2[0].draining() { continue }
+-                usable += 1
+-                if io.conns[c].streams.len() < H2_STREAMS { pick = ci; break }
+-            } else {
+-                usable += 1
+-                if io.conns[c].job == NONE && !io.conns[c].drain { pick = ci; break }
+-            }
++                let all = io.conns[c].streams.len()
++                let ours = if io.config.page_bits == 0 { all } else { io.streams_of(c, page) }
++                busy += ours
++                if all < H2_STREAMS && !io.conns[c].h2[0].full() { usable += 1; if pick == NONE { pick = ci } }
++                // A full one helps only whom it is mostly full of. Others would wait for strangers.
++                else if ours * 2 >= all { usable += 1 }
++            } else if io.conns[c].job == NONE {
++                if io.config.page_bits == 0 { usable += 1 }
++                if !io.conns[c].drain && pick == NONE { pick = ci }
++            } else if io.page_of(io.jobs[io.conns[c].job.to_u64()].id) == page { usable += 1; busy += 1 }
++        }
++        if io.config.page_bits != 0 && busy >= (if io.groups[gi].proto == .H2 { H2_STREAMS } else { share }) {
++            sated.push(page)
++            continue
+         }
+         if pick != NONE {
+             io.groups[gi].waiting.remove(best) ?? 0
+             io.jobs[j.to_u64()].conn = pick
++            io.conns[pick.to_u64()].page = NO_PAGE
+             if io.config.trace_transport {
+                 io.jobs[j.to_u64()].sent_ns = io.now
+                 io.jobs[j.to_u64()].reused = io.conns[pick].dispatched
+@@ -72,18 +95,60 @@
+             }
+             continue
+         }
+-        let limit: u64 = if io.groups[gi].proto == .H2 { 1 }
+-            else if io.groups[gi].proto == .Unknown && io.groups[gi].secure && io.config.http2 { 1 }
+-            else { std.num.max(io.config.max_per_host.to_u64(), 1) }
+-        if connecting >= io.groups[gi].waiting.len() || usable >= limit { return }
+-        if io.open >= MAX_SOCKETS {
+-            if !io.shut_idle() { return }
++        let wanting: u64 = 0
++        for w in io.groups[gi].waiting { if one || io.page_of(io.jobs[w.to_u64()].id) == page { wanting += 1 } }
++        if connecting >= wanting || usable >= (if one { 1 } else { share }) || !io.has_room(page) {
++            sated.push(page)
++            continue
+         }
+         let host = io.groups[gi].host.clone()
+         let secure = io.groups[gi].secure
+         if secure || (io.config.proxy_to(secure) is .Some(p) && p.scheme == "https") { io.load_roots() }
+-        let _ = io.conn_open(g, host, io.groups[gi].port, secure, NONE)
++        let _ = io.conn_open(g, host, io.groups[gi].port, secure, NONE, page)
++    }
++}
++
++/// No page has this number.
++priv const NO_PAGE: u64 = 0xffff_ffff_ffff_ffff
++
++/// Which page a request is from, where many share this network.
++pub fn Io.page_of(io: Io, id: net.ReqId) -> u64 { if io.config.page_bits == 0 { 0 } else { id.raw >> io.config.page_bits } }
++
++priv fn Io.streams_of(io: Io, c: u64, page: u64) -> u64 {
++    let n: u64 = 0
++    for s in io.conns[c].streams { if io.page_of(io.jobs[s.1.to_u64()].id) == page { n += 1 } }
++    n
++}
++
++/// How many connections are there for a page: those that work for it, and those it asked for that had no work yet. One
++/// that rests after that is there for everybody.
++priv fn Io.open_for(io: Io, page: u64) -> u64 {
++    let n: u64 = 0
++    for c in 0..io.conns.len_linear() {
++        if !io.conns[c].live { continue }
++        let works = if io.conns[c].stage != .Ready { io.conns[c].page == page }
++            else if io.conns[c].ws != NONE { io.page_of(io.sockets[io.conns[c].ws.to_u64()].id) == page }
++            else if io.conns[c].job != NONE { io.page_of(io.jobs[io.conns[c].job.to_u64()].id) == page }
++            else { io.conns[c].page == page || io.streams_of(c, page) > 0 }
++        if works { n += 1 }
++    }
++    n
++}
++
++/// Whether one more connection may be opened for a page. One that rests makes room when there are too many.
++pub fn Io.has_room(mut io: Io, page: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
++    if io.config.page_bits != 0 && io.open_for(page) >= io.config.max_page_open || io.open >= io.config.max_open && !io.shut_idle() {
++        io.short = true
++        return false
+     }
++    true
++}
++
++/// A connection has gone or has nothing to do: whoever could have none may try again.
++pub fn Io.made_room(mut io: Io) {
++    if !io.short { return }
++    io.short = false
++    for i in 0..io.groups.len() { if !io.groups[i].waiting.is_empty() { io.touch(i.to_u32()) } }
+ }
+ 
+ /// Make room by closing a connection nobody uses.
+@@ -169,6 +234,10 @@
      let _ = io.conn_flush(ci)
  }
  
@@ -2583,7 +3183,7 @@
  /// `false` when the server allows no more streams at once.
  priv fn Io.h2_send(mut io: Io, ci: u32, j: u32) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
      let c = ci.to_u64()
-@@ -180,7 +184,7 @@
+@@ -180,7 +249,7 @@
          http.H2Field.new(":path", url_target(io.jobs[ji].url))
      ]
      let headers = io.job_headers(ji, true)
@@ -2592,6 +3192,22 @@
      let out = std.bytes.Bytes.new()
      io.jobs[ji].sent = move headers
      let uploading = io.jobs[ji].req.non_replayable && !io.jobs[ji].preflight
+@@ -327,6 +396,7 @@
+         io.conns[c].deadline_ns = io.now + IDLE_NS
+         io.soon(io.conns[c].deadline_ns)
+         if io.conns[c].group != NONE { io.touch(io.conns[c].group) }
++        io.made_room()
+     } else { io.conn_shut(ci, true) }
+     if j != NONE { io.job_end(j) }
+ }
+@@ -343,6 +413,7 @@
+         io.soon(io.conns[c].deadline_ns)
+     }
+     if io.conns[c].group != NONE { io.touch(io.conns[c].group) }
++    io.made_room()
+ }
+ 
+ priv fn Io.h2_read(mut io: Io, ci: u32) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
 --- a/netio/worker_io.blood
 +++ b/netio/worker_io.blood
 @@ -36,6 +36,7 @@
@@ -2627,7 +3243,16 @@
      let secure = u.scheme == "wss"
      if (!secure && u.scheme != "ws") || u.host.is_empty() || u.fragment is .Some(_) || !u.userinfo.is_empty() {
          io.refuse(id, .BadUrl, "invalid WebSocket URL")
-@@ -45,7 +50,7 @@
+@@ -32,7 +37,7 @@
+     for b in BAD_PORTS { if b == port { io.refuse(id, .Blocked, "blocked port"); return } }
+     if !origin_allowed(io.config,u) || io.config.block.contains(.WebSocket) ||
+         host_in_list(bare_host(u.host), io.config.block_hosts) || request_blocked(io.config, u.host, "GET", .WebSocket) ||
+-        io.open >= MAX_SOCKETS {
++        !io.has_room(io.page_of(id)) {
+         io.refuse(id, .Blocked, "WebSocket refused by policy")
+         return
+     }
+@@ -45,11 +50,11 @@
      let nonce: [u8; 16] = [0u8; 16]
      io.rng.take(mut nonce)
      let host = u.host.clone()
@@ -2636,6 +3261,11 @@
      let slot = io.sockets.len()
      for i in 0..slot { if !io.sockets[i].live { slot = i; break } }
      if slot == io.sockets.len() { io.sockets.push(move state) } else { io.sockets[slot] = move state }
+-    let ci = io.conn_open(NONE, host, port, secure, slot.to_u32())
++    let ci = io.conn_open(NONE, host, port, secure, slot.to_u32(), io.page_of(id))
+     io.sockets[slot].ci = ci
+ }
+ 
 @@ -66,6 +71,19 @@
      }
  }

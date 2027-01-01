@@ -18,7 +18,7 @@ if [ "$what" = all ]; then [ -d engine/vendor ] || tools/vendor.sh engine; tools
 on 'mkdir -p ~/lood/build'
 if [ "$what" = all ]; then
   copy=$root/.cache/build/mac-$$; trap 'rm -rf -- "$copy"' EXIT; mkdir -p "$copy/engine"
-  cp -r engine/package.lock engine/workspace.blood engine/page engine/vendor "$copy/engine/"
+  cp -r engine/{package.lock,workspace.blood,page,link,keeper,vendor} "$copy/engine/"
   # It ends with an error, because there is no codesign here. What counts is whether the link was written down.
   (cd "$copy/engine" && REAL_CC=$BLOOD_CC BLOOD_CC=$root/tools/mac/capture-cc CAPTURE=$copy/link \
     blood-engine build page.main --target macos-arm64 -o lood-page) || true

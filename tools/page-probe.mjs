@@ -35,6 +35,7 @@
 // Without --asks every question is answered No at once.
 // Options: --size WxH  --scale S  --dark  --go (start without the URL and send it, as the window does)
 //   --early (begin with the steps at once)  --bin PATH  --out DIR  --quiet  --timeout MS
+//   --net PATH (where a `lood-net` listens, for the page to use)
 import net from 'node:net'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -42,9 +43,10 @@ import path from 'node:path'
 import zlib from 'node:zlib'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { frames, packed } from './page-wire.mjs'
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
-const opt = { w: 1280, h: 800, scale: 1, dark: 0, bin: path.join(root, 'out/lood-page'), out: '.', quiet: false, timeout: 30000 }
+const opt = { w: 1280, h: 800, scale: 1, dark: 0, bin: path.join(root, 'out/lood-page'), net: '', out: '.', quiet: false, timeout: 30000 }
 const rest = []
 for (let i = 2; i < process.argv.length; i++) {
   const a = process.argv[i]
@@ -55,6 +57,7 @@ for (let i = 2; i < process.argv.length; i++) {
   else if (a === '--early') opt.early = true
   else if (a === '--asks') opt.asks = true
   else if (a === '--bin') opt.bin = process.argv[++i]
+  else if (a === '--net') opt.net = process.argv[++i]
   else if (a === '--out') opt.out = process.argv[++i]
   else if (a === '--timeout') opt.timeout = +process.argv[++i]
   else if (a === '--quiet') opt.quiet = true
@@ -81,13 +84,8 @@ let onPicture = []
 let question = 0, list = 0, followed = 0
 let auto = true // answer `shown` at once
 
-const blank = { op: '', url: '', from: '', site: '', policy: '', text: '', key: '', code: '', vk: 0, buttons: 0, mods: 0, seq: 0, button: 0, count: 0, x: 0, y: 0, dx: 0, dy: 0, w: 0, h: 0, scale: 1, value: 0, at: 0, on: false, hush: false }
 function send(cmd) {
-  const body = Buffer.from(JSON.stringify({ ...blank, ...cmd }))
-  const head = Buffer.alloc(5)
-  head.writeUInt32LE(body.length, 0)
-  head[4] = 1
-  if (conn && !gone) conn.write(Buffer.concat([head, body]))
+  if (conn && !gone) conn.write(packed(cmd))
 }
 
 function got(kind, b) {
@@ -118,19 +116,7 @@ const hex = (n) => '#' + n.toString(16).padStart(6, '0')
 
 const server = net.createServer((c) => {
   conn = c
-  let chunks = [], have = 0
-  c.on('data', (d) => {
-    chunks.push(d); have += d.length
-    while (have >= 5) {
-      if (chunks[0].length < 5) chunks = [Buffer.concat(chunks)]
-      const need = 5 + chunks[0].readUInt32LE(0)
-      if (have < need) break
-      const all = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks)
-      chunks = all.length > need ? [all.subarray(need)] : []
-      have -= need
-      got(all[4], all.subarray(5, need))
-    }
-  })
+  c.on('data', frames(5, (all) => got(all[4], all.subarray(5))))
   c.on('close', () => { gone = true })
   c.on('error', () => { gone = true })
 })
@@ -438,7 +424,7 @@ async function step(s) {
 }
 
 server.listen(sock, async () => {
-  child = spawn(opt.bin, ['--socket', sock, '--width', opt.w, '--height', opt.h, '--scale', opt.scale, '--dark', opt.dark, ...(opt.go ? [] : [url])].map(String), { stdio: ['ignore', 'inherit', 'inherit'] })
+  child = spawn(opt.bin, ['--socket', sock, '--width', opt.w, '--height', opt.h, '--scale', opt.scale, '--dark', opt.dark, ...(opt.net ? ['--net', opt.net] : []), ...(opt.go ? [] : [url])].map(String), { stdio: ['ignore', 'inherit', 'inherit'] })
   child.on('exit', (code, sig) => { exit = sig ?? `code ${code}`; if (!gone) say('page process ended:', exit) })
   child.on('error', (e) => { exit = String(e) })
   let failed = false

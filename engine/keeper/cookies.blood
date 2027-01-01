@@ -1,0 +1,41 @@
+/// Cookies as lines of a journal, and back. The last line for a cookie counts.
+namespace keeper
+
+@derive(std.Json)
+struct CookieLine {
+    /// Unix seconds when it was set or removed.
+    at: i64
+    gone: bool = false
+    cookie: net.Cookie
+}
+
+/// A change as the jar gives it: one that is over already is a removal, and then what it was is nobody's business.
+fn cookie_line(c: net.Cookie, now: i64) -> str {
+    let gone = c.expires is .Some(t) && t <= now
+    let kept = c.clone()
+    // A cookie without a name must have a value, or the jar doesn't know it for one.
+    if gone { kept.value = if kept.name == "" { "-" } else { "" } }
+    std.json.encode(CookieLine { at: now, gone, cookie: move kept })
+}
+
+/// All that the jar has, as a file.
+fn cookie_lines(jar: net.Jar, now: i64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for c in jar.all(now) { out.push_str(cookie_line(c, now)); out.push_byte('\n') }
+    out
+}
+
+/// Put back what a file says, line by line in the order it happened. A line that can't be read is skipped: a crash can
+/// cut the last one short, and a disk can lose some in the middle.
+fn recall_cookies(mut jar: net.Jar, text: [u8]) {
+    let from: u64 = 0
+    while from < text.len {
+        let to = std.bytes.find_byte(text, from, text.len, '\n')
+        if (try std.json.decode_bytes<CookieLine>(text[from..to])).ok() is .Some(l) {
+            let c = l.cookie.clone()
+            if l.gone { c.expires = .Some(0) }
+            jar.put(move c, l.at)
+        }
+        from = to + 1
+    }
+}

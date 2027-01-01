@@ -3,6 +3,8 @@ namespace page
 
 struct Options {
     socket: str = ""
+    /// Where `lood-net` listens. "" is a network of the page's own, in memory and gone with it.
+    net: str = ""
     url: str = ""
     w: f32 = 1280.0
     h: f32 = 800.0
@@ -22,6 +24,7 @@ fn options(args: Vec<str>) -> Option<Options> {
         let v = args[i + 1].clone()
         match a {
             "--socket" => o.socket = move v
+            "--net" => o.net = move v
             "--width" => o.w = std.num.parse_f32(v) ?? return .None
             "--height" => o.h = std.num.parse_f32(v) ?? return .None
             "--scale" => o.scale = std.num.parse_f32(v) ?? return .None
@@ -57,7 +60,8 @@ fn lend(bells: std.sync.Channel<net.Bell>, bell: net.Bell) {
 }
 
 fn run(o: Options, settings: net.Config, zone: str, trace: bool, check: bool, fd: std.os.Fd)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process,
+          std.tasks.Tasks, std.os.Libc, std.sys.Stdio } {
     let poller = std.sys.Poll.open() ?? return
     let bell = match move (try poller.waker(std.sys.Token { raw: 1 })) {
         .Ok(w) => net.Bell.new(move w)
@@ -65,20 +69,30 @@ fn run(o: Options, settings: net.Config, zone: str, trace: bool, check: bool, fd
     }
     let net_bell = std.sync.Channel.unbounded<net.Bell>()
     let reader_bell = std.sync.Channel.unbounded<net.Bell>()
+    let line_bell = std.sync.Channel.unbounded<net.Bell>()
     lend(net_bell, bell)
     lend(reader_bell, bell)
+    lend(line_bell, bell)
     let todo = std.sync.Channel.unbounded<Cmd>()
     let todo_in = todo.sink()
     let cmds = std.sync.Channel.unbounded<net.Cmd>()
     let events = std.sync.Channel.unbounded<net.Event>()
     let boot = std.sync.Channel.unbounded<net.Boot>()
+    // With a `lood-net` the page's own network hears only what is left for it.
+    let own = std.sync.Channel.unbounded<net.Cmd>()
+    let own_in = own.sink()
+    let own_boot = std.sync.Channel.unbounded<net.Boot>()
     let out = std.sync.Channel.unbounded<Vec<u8>>()
     let tx = cmds.sink()
     let events_in = events.sink()
     let glass = std.sync.Mutex.new(Glass { trace })
     let nudges = std.sync.Channel.unbounded<u64>()
     scope {
-        let net_task = fork { network(settings, cmds, events_in, boot, net_bell) }
+        let net_task = fork {
+            if o.net == "" { network(settings, cmds, events_in, boot, net_bell) }
+            else { network(settings, own, events_in, own_boot, net_bell) }
+        }
+        let line = fork { if o.net != "" { keep_line(o.net, cmds, events_in, boot, own_in, own_boot, line_bell) } }
         let reader = fork { read_commands(fd, glass, nudges, todo_in, events_in, reader_bell) }
         let speaker = fork { speak(fd, glass, out, events_in) }
         let glazier = fork { glaze(fd, glass, nudges) }
@@ -105,6 +119,7 @@ fn run(o: Options, settings: net.Config, zone: str, trace: bool, check: bool, fd
         std.os.exit(0)
         p.close()
         std.sync.Channel.close(cmds)
+        std.tasks.Task.join_ok(move line)
         let _ = std.tasks.Task.join_ok(move net_task)
         std.tasks.Task.join_ok(move reader)
         std.sync.Channel.close(out)
@@ -116,11 +131,15 @@ fn run(o: Options, settings: net.Config, zone: str, trace: bool, check: bool, fd
     nudges.release()
     events_in.release()
     cmds.release()
+    own_in.release()
+    own.release()
     out.release()
     todo_in.release()
     todo.release()
     std.sync.Channel.close_drain(move boot, { move b => b.release() })
+    std.sync.Channel.close_drain(move own_boot, { move b => b.release() })
     std.sync.Channel.close_drain(move net_bell, { move b => b.release() })
+    std.sync.Channel.close_drain(move line_bell, { move b => b.release() })
     std.sync.Channel.close_drain(move reader_bell, { move b => b.release() })
     bell.release()
     let _ = try std.sys.Poll.close(mut poller)
@@ -129,7 +148,8 @@ fn run(o: Options, settings: net.Config, zone: str, trace: bool, check: bool, fd
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let .Some(o) = options(std.os.args()) else {
-            std.sys.Stdio.eprintln("usage: lood-page --socket PATH --width W --height H --scale S --dark 0|1 [URL]")
+            let size = "--width W --height H --scale S --dark 0|1"
+            std.sys.Stdio.eprintln("usage: lood-page --socket PATH $size [--net PATH] [URL]")
             return 2
         }
         let cache = std.path.join(std.sys.Env.var("XDG_CACHE_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? "/tmp", ".cache"), "lood")

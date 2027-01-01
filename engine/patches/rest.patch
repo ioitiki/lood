@@ -405,9 +405,97 @@
      v
  }
  pub fn WebSocket_url(rt: js.Runtime, this: Handle) -> str { rt.host.slots.web_socket.at[this.ix].url.clone() }
+--- a/net/csp_origin.blood
++++ b/net/csp_origin.blood
+@@ -1,7 +1,7 @@
+ /// Shared by document policy checks and the network thread before redirects.
+ namespace net
+ 
+-@derive(Eq)
++@derive(Eq, std.Json)
+ pub struct CspOrigin { pub scheme: str = "", pub host: str = "", pub port: str = "" }
+ 
+ priv fn csp_default_port(scheme: str) -> str {
+@@ -61,7 +61,7 @@
+ 
+ /// Each enforced policy must allow the origin. CSP path restrictions apply
+ /// to the initial request only. A redirect still checks scheme, host and port.
+-@derive(Eq)
++@derive(Eq, std.Json)
+ pub struct CspRedirectPolicy {
+     pub own: CspOrigin
+     pub sources: Vec<Vec<str>> = []
 --- a/net/protocol.blood
 +++ b/net/protocol.blood
-@@ -228,7 +228,7 @@
+@@ -5,7 +5,7 @@
+ /// has one place to live.
+ namespace net
+ 
+-@derive(Copy, Eq, Hash, Show)
++@derive(Copy, Eq, Hash, Show, std.Json)
+ pub struct ReqId { pub raw: u64 }
+ 
+ pub const FONT_CACHE: str = "fonts.idx"
+@@ -16,33 +16,33 @@
+ pub enum Dest { Document, Frame, Style, Script, Image, Font, Media, Fetch, Xhr, Worker, WebSocket, Other }
+ 
+ /// `fetch`'s `mode` and `credentials`.
+-@derive(Copy, Eq, Show)
++@derive(Copy, Eq, Show, std.Json)
+ pub enum Mode { Navigate, SameOrigin, NoCors, Cors }
+ 
+-@derive(Copy, Eq, Show)
++@derive(Copy, Eq, Show, std.Json)
+ pub enum Credentials { Omit, SameOrigin, Include }
+ 
+-@derive(Copy, Eq, Show)
++@derive(Copy, Eq, Show, std.Json)
+ pub enum Redirect { Follow, Error, Manual }
+ 
+ /// `fetch`'s `cache`. `Default` follows the response headers.
+-@derive(Copy, Eq, Show)
++@derive(Copy, Eq, Show, std.Json)
+ pub enum CacheMode { Default, NoStore, Reload, NoCache, ForceCache, OnlyIfCached }
+ 
+ @derive(std.Json, Eq)
+ pub struct Header { pub name: str, pub value: str }
+ 
+ /// Scheduling hint within an origin; never changes the resource type or policy.
+-@derive(Copy, Eq)
++@derive(Copy, Eq, std.Json)
+ pub enum Priority { High, Auto, Low }
+ 
+ /// How the asking page and the target relate, worst over a redirect chain.
+-@derive(Copy, Eq, Ord, Show)
++@derive(Copy, Eq, Ord, Show, std.Json)
+ pub enum SiteRel { Same, SameSite, Cross }
+ 
+ /// When inspection splits a redirect into observable hops, keep the same
+ /// CORS, cookie, total deadline and redirect-limit policy as one I/O job.
+-@derive(Copy)
++@derive(Copy, std.Json)
+ pub struct Chain {
+     /// Whether this request was initiated by an HTTPS document. This is separate
+     /// from CORS origin state so opaque/sandboxed and inherited clients retain it.
+@@ -117,7 +117,7 @@
+     pub stream: bool = false
+ }
+ 
+-@derive(Copy, Eq, Show)
++@derive(Copy, Eq, Show, std.Json)
+ pub enum ErrorKind {
+     BadUrl, Dns, Connect, Tls, Certificate, Proxy, ProxyAuth, Protocol, Timeout, TooLarge, TooManyRedirects
+     /// Refused by policy: a private address, a blocked type or host.
+@@ -186,6 +186,8 @@
+     pub cors: bool = false
+     /// The jar took cookies from this exchange, though a script's answer doesn't show them.
+     pub cookies: bool = false
++    /// The `Content-Encoding` that the bytes after this still have, with `Config.pass_bodies`. "" for none.
++    pub packed: str = ""
+ }
+ 
+ pub enum Cmd {
+@@ -228,7 +230,7 @@
      /// that can't be written is no error, and the file is replaced whole or not at all.
      LoadCache { id: ReqId, name: str }
      SaveCache { name: str, bytes: Vec<u8> }
@@ -416,7 +504,7 @@
      WsSend { id: ReqId, text: bool, bytes: Vec<u8> }
      WsClose { id: ReqId, code: u16, reason: str }
      /// Only changes the configured proxy. Never attach these to a request.
-@@ -303,6 +303,12 @@
+@@ -303,6 +305,12 @@
      pub http_only: bool = false
      /// "Strict", "Lax", "None" or "" when the server didn't say.
      pub same_site: str = ""
@@ -429,7 +517,23 @@
  }
  
  pub struct Proxy {
-@@ -371,6 +377,9 @@
+@@ -349,6 +357,15 @@
+     pub max_body: u64 = 67_108_864
+     pub max_redirects: u32 = 20
+     pub max_per_host: u32 = 6
++    /// How many connections may be open.
++    pub max_open: u64 = 512
++    /// For a network that many pages share, where none may take what all need. The number of a request has its page from
++    /// this bit on, and every page has `max_per_host` for itself and no more than `max_page_open` in all. 0: one page.
++    pub page_bits: u32 = 0
++    pub max_page_open: u64 = 512
++    /// Also for such a network: every body goes on as it comes, still packed (see `Head.packed`), even if it was asked for
++    /// as a whole. Who asked puts it together and unpacks it. The cache keeps it as it came.
++    pub pass_bodies: bool = false
+     /// Accept bad certificates. Off unless the user asks.
+     pub insecure: bool = false
+     /// For runs that must repeat: initial page date in Unix milliseconds; 0 for real time.
+@@ -371,6 +388,9 @@
      pub cache_bytes: u64 = 67_108_864
      /// Also keep cacheable responses in this directory. "" for memory only.
      pub cache_dir: str = ""

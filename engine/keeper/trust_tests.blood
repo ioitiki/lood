@@ -1,0 +1,79 @@
+namespace keeper
+
+const KEY: [u8; 4] = [1, 2, 3, 4]
+
+test "a ticket is good for its site and its kind, and only from here" {
+    let t = ticket(KEY, "d", "https://a.test")
+    assert ticket_site(KEY, "d", t) == .Some("https://a.test")
+    assert ticket_site(KEY, "f", t) is .None
+    assert ticket_site([9u8], "d", t) is .None
+    let parts = t.split(" ")
+    assert ticket_site(KEY, "d", "d ${parts[1]} https://b.test") is .None
+    for bad in ["", "d", "d  ", "d x https://a.test", "$t ", " $t"] { assert ticket_site(KEY, "d", bad) is .None }
+}
+
+test "what a page shows of an earlier lood-net is believed when it is ours" {
+    let t = Trust {}
+    let good = ticket(KEY, "d", "https://a.test")
+    t.recall(KEY, link.Hello { documents: [good.clone(), ticket([7u8], "d", "https://b.test")],
+        frames: [ticket(KEY, "f", "https://c.test"), good] })
+    assert t.documents == ["https://a.test"]
+    assert t.frames == ["https://c.test"]
+}
+
+test "only documents and frames count as delivered" {
+    let t = Trust {}
+    assert t.delivered(KEY, .Document, "https://www.a.test/x?y#z").starts_with("d ")
+    assert t.delivered(KEY, .Frame, "https://f.test/").starts_with("f ")
+    assert t.delivered(KEY, .Xhr, "https://x.test/") == ""
+    assert t.delivered(KEY, .Document, "data:,x") == ""
+    assert t.is_top("https://a.test/") && t.is_open("https://other.a.test/")
+    assert !t.is_top("https://f.test/") && t.is_open("https://f.test/")
+    // Another scheme is another site.
+    assert !t.is_open("http://a.test/")
+    assert !t.is_open("https://x.test/") && !t.is_open("") && !t.is_open("about:blank")
+}
+
+test "a request under a page that is there stays as it is" {
+    let t = Trust {}
+    let _ = t.delivered(KEY, .Document, "https://a.test/")
+    let r = net.Request { url: "https://b.test/", dest: .Image, referrer: "https://a.test/p" }
+    t.judge(mut r)
+    assert r.top == "" && r.above.is_empty()
+    let f = net.Request { url: "https://b.test/", dest: .Xhr, referrer: "https://frame.test/", top: "https://a.test/p",
+        above: ["https://m.test/"] }
+    t.judge(mut f)
+    assert f.top == "https://a.test/p" && f.above == ["https://m.test/"]
+}
+
+test "a request under a page that isn't there is a stranger's" {
+    let t = Trust {}
+    let _ = t.delivered(KEY, .Document, "https://a.test/")
+    let _ = t.delivered(KEY, .Frame, "https://f.test/")
+    for r in [net.Request { url: "https://b.test/", dest: .Xhr, referrer: "https://b.test/" }
+        net.Request { url: "https://f.test/", dest: .Xhr, referrer: "https://f.test/" }
+        net.Request { url: "https://b.test/", dest: .Image }
+        net.Request { url: "https://b.test/", dest: .Frame, referrer: "https://a.test/", top: "https://b.test/" }] {
+        let judged = r.clone()
+        t.judge(mut judged)
+        assert judged.top == NOWHERE && judged.above == [NOWHERE]
+    }
+    let d = net.Request { url: "https://b.test/", dest: .Document, referrer: "https://b.test/" }
+    t.judge(mut d)
+    assert d.top == "" && d.above.is_empty()
+}
+
+test "a script sees cookies only where the page is" {
+    let t = Trust {}
+    let _ = t.delivered(KEY, .Document, "https://a.test/")
+    let _ = t.delivered(KEY, .Frame, "https://f.test/")
+    assert t.judge_cookie("https://bank.test/", "https://bank.test/", []) is .None
+    assert t.judge_cookie("https://a.test/x", "https://a.test/x", []) is .Some((top, above))
+        && top == "https://a.test/x" && above.is_empty()
+    assert t.judge_cookie("https://f.test/", "https://a.test/", []) is .Some((top, above)) && top == "https://a.test/"
+        && above.is_empty()
+    assert t.judge_cookie("https://f.test/", "https://f.test/", []) is .Some((top, above)) && top == NOWHERE
+        && above == [NOWHERE]
+    assert t.judge_origin("https://a.test") == "https://a.test"
+    assert t.judge_origin("https://bank.test") == "null"
+}

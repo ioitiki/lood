@@ -1,0 +1,13 @@
+/// `lood-net`: the network of all pages of one profile, and what of it is kept.
+Package {
+    name: "keeper"
+    entry: "keeper.main"
+    caps: [.Clock, .Fs, .Net, .Process, .Env, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "base" }
+        Dep { name: "link" }
+        Dep { name: "net" }
+        Dep { name: "netio", caps: [.Clock, .Fs, .Net, .Process, .Env, .Random, .Scheduler] }
+    ]
+    ffi: Ffi { symbols: ["getrlimit", "setrlimit"] }
+}
