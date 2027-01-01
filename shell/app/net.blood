@@ -25,7 +25,8 @@ priv const NET_FORGOT: u8 = 65
 /// How to start it and where it listens. Without a `program` nothing is kept, and pages don't hear of any.
 pub struct NetPlan { program: str = "", path: str = "", profile: str = "", cache: str = "" }
 
-priv struct Wish { n: u64, site: str, due: u64, told: bool = false }
+/// `told`: it took too long, and whoever had it has heard that it didn't work.
+priv struct Wish { n: u64, site: str, due: u64, sent: bool = false, told: bool = false }
 
 pub struct Net {
     plan: NetPlan
@@ -42,7 +43,7 @@ pub struct Net {
     inbox: Vec<u8> = []
     outbox: Vec<u8> = []
     blocked: bool = false
-    /// What is to be forgotten and isn't yet, as far as anyone has said.
+    /// What is to be forgotten and isn't yet, as far as `lood-net` has said.
     wishes: Vec<Wish> = []
     next: u64 = 1
 }
@@ -115,6 +116,65 @@ priv fn Net.despairs(mut n: Net, over: bool) -> bool {
     news
 }
 
+/// `site` is to be forgotten. False when nobody keeps anything.
+fn Net.wish(mut n: Net, site: str, now: u64) -> bool {
+    if n.plan.program == "" { return false }
+    n.wishes.push(Wish { n: n.next, site: site.clone(), due: now + NET_PATIENCE })
+    n.next += 1
+    // Someone looks on: no time for a long pause between two tries.
+    if !n.up { n.due = now; n.wait = NET_FIRST }
+    true
+}
+
+/// There is something to be asked for, and someone to ask.
+fn Net.waits(n: Net) -> bool { n.up && n.wishes.find_index({ w => !w.sent }) is .Some(_) }
+
+/// Someone is still to hear what became of a wish.
+fn Net.owes(n: Net) -> bool { n.wishes.find_index({ w => !w.told }) is .Some(_) }
+
+fn Net.utter(mut n: Net) {
+    for i in 0..n.wishes.len() {
+        if n.wishes[i].sent { continue }
+        n.wishes[i].sent = true
+        let text = std.json.encode(NetWish { op: "forget", site: n.wishes[i].site.clone() })
+        n.outbox.push_bytes(net_frame(NET_FORGET, n.wishes[i].n, text))
+    }
+}
+
+/// The sites of wishes that have waited long enough. What `lood-net` has heard may still be done, and then the pages
+/// have to start anew once more. The others are off: whoever has read that it didn't work mustn't be signed out later.
+fn Net.overdue(mut n: Net, now: u64) -> Vec<str> {
+    let late: Vec<str> = []
+    for i in 0..n.wishes.len() {
+        if n.wishes[i].told || now < n.wishes[i].due { continue }
+        n.wishes[i].told = true
+        late.push(n.wishes[i].site.clone())
+    }
+    n.wishes.retain { w => w.sent || !w.told }
+    late
+}
+
+/// Nobody waits for longer than `till`.
+fn Net.hasten(mut n: Net, till: u64) {
+    for i in 0..n.wishes.len() { n.wishes[i].due = std.num.min<u64>(n.wishes[i].due, till) }
+}
+
+/// What to say of wish `id` now that there is an answer, if that is news.
+fn Net.answered(mut n: Net, id: u64, ok: bool) -> Option<(str, Forgotten)> {
+    let .Some(i) = n.wishes.find_index({ w => w.n == id }) else { return .None }
+    let w = n.wishes.remove(i) catch { _ => return .None }
+    if w.told && !ok { return .None }
+    .Some((w.site, if ok { Forgotten.Done } else { Forgotten.Failed }))
+}
+
+/// The line is gone, and with it whatever was on it. The next one hears again what someone still waits for.
+fn Net.lost(mut n: Net) {
+    n.inbox = []
+    n.outbox = []
+    n.wishes.retain { w => !w.told }
+    for i in 0..n.wishes.len() { n.wishes[i].sent = false }
+}
+
 /// When there is something to do even if nobody rings.
 fn Net.alarm(n: Net) -> Option<u64> {
     let at = std.u64.MAX
@@ -137,32 +197,15 @@ priv struct NetWish { op: str, site: str }
 @derive(std.Json)
 priv struct NetWord { ok: bool = false }
 
-/// Forget `site`, and say when that is done. It stays to be done if nobody can do it yet: whoever wanted to be signed out
-/// must not find himself signed in again.
-priv fn net_forget(mut h: Hub, line: Vec<std.os.Fd>, mut poller: std.sys.Poller, site: str, now: u64) needs { std.os.Libc, std.sys.Poll } {
-    if h.net.plan.program == "" { h.news.push(.Forgot { site: site.clone(), how: .Nothing }); return }
-    let w = Wish { n: h.net.next, site: site.clone(), due: if h.net.serves() { now + NET_PATIENCE } else { now } }
-    h.net.next += 1
-    if h.net.up {
-        h.net.outbox.push_bytes(w.frame())
-        net_write(mut h, line, mut poller)
-    }
-    h.net.wishes.push(w)
-}
-
-priv fn Wish.frame(w: Wish) -> Vec<u8> { net_frame(NET_FORGET, w.n, std.json.encode(NetWish { op: "forget", site: w.site.clone() })) }
-
-/// What is due: another try to reach it, and an answer for those who have waited long enough.
+/// What is due: another try to reach it, a wish, and an answer for those who have waited long enough.
 priv fn net_turn(mut h: Hub, mut line: Vec<std.os.Fd>, mut poller: std.sys.Poller) needs { std.os.Libc, std.sys.Poll, std.sys.Process, std.sys.ProcSys } {
     if h.net.plan.program == "" { return }
     let now = std.perf.now_ns()
     net_reap(mut h, now)
     if !h.net.up && now >= h.net.due { net_try(mut h, mut line, mut poller, now) }
-    for i in 0..h.net.wishes.len() {
-        if h.net.wishes[i].told || now < h.net.wishes[i].due { continue }
-        h.net.wishes[i].told = true
-        h.news.push(.Forgot { site: h.net.wishes[i].site.clone(), how: if h.net.up { .Failed } else { .Nothing } })
-    }
+    // Not while a page that was ended for it can still say something.
+    if h.net.waits() && h.dead.is_empty() { h.net.utter(); net_write(mut h, line, mut poller) }
+    for site in move h.net.overdue(now) { h.news.push(.Forgot { site: move site, how: .Failed }) }
 }
 
 priv fn net_reap(mut h: Hub, now: u64) needs { std.sys.ProcSys } {
@@ -176,7 +219,7 @@ priv fn net_reap(mut h: Hub, now: u64) needs { std.sys.ProcSys } {
     net_fell(mut h, now)
 }
 
-priv fn net_fell(mut h: Hub, now: u64) { if h.net.fell(now) { h.news.push(.Keeps { on: false }) } }
+priv fn net_fell(mut h: Hub, now: u64) { if h.net.fell(now) { h.news.push(.Unkept) } }
 
 /// Whoever answers at the socket is the right one. Only when nobody does, and none is on the way, one is started. It
 /// ends at once should there be another that isn't listening yet, or not any more.
@@ -188,15 +231,14 @@ priv fn net_try(mut h: Hub, mut line: Vec<std.os.Fd>, mut poller: std.sys.Poller
                 line.push_linear(move fd)
                 h.net.up = true
                 h.net.since = now
-                if h.net.hopeless { h.net.hopeless = false; h.news.push(.Keeps { on: true }) }
+                h.net.hopeless = false
                 h.net.outbox = net_frame(NET_HELLO, 0, "{\"v\":1,\"role\":\"window\"}")
-                for w in h.net.wishes { h.net.outbox.push_bytes(w.frame()) }
                 net_write(mut h, line, mut poller)
                 return
             }
         }
         .Err(_) => {
-            if h.net.missed(now) { h.news.push(.Keeps { on: false }) }
+            if h.net.missed(now) { h.news.push(.Unkept) }
             if h.net.pid == 0 { net_start(mut h, now) }
         }
     }
@@ -244,18 +286,11 @@ priv fn net_read(mut h: Hub, line: Vec<std.os.Fd>) -> bool needs { std.os.Libc }
             let (kind, n) = (h.net.inbox[4], std.bytes.load_u64_le(h.net.inbox, 5))
             if kind == NET_FORGOT {
                 let ok = match try std.json.decode_bytes<NetWord>(h.net.inbox.view_of()[NET_HEAD..NET_HEAD + length]) { .Ok(word) => word.ok, .Err(_) => false }
-                net_answer(mut h, n, ok)
+                if h.net.answered(n, ok) is .Some(x) { h.news.push(.Forgot { site: x.0.clone(), how: x.1 }) }
             }
             h.net.inbox.consume(NET_HEAD + length)
         }
     }
-}
-
-priv fn net_answer(mut h: Hub, n: u64, ok: bool) {
-    let .Some(i) = h.net.wishes.find_index({ w => w.n == n }) else { return }
-    let w = h.net.wishes[i]
-    if !w.told { h.news.push(.Forgot { site: w.site.clone(), how: if ok { .Done } else { .Failed } }) }
-    let _ = try h.net.wishes.remove(i)
 }
 
 priv fn net_write(mut h: Hub, line: Vec<std.os.Fd>, mut poller: std.sys.Poller) needs { std.os.Libc, std.sys.Poll } {
@@ -284,8 +319,7 @@ priv fn net_lose(mut h: Hub, mut line: Vec<std.os.Fd>, mut poller: std.sys.Polle
     let now = std.perf.now_ns()
     h.net.up = false
     h.net.blocked = false
-    h.net.inbox = []
-    h.net.outbox = []
+    h.net.lost()
     // One that had held for a while is soon back. One that falls each time it is up is not to be hurried.
     if now - h.net.since > NET_LAST { h.net.wait = NET_FIRST }
     h.net.since = now

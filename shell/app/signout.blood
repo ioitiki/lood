@@ -1,5 +1,6 @@
-/// Signing out, of one site or of all. Another program keeps what signs people in: it is told to forget, and once it has,
-/// the pages load again. Of all can't be undone, so the window asks first, as a page would, but in its own name.
+/// Signing out, of one site or of all. Another program keeps what signs people in, and is told to forget it. Pages have
+/// things of their own, so they end before that and start anew once it is done. Of all can't be undone, so the window asks
+/// first, as a page would, but in its own name.
 namespace lood
 
 /// What the tab that is meant belongs to, if someone could be signed in there.
@@ -9,9 +10,71 @@ fn St.site_here(s: St) -> str {
     if url.starts_with("https://") || url.starts_with("http://") { s.tabs[i].site.clone() } else { "" }
 }
 
+/// Of `site`, or of all when it is empty. A page that went on could put back what signs it in, and it has more that
+/// nobody else can forget: what the site stored, the pages kept for the way back, and when `lood-net` wasn't there, cookies.
+fn St.sign_out(mut s: St, site: str) {
+    s.outs.push(site.clone())
+    s.end_pages(site)
+    s.orders.push(.Forget { site: site.clone() })
+}
+
+priv fn St.end_pages(mut s: St, site: str) {
+    for i in 0..s.tabs.len() {
+        let t: view Tab = s.tabs[i]
+        if !t.live || t.held || t.url == "" { continue }
+        if site == "" || t.site == site { s.renew(i) }
+        // What someone does elsewhere by now isn't to be lost for it. There is time for that when the tab comes back.
+        else if t.has_been(site) && !t.stale.contains(site) { s.tabs[i].stale.push(site.clone()) }
+    }
+}
+
+/// The page of a tab ends, whatever it has to say to that, and another is to start at the same address.
+fn St.renew(mut s: St, i: u64) {
+    s.orders.push(.Close { tab: s.tabs[i].id })
+    s.rest(i)
+    s.tabs[i].held = true
+    s.tabs[i].loading = true
+    s.tabs[i].progress = 0.0
+    s.tabs[i].caret = .None
+    s.tabs[i].used = false
+}
+
+/// Nobody is there any more who asks, looks for something or has a menu.
+fn St.rest(mut s: St, i: u64) {
+    let id = s.tabs[i].id
+    s.tabs[i].ask.open = false
+    s.tabs[i].find.open = false
+    if s.choosing(id) { s.choice.open = false }
+    if s.over == id { s.tip = "" }
+    s.hush(id)
+}
+
+/// Sooner they would only come back signed in.
+fn St.start_held(mut s: St) {
+    for i in 0..s.tabs.len() {
+        if !s.tabs[i].held { continue }
+        let site = s.tabs[i].site.clone()
+        if s.outs.find_index({ o => o == "" || o == site }) is .Some(_) { continue }
+        s.tabs[i].held = false
+        s.tabs[i].live = false
+        s.wake(s.tabs[i].id)
+    }
+}
+
+/// More sites than this are as good as all.
+priv const MOST_BEEN: u64 = 200
+
+fn Tab.has_been(t: Tab, site: str) -> bool { t.been.len() >= MOST_BEEN || t.been.contains(site) }
+
+/// Its page is one of `site` now.
+fn St.arrive(mut s: St, i: u64, site: str) {
+    s.tabs[i].site = site.clone()
+    if site == "" { return }
+    if !s.tabs[i].has_been(site) { s.tabs[i].been.push(site.clone()) }
+    if s.tabs[i].stale.contains(site) { s.renew(i) }
+}
+
 fn St.sign_out_all(mut s: St) {
-    // With nothing to lose there is nothing to be sure of.
-    if !s.keeps { s.orders.push(.Forget { site: "" }); return }
     // What Enter does can be seen from the start.
     s.sure = Ask { kind: "confirm", open: true, due: s.now + HASTE_NS, pick: .No, moved: true }
 }
@@ -19,7 +82,7 @@ fn St.sign_out_all(mut s: St) {
 fn St.be_sure(mut s: St, how: Reply) {
     if !s.sure.open || !s.sure.seen || s.now < s.sure.due { return }
     s.sure.open = false
-    if how == .Yes { s.orders.push(.Forget { site: "" }) }
+    if how == .Yes { s.sign_out("") }
 }
 
 /// Enter and Escape.
@@ -47,22 +110,18 @@ fn sure_reply(e: ui.InputEvent) -> ui.Reply<Msg> {
 const UNKEPT: str = "Sign-ins can't be kept right now"
 
 /// The one line about it. Saying it again each time would help nobody.
-fn St.hear_keeps(mut s: St, on: bool) {
-    s.keeps = on
-    if on || s.unkept { return }
+fn St.hear_unkept(mut s: St) {
+    if s.unkept { return }
     s.unkept = true
     s.word = UNKEPT
 }
 
-/// It is forgotten, or there was nothing to forget. What is live shows that someone was signed in, until it loads again.
+/// It is forgotten, or there was nothing to forget, or it didn't work.
 fn St.signed_out(mut s: St, site: str, how: Forgotten) {
+    if s.outs.find_index({ o => o == site }) is .Some(k) { let _ = try s.outs.remove(k) }
     if how == .Failed { s.word = "Signing out didn't work. Try again."; return }
-    for i in 0..s.tabs.len() {
-        if !s.tabs[i].live || s.tabs[i].url == "" || site != "" && s.tabs[i].site != site { continue }
-        // To its address, and not once more with the form it may be the answer to.
-        let url = s.tabs[i].url.clone()
-        s.tell(s.tabs[i].id, Cmd { op: "go", url })
-    }
+    // One that someone opened meanwhile has come signed in. So have all when this took longer than anyone waited for.
+    s.end_pages(site)
     s.word = if how == .Nothing { "Nothing is kept right now" } else if site == "" { "Signed out everywhere" } else { "Signed out of $site" }
 }
 

@@ -1580,6 +1580,8 @@ test "the question has the keyboard, and gives it back" {
         d.key(mut s, key)
         if out { assert s.sure.open; d.key(mut s, .Enter) }
         assert !s.sure.open && signs_out(s) == out
+        // The pages come back once that is done.
+        if out { s.signed_out("", .Done); s.settle() }
         d.send_in(mut s, .Commit { text: "x" })
         assert keys_told(s) == 1
     }

@@ -8,6 +8,8 @@ priv fn cursor_of(name: str) -> ui.PointerCursor {
 /// Take in what a page said.
 fn hear(mut s: St, tab: u64, n: Note) {
     let .Some(i) = s.find(tab) else { return }
+    // It said so before it was ended.
+    if s.tabs[i].held { return }
     if n.op == "state" {
         // A page that has not been told where to go yet says so; the tab knows better.
         if n.url == "" || n.url == "about:blank" && s.tabs[i].url != n.url { return }
@@ -20,7 +22,6 @@ fn hear(mut s: St, tab: u64, n: Note) {
             s.tabs[i].title = cut(n.title, MOST_TITLE)
         }
         if !same { s.leave_site(i) }
-        s.tabs[i].site = cut(n.site, MOST_TITLE)
         s.changed = true
         // What was looked for was in the page before.
         if n.loading && (!s.tabs[i].loading || n.url != s.tabs[i].url || n.progress < s.tabs[i].progress) { s.find_shut(i); s.hush(tab) }
@@ -36,6 +37,7 @@ fn hear(mut s: St, tab: u64, n: Note) {
         s.tabs[i].bg = n.bg & 0xffffff
         s.take_tint(i, if n.tint > 0xffffff { NO_TINT } else { n.tint })
         if !n.loading && n.error == "" { remember(mut s, n.url, s.tabs[i].title.clone()) }
+        s.arrive(i, cut(n.site, MOST_TITLE))
     } else if n.op == "hover" {
         s.tabs[i].link = cut(n.url, MOST_URL)
         s.tabs[i].link_from = whence_of(n)
@@ -113,6 +115,7 @@ priv fn remember(mut s: St, url: str, title: str) {
 /// A picture goes to the graphics card, and the page hears that it may paint the next.
 priv fn hang(mut s: St, mut sh: ui.Window, tab: u64, kind: u8, body: Vec<u8>) needs { ui.WindowHost } {
     let .Some(i) = s.find(tab) else { return }
+    if s.tabs[i].held { return }
     let b: [u8] = body.view_of()[5..]
     if b.len() < 8 { return }
     let w = std.bytes.load_u32_le(b, 0).to_u64()
@@ -300,15 +303,11 @@ priv fn window_loop(mut s: St, post: Shared<Mutex<Vec<Post>>>, bell: std.sys.Wak
                         s.tabs[i].live = false
                         s.tabs[i].loading = false
                         s.tabs[i].error = why
-                        s.tabs[i].ask.open = false
-                        s.tabs[i].find.open = false
-                        if s.choosing(tab) { s.choice.open = false }
-                        if s.over == tab { s.tip = "" }
-                        s.hush(tab)
+                        s.rest(i)
                     }
                 }
                 .Forgot { site, how } => s.signed_out(site, how)
-                .Keeps { on } => s.hear_keeps(on)
+                .Unkept => s.hear_unkept()
             }
         }
         s.look()
@@ -332,11 +331,7 @@ priv fn window_loop(mut s: St, post: Shared<Mutex<Vec<Post>>>, bell: std.sys.Wak
         s.spent.clear()
         s.clip = .None
         s.want_paste = 0
-        if !s.orders.is_empty() {
-            let out = std.mem.replace(mut s.orders, [])
-            Shared.with_mutex(post, { mut p => for o in move out { p[0].orders.push(move o) } })
-            bell.wake()
-        }
+        hand_over(mut s, post, bell)
         if news { r.invalidate(ui.app.MAIN) }
         // The first pages start once the window knows how large it is.
         if !sized {
@@ -357,6 +352,15 @@ priv fn window_loop(mut s: St, post: Shared<Mutex<Vec<Post>>>, bell: std.sys.Wak
             save_session(session, s, mut saved)
         }
     }
+    // What was asked for just before the window closed: to sign out, say.
+    hand_over(mut s, post, bell)
+}
+
+priv fn hand_over(mut s: St, post: Shared<Mutex<Vec<Post>>>, bell: std.sys.Waker) {
+    if s.orders.is_empty() { return }
+    let out = std.mem.replace(mut s.orders, [])
+    Shared.with_mutex(post, { mut p => for o in move out { p[0].orders.push(move o) } })
+    bell.wake()
 }
 
 priv extern service Files { fn umask(mask: u32) -> u32 = "umask" }
@@ -386,7 +390,6 @@ priv fn run() -> u8
     let dir = socket_dir()
     let program = page_program()
     let net = net_plan(profile, dir)
-    s.keeps = net.program != ""
     let at = asset_dir()
     for a in args { if as_url(a) is .Some(url) { let k = s.space; s.spaces[k].at = s.add_tab(url, "", s.here(), false) } }
     let first: Vec<Post> = []

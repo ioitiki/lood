@@ -249,7 +249,7 @@ priv fn act(mut s: St, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .FindStep { by } => find_step(mut s, by, mut cmds)
         .FindFocus { id } => { s.on_beside = s.spaces[s.space].beside == id; cmds.focus(find_field_key(s)) }
         .OpenLink { url, whence } => { s.menu = .None; s.open_url(url, false, whence); to_page(s, mut cmds) }
-        .SignOut { site } => { if site != "" { s.orders.push(.Forget { site }) }; to_page(s, mut cmds) }
+        .SignOut { site } => { if site != "" { s.sign_out(site) }; to_page(s, mut cmds) }
         .SignOutAll => { s.sign_out_all(); to_page(s, mut cmds) }
         .SureShut => to_page(s, mut cmds)
         .CopyText { text, said } => {

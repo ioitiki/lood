@@ -162,6 +162,13 @@ The window tries to connect, and where nobody answers it starts one. It tries ag
 5 s. After five that fell within a minute, or 15 s without an answer, it says that sign-ins can't be kept, once, and
 goes on trying. Pages that start meanwhile get no `--net`.
 
+Signing out is a `forget`, and the pages concerned end before it is sent. They aren't asked whether they have something
+unsaved. One that went on could put its cookies back, and has things that only end with it: `sessionStorage`, the pages
+for the way back, and cookies of its own if it went on without `lood-net`. Once the answer is there they start anew at
+their addresses. When there is none for 5 s they come back all the same, the window says that it didn't work, and what
+`lood-net` hasn't heard by then it won't hear later. A tab that has been on the site and is elsewhere keeps its page,
+and starts anew when it comes back there.
+
 Frames, both ways: `[u32 LE length of body][u8 kind][u64 LE request][body]`, 1 GB at most. The first one says who calls,
 and within 5 s: kind 0, `{"v":1,"role":"page"}` or `{"v":1,"role":"window"}`. With another `v` the connection is closed.
 
@@ -169,7 +176,7 @@ and within 5 s: kind 0, `{"v":1,"role":"page"}` or `{"v":1,"role":"window"}`. Wi
 |---|---|---|
 | 0 | to `lood-net` | the greeting |
 | 64 | window to `lood-net` | `{"op":"forget","site":"example.com"}`: cookies, storage and cache of that site go, with an empty `site` those of all |
-| 65 | back | `{"ok":true}` with the same `request`, once that is on disk |
+| 65 | back | `{"ok":true}` with the same `request`, once that is on disk, or `{"ok":false}` |
 
 A page sends its requests and gets the answers, as `engine/link/` writes them. It can't ask for all cookies, for
 settings or for files, and what it says of itself is believed only as far as `lood-net` has seen it: a site whose

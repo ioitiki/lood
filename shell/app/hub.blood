@@ -95,7 +95,7 @@ fn hub_run(post: Shared<Mutex<Vec<Post>>>, bells: std.sync.Sink<std.sys.Waker>, 
     let line: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
     let events: Vec<std.sys.PollEvent> = []
     let going = true
-    while going {
+    loop {
         let (orders, stop, look) = Shared.with_mutex(post, { mut p =>
             (std.mem.replace(mut p[0].orders, []), p[0].stop, p[0].taken)
         })
@@ -103,12 +103,17 @@ fn hub_run(post: Shared<Mutex<Vec<Post>>>, bells: std.sync.Sink<std.sys.Waker>, 
         if stop { going = false }
         // Before the first page, which waits for it.
         net_turn(mut h, mut line, mut poller)
-        for o in move orders { hub_order(mut h, mut fds, line, mut poller, move o) }
-        if !going { break }
-        hub_deliver(mut h, post)
+        for o in move orders { hub_order(mut h, mut fds, mut poller, move o) }
+        if going { hub_deliver(mut h, post) } else {
+            // The pages go when their line does.
+            while !fds.is_empty_linear() { hub_drop(mut h, mut fds, mut poller, 0) }
+            // Whoever signs out and leaves at once isn't to be signed in the next time. Nobody waits for it long.
+            h.net.hasten(std.perf.now_ns() + SECOND)
+            if !h.net.owes() { break }
+        }
         // A process that ends rings no bell, so look again while one is on its way out or in.
         let calm = h.dead.is_empty() && h.conns.find_index({ c => !c.talking }) is .None
-        let wait: Option<u64> = if calm { .None } else { .Some(SECOND / 4) }
+        let wait: Option<u64> = if h.net.waits() { .Some(SECOND / 200) } else if calm { .None } else { .Some(SECOND / 4) }
         if h.net.alarm() is .Some(at) {
             let left = at.saturating_sub(std.perf.now_ns())
             wait = .Some(std.num.min<u64>(wait ?? left, left))
@@ -123,8 +128,6 @@ fn hub_run(post: Shared<Mutex<Vec<Post>>>, bells: std.sync.Sink<std.sys.Waker>, 
         hub_reap(mut h)
         hub_watch(mut h, mut fds, mut poller)
     }
-    // The pages go when their line does.
-    while !fds.is_empty_linear() { hub_drop(mut h, mut fds, mut poller, 0) }
     // `lood-net` stays as long as it has something to do.
     net_close(mut line, mut poller)
     match move line.into_empty() { .Ok(_) => {}, .Err(rest) => Vec.drain_with(move rest, { move fd => std.os.close_quiet(move fd) }) }
@@ -148,7 +151,7 @@ priv fn hub_find(h: Hub, tab: u64) -> Option<u64> {
     .None
 }
 
-priv fn hub_order(mut h: Hub, mut fds: Vec<std.os.Fd>, line: Vec<std.os.Fd>, mut poller: std.sys.Poller, move o: Order)
+priv fn hub_order(mut h: Hub, mut fds: Vec<std.os.Fd>, mut poller: std.sys.Poller, move o: Order)
     needs { std.os.Libc, std.sys.Poll, std.sys.Process, std.sys.ProcSys } {
     match move o {
         .Open { tab, url, whence, w, h: tall, scale, dark } => {
@@ -170,7 +173,7 @@ priv fn hub_order(mut h: Hub, mut fds: Vec<std.os.Fd>, line: Vec<std.os.Fd>, mut
                 if h.conns[i].broken { hub_lose(mut h, mut fds, mut poller, i, STOPPED) }
             }
         }
-        .Forget { site } => net_forget(mut h, line, mut poller, site, std.perf.now_ns())
+        .Forget { site } => if !h.net.wish(site, std.perf.now_ns()) { h.news.push(.Forgot { site, how: .Nothing }) }
         .Close { tab } => if hub_find(h, tab) is .Some(i) { hub_drop(mut h, mut fds, mut poller, i) }
     }
 }

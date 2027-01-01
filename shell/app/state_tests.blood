@@ -2729,38 +2729,119 @@ test "a tab that goes to another site belongs to that" {
     assert s.tabs[s.find(ids[2]) ?? 0].site == "else.where"
 }
 
-test "signing out of a site loads its pages again once that is done" {
+/// What the thread behind the window is told to do with the processes, in order.
+priv fn done_to(s: St) -> Vec<str> {
+    let v: Vec<str> = []
+    for o in s.orders {
+        match o {
+            .Close { tab } => v.push("close $tab")
+            .Open { tab, url, .. } => v.push("open $tab $url")
+            .Forget { site } => v.push("forget $site")
+            .Say { .. } => {}
+        }
+    }
+    v
+}
+
+/// What the answer to a sign-out leads to.
+priv fn answers(mut s: St, site: str, how: Forgotten) -> Vec<str> {
+    s.orders.clear()
+    s.signed_out(site, how)
+    s.settle()
+    done_to(s)
+}
+
+test "signing out of a site ends its pages first, and they start anew once it is done" {
     let (s, ids) = signed_in()
+    for i in 0..s.tabs.len() { s.tabs[i].used = s.tabs[i].live }
     send(mut s, .BarOpen { edit: false })
     s.bar.hits = [Hit.Act { act: .SignOut }]
     send(mut s, .BarGo)
-    assert forgotten(s) == ["site0.com"]
-    // Until it is done they would only come back signed in.
-    for id in ids { assert told(s, id, "go") is .None && told(s, id, "reload") is .None }
-    s.signed_out("site0.com", .Done)
-    assert told(s, ids[0], "go") is .Some(c) && c.url == "https://shop.site0.com/"
-    assert told(s, ids[2], "go") is .Some(c) && c.url == "https://www.site0.com/a"
-    assert told(s, ids[1], "go") is .None
+    s.settle()
+    // A page that went on could put back what signs it in. One that has something unsaved isn't asked either.
+    assert done_to(s) == ["close ${ids[0]}", "close ${ids[2]}", "forget site0.com"]
+    // Nobody brings them back before that is done.
+    send(mut s, .Pick { id: ids[0] })
+    send(mut s, .Reload)
+    turn(mut s, 100)
+    assert opened(s) is .None
+    assert answers(mut s, "site0.com", .Done) == ["open ${ids[0]} https://shop.site0.com/", "open ${ids[2]} https://www.site0.com/a"]
     assert s.word == "Signed out of site0.com"
+    turn(mut s, 100)
+    assert done_to(s).len() == 2
 }
 
-test "what sleeps isn't woken to sign out" {
+test "signing out of all starts every page anew that runs, and wakes none" {
     let (s, ids) = signed_in()
     s.tabs[s.find(ids[0]) ?? 0].live = false
-    s.signed_out("", .Done)
-    assert told(s, ids[0], "go") is .None && opened(s) is .None
-    assert told(s, ids[1], "go") is .Some(_) && told(s, ids[2], "go") is .Some(_)
+    s.sign_out("")
+    assert done_to(s) == ["close ${ids[1]}", "close ${ids[2]}", "forget "]
+    assert answers(mut s, "", .Done) == ["open ${ids[1]} https://site1.co.uk/", "open ${ids[2]} https://www.site0.com/a"]
     assert s.word == "Signed out everywhere"
 }
 
-test "when nothing is kept the pages only load again, and when it didn't work nothing happens" {
+test "when nothing is kept the pages start anew all the same, and when it didn't work they come back" {
+    for (how, word) in [(Forgotten.Nothing, "Nothing is kept right now"), (Forgotten.Failed, "Signing out didn't work. Try again.")] {
+        let (s, ids) = signed_in()
+        s.sign_out("site1.co.uk")
+        assert answers(mut s, "site1.co.uk", how) == ["open ${ids[1]} https://site1.co.uk/"]
+        assert s.word == word
+    }
+}
+
+test "a sign-out that is done after all ends the pages that had come back" {
     let (s, ids) = signed_in()
-    s.signed_out("site0.com", .Nothing)
-    assert told(s, ids[0], "go") is .Some(_) && told(s, ids[1], "go") is .None
-    assert s.word == "Nothing is kept right now"
+    s.sign_out("site1.co.uk")
+    let _ = answers(mut s, "site1.co.uk", .Failed)
+    assert answers(mut s, "site1.co.uk", .Done) == ["close ${ids[1]}", "open ${ids[1]} https://site1.co.uk/"]
+    assert s.word == "Signed out of site1.co.uk"
+}
+
+test "a page that waits for two sign-outs starts after both" {
+    let (s, ids) = signed_in()
+    s.sign_out("site1.co.uk")
+    s.sign_out("")
+    assert answers(mut s, "site1.co.uk", .Done).is_empty()
+    assert answers(mut s, "", .Done).len() == 3
+    assert ids.len() == 3
+}
+
+test "what a page that was ended still said is not heard, and where its tab is sent is kept" {
+    let (s, ids) = signed_in()
+    s.sign_out("")
+    hear(mut s, ids[1], Note { op: "state", url: "https://site1.co.uk/mail", title: "Mail (3)", site: "site1.co.uk" })
+    let t = s.tabs[s.find(ids[1]) ?? 0]
+    assert t.url == "https://site1.co.uk/" && t.title != "Mail (3)" && t.loading
+    // One gets another address meanwhile, and one is closed.
+    s.tell(ids[1], Cmd { op: "go", url: "https://else.where/" })
+    send(mut s, .Close { id: ids[2] })
+    assert s.find(ids[2]) is .None
+    assert answers(mut s, "", .Done) == ["open ${ids[0]} https://shop.site0.com/", "open ${ids[1]} https://else.where/"]
+}
+
+test "a tab that has left a site before the sign-out keeps its page, and starts anew when it comes back there" {
+    let (s, ids) = signed_in()
+    hear(mut s, ids[0], Note { op: "state", url: "https://else.where/form", site: "else.where" })
+    s.sign_out("site0.com")
+    assert done_to(s) == ["close ${ids[2]}", "forget site0.com"]
+    let _ = answers(mut s, "site0.com", .Done)
     s.orders.clear()
-    s.signed_out("", .Failed)
-    assert s.orders.is_empty() && s.word == "Signing out didn't work. Try again."
+    hear(mut s, ids[0], Note { op: "state", url: "https://else.where/b", site: "else.where" })
+    s.settle()
+    assert done_to(s).is_empty()
+    // By the way back, say: the page that is there still shows who was signed in.
+    hear(mut s, ids[0], Note { op: "state", url: "https://shop.site0.com/", site: "site0.com" })
+    s.settle()
+    assert done_to(s) == ["close ${ids[0]}", "open ${ids[0]} https://shop.site0.com/"]
+    // That was it: this one has nothing of before.
+    hear(mut s, ids[0], Note { op: "state", url: "https://shop.site0.com/", site: "site0.com" })
+    s.settle()
+    assert done_to(s).len() == 2
+    // A tab that never was there has nothing either.
+    s.orders.clear()
+    hear(mut s, ids[1], Note { op: "state", url: "https://shop.site0.com/", site: "site0.com" })
+    s.settle()
+    assert done_to(s).is_empty()
 }
 
 /// The keyboard is at the window's question. False: it is for a shortcut.
@@ -2827,22 +2908,13 @@ test "whatever else is done takes the question away unanswered" {
     assert s.sure.open
 }
 
-test "with nothing kept there is nothing to ask" {
-    let (s, _ids) = signed_in()
-    s.keeps = false
-    send(mut s, .SignOutAll)
-    assert !s.sure.open && forgotten(s) == [""]
-}
-
 test "that sign-ins can't be kept is said once" {
     let (s, _ids) = signed_in()
-    s.hear_keeps(false)
-    assert !s.keeps && s.word == "Sign-ins can't be kept right now"
+    s.hear_unkept()
+    assert s.word == "Sign-ins can't be kept right now"
     s.word = ""
-    s.hear_keeps(true)
-    assert s.keeps && s.word == ""
-    s.hear_keeps(false)
-    assert !s.keeps && s.word == ""
+    s.hear_unkept()
+    assert s.word == ""
 }
 
 test "every window finds the same socket for a profile" {
@@ -2888,4 +2960,63 @@ test "nor is a lood-net waited for that never falls and never answers" {
     // Pages are told of it again once it is there.
     n.up = true
     assert n.serves() && !Net.new(NetPlan {}, 0).serves()
+}
+
+priv fn wished() -> Net {
+    let n = Net.new(NetPlan { program: "lood-net", path: "/x" }, 0)
+    assert n.wish("a.org", NET_SECOND)
+    n
+}
+
+test "a wish to forget waits for lood-net only so long, and then it is off" {
+    // Without the program nothing is kept that could be forgotten.
+    let none = Net.new(NetPlan {}, 0)
+    assert !none.wish("", 0) && !none.owes()
+    let n = wished()
+    assert n.owes() && !n.waits() && n.alarm() == .Some(NET_SECOND)
+    n.due = 20 * NET_SECOND
+    n.wait = 5 * NET_SECOND
+    // Someone looks on: it is tried at once, and soon again.
+    assert n.wish("b.org", 2 * NET_SECOND) && n.due == 2 * NET_SECOND && n.next_wait() == NET_SECOND / 10
+    assert n.overdue(5 * NET_SECOND).is_empty()
+    assert n.overdue(6 * NET_SECOND) == ["a.org"] && n.overdue(6 * NET_SECOND).is_empty()
+    assert n.overdue(7 * NET_SECOND) == ["b.org"] && !n.owes()
+    // Whoever has heard that it didn't work isn't signed out when he has long forgotten it.
+    n.up = true
+    n.utter()
+    assert n.outbox.is_empty()
+}
+
+test "an answer that comes late is still one" {
+    let n = wished()
+    n.up = true
+    assert n.waits()
+    n.utter()
+    assert !n.waits() && n.outbox == net_frame(64, 1, "{\"op\":\"forget\",\"site\":\"a.org\"}")
+    assert n.overdue(6 * NET_SECOND) == ["a.org"] && !n.owes()
+    assert n.answered(1, true) is .Some(x) && x.0 == "a.org" && x.1 == .Done
+    assert n.answered(1, true) is .None
+    // That it still didn't work is no news.
+    assert n.wish("b.org", 0)
+    n.utter()
+    let _ = n.overdue(6 * NET_SECOND)
+    assert n.answered(2, false) is .None && n.wishes.is_empty()
+    assert n.wish("c.org", 0)
+    n.utter()
+    assert n.answered(3, false) is .Some(x) && x.1 == .Failed
+}
+
+test "a wish is told again to the next lood-net, unless it is off" {
+    let n = wished()
+    n.up = true
+    n.utter()
+    let _ = n.overdue(6 * NET_SECOND)
+    assert n.wish("b.org", 6 * NET_SECOND)
+    n.utter()
+    n.up = false
+    n.lost()
+    assert n.owes() && n.outbox.is_empty()
+    n.up = true
+    n.utter()
+    assert n.outbox == net_frame(64, 2, "{\"op\":\"forget\",\"site\":\"b.org\"}")
 }

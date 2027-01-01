@@ -99,7 +99,7 @@ pub enum Order {
     Forget { site: str }
 }
 
-/// What became of that. `Nothing`: nothing is kept at the moment.
+/// What became of that. `Nothing`: nobody keeps anything.
 @derive(Copy, Eq)
 pub enum Forgotten { Done, Failed, Nothing }
 
@@ -111,8 +111,8 @@ pub enum Mail {
     /// The page's process ended without being asked to.
     Gone { tab: u64, why: str }
     Forgot { site: str, how: Forgotten }
-    /// Sign-ins can't be kept any more, or can again.
-    Keeps { on: bool }
+    /// Sign-ins can't be kept any more.
+    Unkept
 }
 
 /// A picture is some 10 MB. A Mac gives a socket 8 kB unless it is asked for more, and then the two programs have to
