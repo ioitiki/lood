@@ -184,6 +184,14 @@
      if !opaque {
          r.status = head.status
          r.text = head.status_text.clone()
+@@ -380,6 +380,7 @@
+             }
+             source_bytes(mut rt,chunk)?
+         }
++        rt.host.publish_storage()
+         rt.host.io.send(.Upload { id,bytes:move bytes,last })
+         if last {
+             rt.host.slots.request.at[i].uploading = false
 --- a/engine/web/html_frame.blood
 +++ b/engine/web/html_frame.blood
 @@ -144,6 +144,7 @@
@@ -196,7 +204,18 @@
      let _ = h.scheduler.ticks.remove(child)
 --- a/engine/web/loader_events.blood
 +++ b/engine/web/loader_events.blood
-@@ -374,6 +374,11 @@
+@@ -30,6 +30,10 @@
+         if move ev is .WsMessage { bytes, .. } { h.tools.wire.push(move bytes) }
+         return
+     }
++    if id == net.STORE.raw {
++        if move ev is .WsMessage { bytes, .. } { hear_storage(mut h, bytes) }
++        return
++    }
+     if h.o.trace_turns {
+         mark_input(mut h, id, ev)
+         if ev is .Head { head, .. } && !head.timing.is_empty() { transport_turn(mut h, id, head) }
+@@ -374,6 +378,11 @@
                  csp_redirect_note(mut h, if object { "object-src" } else { "frame-src" }, owner, blocked_url.clone())
                  h.enter(child)
              }

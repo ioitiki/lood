@@ -44,6 +44,16 @@
      false
  }
  priv fn form_valid(mut rt: js.Runtime, form: base.NodeId, report: bool) -> bool {
+--- a/engine/web/loader.blood
++++ b/engine/web/loader.blood
+@@ -125,6 +125,7 @@
+ 
+ /// Start a request whose events the loader handles.
+ pub fn Host.request(mut h: Host, move req: net.Request, move what: Load, frame_blob: bool = false) -> net.ReqId {
++    h.publish_storage()
+     // Document URLs may already have been replaced by navigate(); only the
+     // captured inherited state describes the initiating client.
+     if (what is .Document && h.view.secure_context) || (!(what is .Document) && mixed_client(h).starts_with("https:")) { req.chain.secure_context = true }
 --- a/engine/web/lood_audio_tests.blood
 +++ b/engine/web/lood_audio_tests.blood
 @@ -0,0 +1,37 @@
@@ -394,17 +404,26 @@
 +}
 --- a/engine/web/ws_socket.blood
 +++ b/engine/web/ws_socket.blood
-@@ -62,7 +62,9 @@
+@@ -62,7 +62,10 @@
          return v
      }
      let origin = fetch_origin(rt.host.doc.url)
 -    rt.host.io.send_socket(.WsOpen { inspect:rt.host.io.tap.bodies,id,url:move url,protocols:move names,origin:move origin })
 +    let doc = rt.host.at
 +    let top = request_client(rt.host, frame_top(rt.host, doc))
++    rt.host.publish_storage()
 +    rt.host.io.send_socket(.WsOpen { inspect:rt.host.io.tap.bodies,id,url:move url,protocols:move names,origin:move origin,top:move top,above:frames_between(rt.host, doc) })
      v
  }
  pub fn WebSocket_url(rt: js.Runtime, this: Handle) -> str { rt.host.slots.web_socket.at[this.ix].url.clone() }
+@@ -100,6 +103,7 @@
+     rt.host.slots.web_socket.at[this.ix].queued = queued.saturating_add(bytes.len())
+     if state != 1 { return }
+     let id = net.ReqId { raw:rt.host.slots.web_socket.at[this.ix].id }
++    rt.host.publish_storage()
+     rt.host.io.send_socket(.WsSend { id,text,bytes:move bytes })
+     if queued == 0 {
+         let v = wrap_web_socket(mut rt,this)
 --- a/net/csp_origin.blood
 +++ b/net/csp_origin.blood
 @@ -1,7 +1,7 @@
@@ -543,3 +562,14 @@
      /// Host paths captured before fork (the environment service is not shareable).
      pub profile_dir: str = ""
      pub font_dirs: Vec<str> = []
+--- a/net/tap.blood
++++ b/net/tap.blood
+@@ -103,7 +103,7 @@
+         .Failed { id, kind, message, sent, cookies } => h.tap.notes.push(.Failed { id, kind, message: message.clone(), sent: sent.clone(), cookies, at })
+         .EncodedSize { id, bytes } => h.tap.notes.push(.EncodedSize { id, bytes })
+         .WsHandshake { id, status, reason, raw } => h.tap.notes.push(.WsHandshake { id, status, reason: reason.clone(), raw: raw.clone() })
+-        .WsMessage { id, text, bytes } if id != WIRE => h.tap.notes.push(.WsFrame { id, sent: false, text, bytes: bytes.clone() })
++        .WsMessage { id, text, bytes } if id != WIRE && id != STORE => h.tap.notes.push(.WsFrame { id, sent: false, text, bytes: bytes.clone() })
+         .WsClosed { id, .. } => h.tap.notes.push(.WsClosed(id))
+         _ => {}
+     }

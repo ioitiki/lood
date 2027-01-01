@@ -29,6 +29,7 @@ while read -r f; do
     engine/web/anim_*|engine/web/css_*|engine/web/observe_*|engine/web/win_vitals*|engine/web/embed_motion*|engine/web/relayout*|engine/web/geom_*) n=motion;;
     engine/web/input_*|engine/web/edit_*|engine/web/date_edit*|engine/web/field_text*|engine/web/html_inputs*|engine/web/html_sel*|engine/web/html_state*|engine/web/user_input*|engine/web/select_picker*|engine/web/dialog_desk*|engine/web/event_*|engine/web/embed_keys*|engine/web/dom_flat*|engine/web/find_page*|engine/web/select_list*|engine/web/field_ends*|engine/web/part_hit*|engine/web/wheel_ahead*|engine/web/svg_events*) n=input;;
     engine/web/nav_*|engine/web/win_*|engine/web/page_cache*|engine/web/arrive_*|engine/web/url_*|engine/web/html_submit*) n=history;;
+    net/storage_news*|net/lood_storage*|engine/web/storage_*|engine/web/lood_storage*) n=storage;;
     engine/web/embed*|engine/web/host*|engine/web/page*|engine/web/canvas_context*|engine/web/inspect*) n=embed;;
     *) n=rest;;
   esac
