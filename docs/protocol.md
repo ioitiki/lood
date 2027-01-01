@@ -153,7 +153,9 @@ no connection for 10 s (30 s after its start if there never was one; `--linger` 
 after everything is on disk.
 
 The window starts it and never ends it: the next window, or a second one, finds it at the same place. `LOOD_NET` names
-another program, and without the one beside `lood` pages do as they did before there was one.
+another program than the one beside `lood`. When that file isn't there, pages get no `--net` and each has a network of
+its own. The window names the file on stderr, and unless `LOOD_SESSION` is empty it also shows, once, that sign-ins
+can't be kept.
 
 | | |
 |---|---|
@@ -172,6 +174,21 @@ their addresses. When there is none for 5 s they come back all the same, the win
 `lood-net` hasn't heard by then it won't hear later. A tab that has been on the site and is elsewhere keeps its page,
 and starts anew when it comes back there. What pages of the site have under way ends, wherever it goes, but not a page
 that one of them has opened in a tab of its own elsewhere.
+
+Without the program nothing can be forgotten either. When DIR still has cookies, or anything in `storage/`, the window
+says that signing out didn't work, and why: once the program is back, so are the sign-ins.
+
+Signing out is for all windows. When `lood-net` has done a `forget` it tells every other window by a frame of kind 66.
+Each of them ends its pages of that site, as if someone had signed out there, says so, and sends a `forget` of its own
+with `"again":true`, since its pages may have put something back in between. `lood-net` does that one like any other but
+tells nobody, or two windows would go on answering each other. Without `again` it is false, and a window that doesn't
+know kind 66 passes over it. One whose line is broken at that moment doesn't hear of it, and its pages go on.
+
+Frames of a site in tabs of other sites go on after "Sign out of SITE". They could only end with the tab they are in,
+and what someone is doing there would be lost, on a site nobody has signed out of. What `lood-net` had for them is gone
+as well, so they ask without cookies from then on. But they still have what their scripts hold, and `sessionStorage`. If
+that is enough to sign in with, they can, until the tab is closed. After "Sign out everywhere" every page starts anew,
+and nothing of the kind is left.
 
 In DIR, all for its owner only:
 
@@ -192,8 +209,9 @@ A page adds its tickets, in `documents` and `frames`.
 | 0 | to `lood-net` | the greeting |
 | 1 to 7 | page to `lood-net` | requests, `document.cookie`, uploads and WebSockets, named in `engine/link/frames.blood` |
 | 16 to 25 | back | what came of them, in pieces |
-| 64 | window to `lood-net` | `{"op":"forget","site":"example.com"}`: cookies, storage and cache of that site go, and what others stored in its pages; with an empty `site` those of all and the list of sites that want `https` |
+| 64 | window to `lood-net` | `{"op":"forget","site":"example.com","again":false}`: cookies, storage and cache of that site go, and what others stored in its pages; with an empty `site` those of all and the list of sites that want `https`. `again`: because of a 66 |
 | 65 | back | `{"ok":true}` with the same `request`, once that is on disk, or `{"ok":false}` |
+| 66 | to the other windows | `{"site":"example.com"}` with `request` 0: a window has signed out of that site, or of all when it is empty |
 | 70 | page to `lood-net` | `localStorage`: a page asks for what an origin has, or tells what a script has written, see `engine/link/copies.blood` |
 | 71 | back | all that the origin has, what other pages have written, that what this one wrote is kept, or that there is nothing for this page. That last one isn't for good: the page's next document may ask again |
 

@@ -231,7 +231,7 @@ which sites want `https`. Other users can't open it, but every program you run c
 `~/.cache/lood/http/`; you can delete that folder at any time.
 
 A second window opened beside the first starts like the very first one did, and doesn't keep its tabs. You are signed in
-there too.
+there too, and when you sign out in one, the other one follows.
 
 </details>
 
