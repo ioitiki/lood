@@ -284,13 +284,18 @@ class Place {
 class Tab {
   constructor(place, { net: uses = place.sock, size = [400, 300], bin = opt.page } = {}) {
     this.place = place; this.state = {}; this.count = 0; this.pictures = 0; this.began = performance.now()
+    this.asks = [] // What scripts ask: alert, confirm and prompt.
     const sock = path.join(place.dir, `t${place.tabs.length}`)
     this.up = new Promise((r) => {
       this.server = net.createServer((c) => {
         this.conn = c
         c.on('error', () => {})
         c.on('data', frames(5, (all) => {
-          if (all[4] === 1) { const n = JSON.parse(all.subarray(5)); if (n.op === 'state') this.state = n }
+          if (all[4] === 1) {
+            const n = JSON.parse(all.subarray(5))
+            if (n.op === 'state') this.state = n
+            if (n.op === 'ask' && n.kind) this.asks.push(n)
+          }
           if (all[4] === 2) {
             // What still comes of the page before doesn't count.
             if (this.state.url === this.url && !this.pictures++) this.first = performance.now()
@@ -836,6 +841,127 @@ const checks = {
     same('the page ends by itself', await c.page.ended, 0)
     const d = await p.tab(`${p.site()}/page`)
     same('and what it wrote last is there', await d.run('return localStorage.end.length'), 2000000)
+    // Just then there is no lood-net, and soon there is one again.
+    await p.kill()
+    await d.run("localStorage.end = 'away'")
+    d.conn.destroy()
+    await sleep(150)
+    await p.start()
+    same('that page ends by itself too', await d.page.ended, 0)
+    const e = await p.tab(`${p.site()}/page`)
+    same('and what it wrote is there', await e.run('return localStorage.end.slice(0, 9)'), 'away')
+  },
+
+  // Of thousands of writes, or of very long ones, only how each name ends is told. What makes room has to come before
+  // what needs it, or a page alone loses what it was allowed to write.
+  async room(p) {
+    await p.start()
+    const has = 'return Object.entries(localStorage).map(([k, v]) => [k, v.length])'
+    const often = 'for (let i = 0; i < 5000; i++) localStorage.n = i'
+    const ways = [
+      ['one is removed', "localStorage.b = 'x'.repeat(1300000)",
+        `${often}; localStorage.a = '1'; delete localStorage.b; localStorage.a = 'x'.repeat(2000000)`],
+      ['one gets short', "localStorage.b = 'x'.repeat(1300000)",
+        `${often}; localStorage.a = '1'; localStorage.b = ''; localStorage.a = 'x'.repeat(2000000)`],
+      ['one goes and comes back', "localStorage.b = 'x'.repeat(1300000)",
+        `${often}; localStorage.a = '1'; delete localStorage.b; localStorage.a = 'x'.repeat(2000000)
+         localStorage.b = '2'`],
+      ['they are long', "localStorage.old = 'x'.repeat(1300000)",
+        `for (let i = 0; i < 9; i++) localStorage.next = i + 'x'.repeat(1000000)
+         localStorage.next = ''; delete localStorage.old; localStorage.next = 'x'.repeat(1500000)`],
+    ]
+    const a = await p.tab(`${p.site()}/page`)
+    for (const [what, before, then] of ways) {
+      await a.run(`localStorage.clear(); ${before}; await text('/small')`)
+      const own = await a.run(`${then}; ${has}`)
+      await a.run("await text('/small')")
+      // It hears now what isn't kept.
+      await sleep(100)
+      same(`${what}, in the page`, await a.run(has), own)
+      const b = await p.tab(`${p.site()}/page`)
+      same(`${what}, in a new one`, await b.run(has), own)
+      b.close()
+    }
+    // The same while there is no lood-net, in more turns than it waits for one by one.
+    await a.run("localStorage.clear(); localStorage.b = 'x'.repeat(1300000); await text('/small')")
+    await p.kill()
+    const own = await a.run(`localStorage.a = '1'; delete localStorage.b; localStorage.a = 'x'.repeat(2000000)
+      for (let i = 0; i < 1100; i++) { localStorage['n' + i % 3] = i; await new Promise((r) => setTimeout(r)) } ${has}`)
+    await p.start()
+    const b = await p.tab(`${p.site()}/page`)
+    await until('a new one to have it', async () => JSON.stringify(await b.run(has)) === JSON.stringify(own))
+    same('and the page still has it', await a.run(has), own)
+  },
+
+  // Who only listens, and never looked at what is stored, hears of it as well.
+  async listens(p) {
+    await p.start()
+    const a = await p.tab(`${p.site()}/page`)
+    const hears = 'window.got = []; window.hear = (e) => got.push([e.key, e.oldValue, e.newValue])'
+    const ways = {
+      'a listener': `${hears}; addEventListener('storage', hear)`,
+      'a handler': `${hears}; onstorage = hear`,
+      'an attribute': `${hears}; document.body.setAttribute('onstorage', 'hear(event)')`,
+    }
+    await a.run("localStorage.was = '1'; await text('/small')")
+    const tabs = []
+    for (const [what, code] of Object.entries(ways)) {
+      const t = await p.tab(`${p.site()}/page`)
+      // What is asked before something else is there before the answer to that.
+      await t.run(`${code}; await text('/small')`)
+      tabs.push([what, t])
+    }
+    const in_b = await p.tab(`${p.site('b')}/frames?src=${encodeURIComponent(`${p.site()}/obeys`)}`)
+    const ask = (code) => `return Promise.race([new Promise((r) => setTimeout(r, 1000, 0)), new Promise((r) => {
+      onmessage = (e) => r(e.data)
+      document.querySelector('iframe').contentWindow.postMessage(${JSON.stringify(code)}, '*') })])`
+    await until('the frame', () => in_b.run(ask("window.got = []; onstorage = (e) => got.push(e.key + e.newValue); 1")))
+    await in_b.run("await text('/small')")
+    await a.run("localStorage.logout = 'x'; localStorage.logout = 'y'; await text('/small')")
+    for (const [what, t] of tabs) {
+      await t.run('for (let i = 0; i < 300 && got.length < 2; i++) await new Promise((r) => setTimeout(r, 10))')
+      same(`${what} hears`, await t.run('return got'), [['logout', null, 'x'], ['logout', 'x', 'y']])
+      same(`${what} has it`, await t.run('return Object.entries(localStorage)'), [['was', '1'], ['logout', 'y']])
+    }
+    await until('the one in a frame to hear', async () => await in_b.run(ask('got.join()')) === 'logoutx,logouty')
+    // And who listens and looks at once has all of it, and hears nothing of what was there.
+    const c = await p.tab(`${p.site()}/page`)
+    same('at once', await c.run(`${ways['a listener']}; return Object.entries(localStorage)`),
+      [['was', '1'], ['logout', 'y']])
+    same('without a word', await c.run("await text('/small'); return got"), [])
+  },
+
+  // A question holds the script, maybe for hours. What was written before it is kept meanwhile.
+  async asking(p) {
+    await p.start()
+    const [a, b] = await Promise.all([p.tab(`${p.site()}/page`), p.tab(`${p.site()}/page`)])
+    await b.run('return localStorage.length')
+    a.begin("localStorage.note = 'saved'; alert('Saved'); localStorage.note = 'later'")
+    await until('the question', () => a.asks.length)
+    await until('the other one to have it', async () => await b.run('return localStorage.note') === 'saved', 5000)
+    a.page.kill('SIGKILL')
+    const c = await p.tab(`${p.site()}/page`)
+    same('and it is there when the page dies then', await c.run('return localStorage.note'), 'saved')
+  },
+
+  // Without a profile nobody can prove to the next lood-net what the last one gave him. With the next document he can.
+  async unproven(p) {
+    const start = async () => { p.net = program(opt.net, ['--socket', p.sock]); await p.listens() }
+    await start()
+    const [a, b] = await Promise.all([p.tab(`${p.site()}/page`), p.tab(`${p.site()}/page`)])
+    await a.run("localStorage.x = '1'; await text('/small')")
+    await until('the other one to have it', async () => await b.run('return localStorage.x') === '1')
+    await p.kill()
+    await start()
+    await a.run("localStorage.y = '1'; await text('/small')")
+    same('it has its own', await a.run('return Object.keys(localStorage)'), ['x', 'y'])
+    await Promise.all([a, b].map((t, i) => t.open(`${p.site()}/page?${i}`)))
+    await b.run(`${listening}; await text('/small')`)
+    await a.run("localStorage.z = '1'; await text('/small')")
+    await b.run(heard(1))
+    same('they hear of each other', (await b.run('return got')).map((e) => e.slice(0, 3)), [['z', null, '1']])
+    const c = await p.tab(`${p.site()}/page`)
+    same('and a new one has it', await c.run('return localStorage.z'), '1')
   },
 
   // While there is no `lood-net` pages go on with what they have. Then they hear what they missed, and tell what they
@@ -888,6 +1014,14 @@ const checks = {
     }
     for (const word of WORDS.slice(3)) r.say(KIND.store, 0, news(word, p.site('b'), [['k', 'evil']]))
     same('nobody is at it', (await (await p.raw()).visit(`${p.site()}/small`)).text, 'small ')
+    // Nor a text that says it is base64, and isn't.
+    const odd = await p.raw()
+    await odd.visit(`${p.site('b')}/page`)
+    await odd.store('Ask', p.site('b'), [], { url: 'odd' })
+    for (const [n, text] of ['', '=', '==', '===', 'A==', '=='.repeat(9)].map((t) => '\0u16:' + t).entries()) {
+      const answer = await odd.store('Wrote', p.site('b'), [[text, text], [text, null]], { n: n + 1 })
+      same(`after ${text.slice(1)}`, [answer.word, answer.n], ['Kept', n + 1])
+    }
     const own = await p.raw()
     await own.visit(`${p.site('b')}/page`)
     same('and it is as it was', (await own.store('Ask', p.site('b'), [], { url: 'me' })).ops.map((o) => o[0]), ['k'])
