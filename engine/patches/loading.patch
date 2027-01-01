@@ -2970,7 +2970,7 @@
 +}
 +
 +/// Ask for something, and have its server answer with these bytes, in two pieces.
-+priv fn answered(mut io: Io, raw: u64, url: str, stream: bool, packing: str, bytes: [u8]) needs { std.sys.Fs,
++priv fn shared_answered(mut io: Io, raw: u64, url: str, stream: bool, packing: str, bytes: [u8]) needs { std.sys.Fs,
 +    std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots } {
 +    io.command(.Start { id: ReqId { raw }, req: Request { url: net.own(url), stream } })
 +    let .Some(j) = io.ids.get_cloned(raw) else { return }
@@ -2988,19 +2988,19 @@
 +        let n = packed.len()
 +        for stream in [false, true] {
 +            with_network(Config { pass_bodies: true }, { mut io, at, events =>
-+                answered(mut io, 1, "$at/a", stream, "gzip", packed)
++                shared_answered(mut io, 1, "$at/a", stream, "gzip", packed)
 +                assert said(events) == "head 200 gzip data 2 data ${n - 2} done 0 "
 +                // The second time nobody is asked.
-+                answered(mut io, 2, "$at/a", stream, "", [])
++                shared_answered(mut io, 2, "$at/a", stream, "", [])
 +                let again = if stream { "data $n done 0 " } else { "done $n " }
 +                assert said(events) == "head 200 gzip $again"
-+                answered(mut io, 3, "$at/b", stream, "", packed)
++                shared_answered(mut io, 3, "$at/b", stream, "", packed)
 +                assert said(events) == "head 200  data 2 data ${n - 2} done 0 "
 +            })
 +        }
 +        with_network(Config {}, { mut io, at, events =>
 +            for raw in 1..3u64 {
-+                answered(mut io, raw, "$at/a", false, "gzip", packed)
++                shared_answered(mut io, raw, "$at/a", false, "gzip", packed)
 +                assert said(events) == "head 200  done 5000 "
 +            }
 +        })
