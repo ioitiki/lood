@@ -12,9 +12,11 @@ version=0.0.27 sum=cc95dee3f8a31e936fe7514a99278d6b0498cbb72079a117b37cb08515e1c
 on() { ssh -x -o BatchMode=yes "$mac" "$@"; }
 put() { rsync -az --delete --exclude .blood "$1" "$mac:$2"; }
 
+[ -d shell/vendor ] || tools/vendor.sh window
+tools/vendor.sh check window
+if [ "$what" = all ]; then [ -d engine/vendor ] || tools/vendor.sh engine; tools/vendor.sh check engine; fi
 on 'mkdir -p ~/lood/build'
 if [ "$what" = all ]; then
-  [ -d engine/vendor ] || tools/vendor.sh engine
   copy=$root/.cache/build/mac-$$; trap 'rm -rf -- "$copy"' EXIT; mkdir -p "$copy/engine"
   cp -r engine/package.lock engine/workspace.blood engine/page engine/vendor "$copy/engine/"
   # It ends with an error, because there is no codesign here. What counts is whether the link was written down.
@@ -23,7 +25,6 @@ if [ "$what" = all ]; then
   [ -s "$copy/link/args" ] || { echo "The page was not compiled." >&2; exit 1; }
   put "$copy/link/" lood/build/link/
 fi
-[ -d shell/vendor ] || tools/vendor.sh window
 put shell/ lood/build/shell/; put tools/mac/ lood/build/mac/
 on "VERSION=$version SUM=$sum WHAT=$what bash -s" <<'MAC'
 set -euo pipefail

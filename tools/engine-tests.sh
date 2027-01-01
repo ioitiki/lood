@@ -18,6 +18,7 @@ at_once=3 # Each run uses several cores by itself, and up to 3 GB.
 limit=120 # Seconds for one test. The compiler gives 30, and a test that takes 15 alone went past that on a busy machine.
 
 [ -d engine/vendor ] || { echo "There is no engine/vendor/ yet: tools/vendor.sh engine makes it." >&2; exit 2; }
+tools/vendor.sh check engine || exit 2
 for u in engine blood; do
     [ -d "$upstream/$u/pkg" ] && continue
     echo "Upstream's sources are missing in .cache/upstream/$u: tools/vendor.sh engine fetches them." >&2

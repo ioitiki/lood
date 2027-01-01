@@ -178,6 +178,9 @@ the engine only builds with 0.0.21, and the `ui` package needs 0.0.27.
 The engine isn't in this repository. `tools/vendor.sh` fetches it at a pinned commit into `engine/vendor/` and applies the
 patches, and `tools/build.sh` does that by itself the first time. Change what you like in `engine/vendor/`, then run
 `tools/patches.sh`: it writes your changes back into `engine/patches/`, which is what git keeps.
+After a pull that moves the engine or `ui` to another version, the tools ask you to run `tools/vendor.sh` again. It makes
+both folders anew, so save what you changed in there before you pull.
+
 `tools/engine-tests.sh` runs the engine's tests on what is in `engine/vendor/`: the quick packages in about
 three minutes, or the ones you name. What fails because of our patches is listed in `engine/tests.known`.
 
