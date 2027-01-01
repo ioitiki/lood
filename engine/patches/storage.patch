@@ -44,7 +44,7 @@
 +/// What comes of a script. A text comes as it is, and anything else as JSON.
 +priv fn Shared.run(mut s: Shared, code: str) -> str {
 +    let out = s.p.evaluate(code) catch { ScriptError { .. } => return "threw" }
-+    (try std.json.decode<str>(out)) ?? out
++    (try std.json.decode<str>(out)).ok() ?? out
 +}
 +
 +/// What the page has said of storage since the last time.
@@ -286,7 +286,7 @@
 +        let s = shared()?
 +        s.p.host.tools.storage_shared = false
 +        assert s.run("localStorage.a='1';localStorage.a") == "1"
-+        let _ = s.run("fetch('/x')")
++        let _ = s.run("fetch('/x');0")
 +        assert s.said().is_empty()
 +        s.close()
 +    }
