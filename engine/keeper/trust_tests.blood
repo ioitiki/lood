@@ -48,6 +48,24 @@ test "what a page keeps is only for the origin that was delivered" {
         "https://cdn.test", "null", "", "https://www.a.test/"] { assert !t.is_at(other) }
 }
 
+test "in a page of another site an origin keeps something for that site only" {
+    let t = Trust {}
+    let _ = t.delivered(KEY, .Document, "https://www.a.test/")
+    let _ = t.delivered(KEY, .Frame, "https://in.a.test/")
+    let _ = t.delivered(KEY, .Frame, "https://chat.test/")
+    for name in ["https://www.a.test", "https://in.a.test", "https://chat.test^https://a.test"
+        // Its own page is around a stranger's, and that is around this one.
+        "https://www.a.test^https://a.test"] { assert t.keeps(name) }
+    for name in ["https://chat.test", "https://chat.test^", "https://chat.test^https://b.test"
+        "https://chat.test^https://chat.test", "https://chat.test^https://a.test/x", "https://chat.test^http://a.test"
+        "https://b.test^https://a.test", "https://chat.test^https://a.test^https://a.test", "^https://a.test", ""] {
+        assert !t.keeps(name)
+    }
+    // Once it was opened by itself it is at home.
+    let _ = t.delivered(KEY, .Document, "https://chat.test/")
+    assert t.keeps("https://chat.test") && t.keeps("https://www.a.test^https://chat.test")
+}
+
 test "however many frames a page has, its document is known" {
     let t = Trust {}
     let shown = t.delivered(KEY, .Document, "https://news.test/")

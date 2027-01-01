@@ -2,7 +2,7 @@
 /// writes is put in order here, then it is in the file, and only then others hear of it, and the page that it is kept.
 /// So two pages that write at the same moment end with the same, and nothing is undone when `lood-net` dies.
 ///
-/// Each origin has a file of its own in the profile. What is in memory of it can be had again from there, and is
+/// Each origin has a file of its own in the profile, and one for each other site in whose pages it keeps something. What is in memory of it can be had again from there, and is
 /// given up when nobody uses it.
 namespace keeper
 
@@ -112,7 +112,7 @@ fn Store.hear(mut s: Store, serial: u64, trust: Trust, body: [u8], now: u64, uni
     match h.word {
         .Ask => {
             // Origins from elsewhere, and those of documents that are nobody's, have nothing here.
-            let good = trust.is_at(h.origin) && h.url != "" && h.url.len() <= 64 && s.reads(serial) < MOST_READ
+            let good = trust.keeps(h.origin) && h.url != "" && h.url.len() <= 64 && s.reads(serial) < MOST_READ
             if !good { s.refuse(serial, h.origin); return }
             let i = s.shelf(h.origin, now)
             s.touch(i, now, unix)
@@ -259,7 +259,8 @@ priv fn Store.wrote(mut s: Store, i: u64, serial: u64, w: net.StorageNews, now: 
     }
     let era = s.shelves[i].era.clone()
     if !did.told.is_empty() {
-        let url = if w.url.len() < 65_536 && origin_of(w.url) == origin { w.url.clone() } else { "$origin/" }
+        let home = origin.split(WITHIN)[0]
+        let url = if w.url.len() < 65_536 && origin_of(w.url) == home { w.url.clone() } else { "$home/" }
         let rest = begin_rest(origin, era, url)
         for o in did.told { net.put_storage_op(mut rest, o.key, o.old, o.value) }
         let to = s.within(i, serial, rest.len())
@@ -469,10 +470,13 @@ fn Store.forget(mut s: Store, site: str) -> bool needs { std.os.Libc, std.sys.Fs
     fine
 }
 
-priv fn is_of(origin: str, site: str) -> bool {
-    let whole = net.cookie_site(origin)
-    let at = whole.find("://") ?? return false
-    net.in_site(whole[at + 3..], site)
+/// Whether a site keeps that, at home or in the pages of another. What others keep in its pages goes with it too: it may
+/// tell who was signed in there.
+priv fn is_of(name: str, site: str) -> bool {
+    name.split(WITHIN).any({ part =>
+        let whole = net.cookie_site(part)
+        (try whole.find("://")) is .Ok(at) && net.in_site(whole[at + 3..], site)
+    })
 }
 
 /// Everything is in the files after this, if it can be.
