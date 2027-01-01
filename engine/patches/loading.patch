@@ -1791,7 +1791,7 @@
      if !c.path.starts_with("/") || c.path.len() > 1024 || unsafe_field(c.path) { return false }
      if c.domain.is_empty() || c.domain.len() > 254 || c.domain.starts_with(".") || c.domain.contains("..") || unsafe_field(c.domain) { return false }
      if !c.host_only && (suffix(c.domain) == 0 || host_ip(c.domain) is .Some(_)) { return false }
-@@ -56,27 +78,120 @@
+@@ -56,27 +78,121 @@
      true
  }
  
@@ -1908,19 +1908,20 @@
 +/// Whether `host` belongs to the site with the registrable domain `site`.
 +pub fn in_site(host: str, site: str) -> bool { host == site || matches_domain(host, site) && site_of(host) == site }
 +
-+/// Removes what a site has set, with what others have set inside of it. `site` is a registrable domain, or "" for all.
-+/// Who watches hears of every one.
-+pub fn Jar.forget(mut jar: Jar, site: str) {
++/// Removes what a site has set, wherever that was, and with `inside` what others have set inside of it. `site` is a
++/// registrable domain, or "" for all. Who watches hears of every one.
++pub fn Jar.forget(mut jar: Jar, site: str, inside: bool = true) {
 +    let gone: Vec<u64> = []
 +    for i in 0..jar.list.len() {
 +        let top = jar.list[i].partition
-+        if site == "" || top == "https://$site" || top == "http://$site" || in_site(jar.list[i].domain, site) { gone.push(i) }
++        let within = inside && (top == "https://$site" || top == "http://$site")
++        if site == "" || within || in_site(jar.list[i].domain, site) { gone.push(i) }
 +    }
 +    jar.take_out(gone, true)
  }
  
  /// Replacement and deletion share the full cookie scope, including partition and ancestor bit.
-@@ -101,7 +216,9 @@
+@@ -101,7 +217,9 @@
      if jar.changes.len() < COOKIE_CHANGE_BATCH { return [] }
      jar.take_changes()
  }
@@ -1931,7 +1932,7 @@
  pub fn Jar.take_changes(mut jar: Jar) -> Vec<Cookie> { std.mem.take(mut jar.changes) }
  
  /// Apply a page's mutations to the context jar in its existing creation
-@@ -176,13 +293,28 @@
+@@ -176,13 +294,28 @@
      .Some(std.time.days_from_civil(d) * 86400 + (h * 3600 + m * 60 + sec).to_i64())
  }
  
@@ -1962,7 +1963,7 @@
      if std.bytes.rfind_byte(u.path, '/') is .Some(last) && last > 0 { c.path = net.own(u.path[0..last]) }
      c.source_scheme = if u.scheme is "https" | "wss" { "Secure" } else { "NonSecure" }
      let root = false
-@@ -204,7 +336,7 @@
+@@ -204,7 +337,7 @@
              "domain" => domain = net.lower(val)
              "path" => { if val.starts_with("/") { c.path = val.clone(); root = val == "/" } }
              "max-age" => { if seconds(val) is .Some(n) { age = .Some(n) } }
@@ -1971,7 +1972,7 @@
              "samesite" => c.same_site = match net.lower(val) { "none" => "None", "lax" => "Lax", "strict" => "Strict", _ => "" }
              _ => {}
          }
-@@ -225,13 +357,25 @@
+@@ -225,13 +358,25 @@
      if c.secure && !secure { return }
      for old in jar.list {
          if old.partition != c.partition || old.cross_site_ancestor != c.cross_site_ancestor || old.name != c.name || stale(old, now) { continue }
@@ -1998,7 +1999,7 @@
      let site: Option<str> = .None
      let keys: Vec<u64> = []
      for i in 0..jar.list.len() {
-@@ -241,7 +385,8 @@
+@@ -241,7 +386,8 @@
              if c.cross_site_ancestor != ancestor || !(site is .Some(key) && c.partition == key) { continue }
          }
          if stale(c, now) || (script && c.http_only) || (c.secure && !is_trustworthy(u)) { continue }
@@ -2008,7 +2009,7 @@
          if u.host != c.domain && (c.host_only || !matches_domain(u.host, c.domain)) { continue }
          if matches_path(u.path, c.path) { keys.push(i) }
      }
-@@ -250,8 +395,15 @@
+@@ -250,8 +396,15 @@
          let y = jar.list[b].path.len()
          if x == y { a.cmp(b) } else { y.cmp(x) }
      })
@@ -2024,7 +2025,7 @@
          if !out.is_empty() { out.push("; ") }
          if !jar.list[i].name.is_empty() {
              out.push(jar.list[i].name)
-@@ -273,12 +425,32 @@
+@@ -273,12 +426,33 @@
  
  /// Every input path uses the same bounded publication queue. The page forwards
  /// full batches to its context before the tail returned by CookieChanges.
@@ -2046,11 +2047,12 @@
 +}
 +
 +/// A site says with an answer that what it has here is to go, which is how some sign out. Its cookies go at once, those
-+/// that came with the answer too. Who keeps more of sites than this does finds the rest in `cleared`.
++/// that came with the answer too, but not what others have set inside of it: as in Chrome that isn't its own to remove.
++/// Who keeps more of sites than this does finds the rest in `cleared`.
 +pub fn Io.clear_site(mut io: Io, u: std.url.Url, headers: Vec<Header>) {
 +    let header = header_all(headers, "clear-site-data")
 +    if header == "" || !is_trustworthy(u) { return }
-+    if clears(header, "cookies") { io.jar.forget(site_of(u.host)); io.publish_cookies() }
++    if clears(header, "cookies") { io.jar.forget(site_of(u.host), false); io.publish_cookies() }
 +    for one in [("storage", origin_of(u)), ("cache", site_of(u.host))] {
 +        if clears(header, one.0) && !io.cleared.contains(one) { io.cleared.push(one.clone()) }
 +    }
@@ -2059,7 +2061,7 @@
  pub fn Io.document_cookie(mut io: Io, url: str, set: str, top: str, above: [str]) -> str {
      let .Some(u) = (try std.url.parse(url)).ok() else { return "" }
      if u.scheme != "http" && u.scheme != "https" { return "" }
-@@ -286,5 +458,8 @@
+@@ -286,5 +460,8 @@
      // In a frame below another site only `SameSite=None` cookies are there, for scripts too.
      let rel: SiteRel = if ancestor { .Cross } else { .Same }
      if !set.is_empty() { io.set_cookie(u, set, .Script, rel, false, io.unix,top,ancestor) }
@@ -3021,7 +3023,7 @@
 +}
 --- a/netio/lood_requests_tests.blood
 +++ b/netio/lood_requests_tests.blood
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,185 @@
 +/// What goes out with a request: which cookies, and from which addresses.
 +namespace net
 +
@@ -3189,6 +3191,22 @@
 +        // However often it is said, it is there once.
 +        for _ in 0..3 { io.clear_site(std.url.parse("https://a.test/")?, [Header { name: "clear-site-data", value: "\"storage\"" }]) }
 +        assert io.cleared.len() == 1
++    }
++}
++
++test "what others have set inside a site stays when the site says that its cookies are to go" {
++    provide { std.sys.Host } {
++        let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
++        defer events.release()
++        let io = quiet_io(Config {}, events)?
++        defer io.close()
++        for (url, top) in [("https://pay.test/", "https://shop.a.test/"), ("https://www.a.test/", "https://b.test/")] {
++            let line = "${url[8..11]}=1; Secure; SameSite=None; Partitioned"
++            io.jar.set_line(std.url.parse(url)?, line, .Http, .Cross, false, io.unix, top, true)
++        }
++        assert io.jar.all(io.unix).len() == 2
++        assert left(mut io, "\"cookies\"", "https://a.test/")? == "2 "
++        assert io.jar.all(io.unix).map({ c => c.name.clone() }) == ["pay", "sid"]
 +    }
 +}
 --- a/netio/lood_shared_tests.blood
