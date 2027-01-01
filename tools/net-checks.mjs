@@ -181,11 +181,11 @@ function program(bin, args, env = {}) {
   running.add(child)
   child.said = ''
   child.stderr.setEncoding('utf8').on('data', (d) => { child.said += d })
-  child.ended = new Promise((r) => child.on('exit', (code, signal) => {
-    running.delete(child)
-    child.over = signal ?? code
-    r(child.over)
-  }))
+  const end = (how) => { running.delete(child); child.over = how }
+  child.ended = new Promise((r) => {
+    child.on('exit', (code, signal) => { end(signal ?? code); r(child.over) })
+    child.on('error', (e) => { end(e.code); r(e.code) })
+  })
   return child
 }
 
@@ -494,6 +494,12 @@ const checks = {
     await p.kill()
     await p.start()
     same('what a dead one left behind is no hindrance', await lives(), 200)
+    await p.stop()
+    // One that is on its way out has still the lock, but nobody can come to it any more. The next one waits for it.
+    const lock = path.join(p.profile, 'lock'), last = program('flock', [lock, 'sleep', '1'])
+    if (await Promise.race([last.ended, sleep(200)]) !== undefined) return
+    await p.start()
+    same('the next one', await lives(), 200)
   },
 
   // It stays as long as somebody needs it.
@@ -780,6 +786,15 @@ const checks = {
     same('nothing for the next one', b.heard, [])
     await release('?mine')
     same('but its own', (await mine).text, 'slow ')
+  },
+
+  // Every page is a connection, and so is every server. A Mac lets a program have 256 files open if it says nothing.
+  async many(p) {
+    p.net = program('sh', ['-c', 'ulimit -Sn 64 && exec "$0" "$@"', opt.net, ...p.args()])
+    await p.listens()
+    const all = await Promise.all(Array.from({ length: 100 }, () => p.raw()))
+    const got = await Promise.all(all.map((a) => a.visit(`${p.site()}/small`)))
+    same('what they got', [...new Set(got.map((x) => x.failed?.kind ?? x.text))], ['small '])
   },
 
   // A disk that takes no more costs only what would be kept. Needs a small disk, which only Linux gives everybody.
