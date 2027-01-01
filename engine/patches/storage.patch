@@ -1,6 +1,6 @@
 --- a/engine/web/lood_storage_tests.blood
 +++ b/engine/web/lood_storage_tests.blood
-@@ -0,0 +1,478 @@
+@@ -0,0 +1,518 @@
 +/// `localStorage` that somebody outside keeps. Here that is the test itself: it reads what the page says, and answers.
 +namespace web
 +
@@ -479,6 +479,46 @@
 +        s.close()
 +    }
 +}
++
++/// For whom the page has asked for something since the last time: who asks, which page is on show, and what is between.
++priv fn Shared.clients(s: Shared) -> str {
++    let out: Vec<str> = []
++    while move s.asked.try_recv() is .Ok(c) {
++        match c {
++            .Cookie { url, top, above, .. } => out.push("$url in $top through ${std.text.join(above, " ")}")
++            .Start { req, .. } => out.push("${req.referrer} in ${req.top} through ${std.text.join(req.above, " ")}")
++            _ => {}
++        }
++    }
++    std.text.join(out, ", ")
++}
++
++test "cookies: a frame without an address has those of the page that made it" {
++    provide { std.sys.Host } {
++        let s = shared(false, "<iframe srcdoc='<p>in'></iframe><iframe></iframe>")?
++        let _ = s.clients()
++        for frame in 0..2 {
++            let _ = s.run("frames[$frame].eval('document.cookie=\"a=1\"')")
++            assert s.clients() == "$HERE/p in $HERE/p through "
++        }
++        s.close()
++    }
++}
++
++test "cookies: a request of a frame says what is around the frame, whatever its address" {
++    provide { std.sys.Host } {
++        let s = shared(false, "<iframe srcdoc=\"<iframe srcdoc='<p>in'></iframe>\"></iframe>")?
++        let _ = s.run("var ask=frames[0].frames[0].eval('()=>{fetch(\"$HERE/x\")}')")
++        let _ = s.clients()
++        let _ = s.run("ask()")
++        assert s.clients() == "$HERE/p in $HERE/p through $HERE/p"
++        // A document from an object URL asks as the page that made it, and is as much inside others as that one.
++        s.p.host.parked[if frame_parent(s.p.host, 2) == 0 { 1u32 } else { 2u32 }].doc.url = "blob:$HERE/1"
++        let _ = s.run("ask()")
++        assert s.clients() == "$HERE/ in $HERE/p through $HERE/p"
++        s.close()
++    }
++}
 --- a/engine/web/storage_area.blood
 +++ b/engine/web/storage_area.blood
 @@ -2,7 +2,7 @@
@@ -514,14 +554,18 @@
      let slot = add_storage(mut rt, Storage { area: index })
      let v = wrap_storage(mut rt, slot)
      let _ = rt.root(v)
-@@ -131,6 +132,7 @@
+@@ -131,7 +132,10 @@
      let id = h.io.fresh_id()
      let top = request_client(h,frame_top(h,h.at))
      let above = frames_between(h, h.at)
+-    h.io.send(.Cookie { id, url: h.doc.url.clone(), set: base.own(line), top, above })
++    // A document without an address has the cookies of the page that made it. An object URL is an address, and has none.
++    let url = frame_tree(h, frame_principal(h, h.at)).url.clone()
 +    h.publish_storage()
-     h.io.send(.Cookie { id, url: h.doc.url.clone(), set: base.own(line), top, above })
++    h.io.send(.Cookie { id, url: move url, set: base.own(line), top, above })
      let stop = std.num.min(h.deadline, now() + 2_000_000_000)
      loop {
+         let .Some(e) = h.io.next_until(stop) else { return "" }
 --- a/engine/web/storage_control.blood
 +++ b/engine/web/storage_control.blood
 @@ -113,6 +113,8 @@
