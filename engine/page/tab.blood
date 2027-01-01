@@ -447,6 +447,7 @@ fn obey(mut t: Tab, mut p: web.Page, fd: std.os.Fd, c: Cmd) -> bool needs { std.
 
 /// What the network and the page's scripts left for us.
 fn settle(mut t: Tab, mut p: web.Page, fd: std.os.Fd) needs { std.os.Libc } {
+    p.host.publish_storage()
     p.host.enter(p.top)
     for note in std.mem.take(mut p.host.io.tap.notes) {
         match note {
@@ -503,6 +504,7 @@ const FRAME: u64 = 8_000_000
 fn pump(mut t: Tab, mut p: web.Page, glass: std.sync.Mutex<Glass>, nudges: std.sync.Channel<u64>) -> u64 {
     t.lend(mut p, glass, nudges)
     let wake = p.pump_ready(std.u64.MAX)
+    p.host.publish_storage()
     t.take_back(glass)
     wake
 }

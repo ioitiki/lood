@@ -2,23 +2,25 @@ namespace keeper
 
 const KEY: [u8; 4] = [1, 2, 3, 4]
 
-test "a ticket is good for its site and its kind, and only from here" {
+test "a ticket is good for its origin and its kind, and only from here" {
     let t = ticket(KEY, "d", "https://a.test")
-    assert ticket_site(KEY, "d", t) == .Some("https://a.test")
-    assert ticket_site(KEY, "f", t) is .None
-    assert ticket_site([9u8], "d", t) is .None
+    assert ticket_origin(KEY, "d", t) == .Some("https://a.test")
+    assert ticket_origin(KEY, "f", t) is .None
+    assert ticket_origin([9u8], "d", t) is .None
     let parts = t.split(" ")
-    assert ticket_site(KEY, "d", "d ${parts[1]} https://b.test") is .None
-    for bad in ["", "d", "d  ", "d x https://a.test", "$t ", " $t"] { assert ticket_site(KEY, "d", bad) is .None }
+    assert ticket_origin(KEY, "d", "d ${parts[1]} https://b.test") is .None
+    for bad in ["", "d", "d  ", "d x https://a.test", "$t ", " $t"] { assert ticket_origin(KEY, "d", bad) is .None }
 }
 
 test "what a page shows of an earlier lood-net is believed when it is ours" {
     let t = Trust {}
-    let good = ticket(KEY, "d", "https://a.test")
+    let good = ticket(KEY, "d", "https://www.a.test:8080")
     t.recall(KEY, link.Hello { documents: [good.clone(), ticket([7u8], "d", "https://b.test")],
         frames: [ticket(KEY, "f", "https://c.test"), good] })
     assert t.documents == ["https://a.test"]
     assert t.frames == ["https://c.test"]
+    assert t.is_at("https://www.a.test:8080") && t.is_at("https://c.test")
+    assert !t.is_at("https://b.test") && !t.is_at("https://a.test")
 }
 
 test "only documents and frames count as delivered" {
@@ -32,6 +34,30 @@ test "only documents and frames count as delivered" {
     // Another scheme is another site.
     assert !t.is_open("http://a.test/")
     assert !t.is_open("https://x.test/") && !t.is_open("") && !t.is_open("about:blank")
+}
+
+test "what a page keeps is only for the origin that was delivered" {
+    let t = Trust {}
+    let shown = t.delivered(KEY, .Document, "https://www.a.test:443/x?y#z")
+    assert ticket_origin(KEY, "d", shown) == .Some("https://www.a.test")
+    let _ = t.delivered(KEY, .Frame, "http://127.0.0.1:81/")
+    let _ = t.delivered(KEY, .Script, "https://cdn.test/a.js")
+    assert t.is_at("https://www.a.test") && t.is_at("http://127.0.0.1:81")
+    for other in ["https://a.test", "https://b.a.test", "http://www.a.test", "https://www.a.test:444"
+        "http://127.0.0.1"
+        "https://cdn.test", "null", "", "https://www.a.test/"] { assert !t.is_at(other) }
+}
+
+test "however many frames a page has, its document is known" {
+    let t = Trust {}
+    let shown = t.delivered(KEY, .Document, "https://news.test/")
+    let frames: Vec<str> = []
+    for i in 0..link.MEMORY + 1 { frames.push(t.delivered(KEY, .Frame, "https://f$i.test/")) }
+    assert t.is_at("https://news.test") && !t.is_at("https://f0.test") && t.is_at("https://f1.test")
+    // And so it is after a crash, when the frames come last.
+    let u = Trust {}
+    u.recall(KEY, link.Hello { documents: [shown], frames })
+    assert u.is_at("https://news.test") && !u.is_at("https://f0.test") && u.is_at("https://f1.test")
 }
 
 test "a request under a page that is there stays as it is" {

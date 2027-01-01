@@ -242,3 +242,123 @@ test "hosts that want https come back as they were, the last line for each" {
     let anew = host_lines(list, 200)
     assert std.bytes.count_byte(anew, '\n') == 1 && hosts_of(anew.to_str() ?? "", 200) == "a.test 600 true"
 }
+
+/// Do what the thread would do with what it was asked for.
+fn synced(asked: std.sync.Channel<str>) needs { std.os.Libc } {
+    let again = std.sync.Channel.unbounded<str>()
+    while move asked.try_recv() is .Ok(p) { let _ = again.try_send(p) }
+    std.sync.Channel.close(again)
+    sync_files(again)
+    again.release()
+}
+
+fn one_of_many(path: str) -> Journal needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    let (j, was) = Journal.open(path)
+    j.many = true
+    j.size = was.len()
+    move j
+}
+
+test "one of many has a file from its first line on, and never holds it open" {
+    provide { std.sys.Host, std.os.Libc } { with_folder({ dir =>
+        let path = "$dir/f"
+        let j = one_of_many(path)
+        j.write(5)
+        assert whole(path) == "?" || whole(path) == ""
+        j.note("one")
+        j.write(6)
+        j.note("two")
+        j.write(7)
+        assert whole(path) == "one\ntwo\n" && mode(path) == 0o600 && j.size == 8 && j.fd.is_empty_linear()
+        j.close()
+    }) }
+}
+
+test "one of many is written anew beside, and what comes meanwhile is in both" {
+    provide { std.sys.Host, std.os.Libc } { with_folder({ dir =>
+        let path = "$dir/f"
+        let asks = std.sync.Channel.unbounded<str>()
+        let j = one_of_many(path)
+        j.note("one")
+        j.write(5)
+        assert j.renew(std.bytes.of_str("ONE\n"), 6)
+        assert whole("$path.new") == "ONE\n" && whole("$path.undone") == "" && mode("$path.new") == 0o600
+        j.note("two")
+        j.write(7)
+        assert whole("$path.new") == "ONE\ntwo\n" && whole(path) == "one\n\ntwo\n"
+        assert j.next() == 0
+        j.tick(8, asks)
+        synced(asks)
+        assert whole(path) == "ONE\ntwo\n" && whole("$path.new") == ""
+        assert j.beside && j.next() == 6 + SYNC_EVERY && !j.is_quiet()
+        j.look(6 + SYNC_EVERY)
+        assert !j.beside && !j.lame
+        j.note("three")
+        j.write(9)
+        assert whole(path) == "ONE\ntwo\nthree\n" && !j.beside && !j.lame && whole("$path.new") == ""
+        j.close()
+        asks.release()
+    }) }
+}
+
+test "when the disk doesn't take the new file, the old one is there and it is tried again" {
+    provide { std.sys.Host, std.os.Libc } { with_folder({ dir =>
+        let path = "$dir/f"
+        let j = one_of_many(path)
+        j.note("one")
+        j.write(5)
+        assert j.renew(std.bytes.of_str("ONE\n"), 6)
+        // The thread gives up like this.
+        let _ = try std.os.rename("$path.new", "$path.failed")
+        j.note("two")
+        j.write(7)
+        assert j.lame && !j.beside && whole(path) == "one\n\n" && whole("$path.failed") == ""
+        assert !j.overdue(8) && j.overdue(7 + RETRY_EVERY)
+        assert j.renew(std.bytes.of_str("ONE\ntwo\n"), 9) && !j.lame && j.beside
+        j.close()
+    }) }
+}
+
+test "a line that the new file got in the moment it was moved does no harm" {
+    provide { std.sys.Host, std.os.Libc } { with_folder({ dir =>
+        let path = "$dir/f"
+        let asks = std.sync.Channel.unbounded<str>()
+        let j = one_of_many(path)
+        j.note("one")
+        j.write(5)
+        assert j.renew(std.bytes.of_str("ONE\n"), 6)
+        j.tick(7, asks)
+        synced(asks)
+        // It is there twice then.
+        let _ = try add_to(path, std.bytes.of_str("two\n"), 0)
+        j.note("two")
+        j.write(8)
+        assert !j.lame && !j.beside && whole(path) == "ONE\ntwo\ntwo\n"
+        // One that can't be put in its place says so.
+        assert j.renew(std.bytes.of_str("TWO\n"), 9)
+        std.os.unlink_bytes_quiet(std.bytes.of_str(path))
+        let _ = try std.os.mkdir(path, 0o700)
+        j.tick(10, asks)
+        synced(asks)
+        assert whole("$path.failed") == "TWO\n"
+        j.look(9 + SYNC_EVERY)
+        assert j.lame && whole("$path.failed") == ""
+        let _ = try std.os.rmdir(path)
+        j.close()
+        asks.release()
+    }) }
+}
+
+test "one of many is too long when it is mostly of the past" {
+    provide { std.sys.Host, std.os.Libc } { with_folder({ dir =>
+        let j = one_of_many("$dir/f")
+        let line = std.text.repeat("x", 99_999)
+        j.note(line)
+        j.need = 100_000
+        for i in 0..4 { assert !j.overdue(5); j.write(5); j.note(line) }
+        j.write(5)
+        assert j.overdue(5)
+        assert j.renew([], 6) && !j.overdue(6)
+        j.close()
+    }) }
+}

@@ -103,6 +103,8 @@ fn run(o: Options, settings: net.Config, zone: str, trace: bool, check: bool, fd
         })
         p.host.tools.connect(out.sink(), .None)
         p.host.tools.desk = true
+        // Whoever has the cookies has what pages keep too.
+        p.host.tools.storage_shared = o.net != ""
         p.host.tools.automated = false
         // Fields that ask for the keyboard get it in a tab behind others too.
         p.host.tools.force_focus = true
@@ -115,11 +117,12 @@ fn run(o: Options, settings: net.Config, zone: str, trace: bool, check: bool, fd
         // The network has the address first; the fonts of the system can be found meanwhile.
         p.host.start_fonts()
         turns(mut t, mut p, fd, glass, nudges, todo, mut poller, bell)
-        // The window has gone and nobody waits for us to tidy up.
+        // The window has gone and nobody waits for us to tidy up. But what a script wrote last has to get away.
+        if o.net != "" { p.host.publish_storage(); p.host.io.send(.Quit) }
+        std.tasks.Task.join_ok(move line)
         std.os.exit(0)
         p.close()
         std.sync.Channel.close(cmds)
-        std.tasks.Task.join_ok(move line)
         let _ = std.tasks.Task.join_ok(move net_task)
         std.tasks.Task.join_ok(move reader)
         std.sync.Channel.close(out)

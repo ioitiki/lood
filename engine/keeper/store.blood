@@ -1,0 +1,490 @@
+/// `localStorage` of all pages of the profile. Here is the truth, and every page has a copy to read from. What a page
+/// writes is put in order here, then it is in the file, and only then others hear of it, and the page that it is kept.
+/// So two pages that write at the same moment end with the same, and nothing is undone when `lood-net` dies.
+///
+/// Each origin has a file of its own in the profile. What is in memory of it can be had again from there, and is
+/// given up when nobody uses it.
+namespace keeper
+
+/// Something that is to be told. Where it goes: the serials of the lines, and how far what that page wrote is in it.
+struct Letter { word: net.StorageWord, to: Vec<(u64, u64)>, rest: std.bytes.Bytes }
+
+/// What is known of a file without reading all of it. An origin that couldn't be read is "".
+struct Filed { origin: str, size: u64 = 0, used: i64 = 0 }
+
+linear struct Store {
+    /// The folder. "" keeps nothing.
+    dir: str
+    shelves: Vec<Shelf>
+    /// Where the shelf of an origin is.
+    places: Map<str, u64>
+    /// By the name of the file.
+    files: Map<str, Filed>
+    /// How long they are together.
+    filed: u64 = 0
+    /// Files nobody has looked at yet, from when we began.
+    unseen: Vec<str> = []
+    /// What each page was told and hasn't taken, by the serial of its line.
+    debts: Map<u64, u64>
+    letters: Vec<Letter> = []
+    /// It was said that something can't be kept.
+    said: bool = false
+    limits: StoreLimits = StoreLimits {}
+}
+
+/// What all of them may take together.
+struct StoreLimits {
+    files: u64 = 20_000
+    bytes: u64 = 1_000_000_000
+    /// What may be in memory, when it can be had again and when not.
+    loaded: u64 = 67_108_864
+    memory: u64 = 268_435_456
+}
+
+/// No page that means well writes more at once. It has no more, and says it in parts.
+const MOST_WRITTEN: u64 = 33_554_432
+const MOST_CHANGES: u64 = 262_144
+/// A page that has so much to take is told nothing more, and all of it when little is left. Pages say what they took
+/// only now and then, and have to have said it before that.
+const BEHIND: u64 = 8_388_608
+const CAUGHT_UP: u64 = 2_097_152
+/// What nobody has used for so long is given up in memory.
+const IDLE_NS: u64 = 60_000_000_000
+/// So many files are looked at in one turn.
+const LOOKS: u64 = 64
+/// No page has more origins than this.
+const MOST_READ: u64 = 4096
+/// That a file is only read is noted in it once in so many seconds.
+const DAY: i64 = 86_400
+
+fn Store.open(profile: str) -> Store needs { std.os.Libc } {
+    let s = Store { dir: if profile == "" { "" } else { std.path.join(profile, "storage") }
+        shelves: Vec.new_linear<Shelf>(), places: Map.new(), files: Map.new(), debts: Map.new() }
+    if s.dir == "" { return move s }
+    let _ = try std.os.mkdir(s.dir, 0o700)
+    if move (try std.os.open(s.dir, std.os.O_RDONLY, 0)) is .Ok(d) {
+        let _ = try std.os.fchmod(d.borrow().raw_fd(), 0o700)
+        std.os.close_quiet(move d)
+    }
+    for e in std.os.list_dir(s.dir) ?? [] {
+        // What a new file has, the old one has too.
+        let left = [NEW, UNDONE, FAILED].any({ end => e.name.ends_with(end) }) || e.name.contains(".blood-tmp-")
+        if left {
+            std.os.unlink_bytes_quiet(std.bytes.of_str(std.path.join(s.dir, e.name)))
+        } else if e.name.len() == 64 { s.unseen.push(e.name.clone()) }
+    }
+    move s
+}
+
+/// Look at some of the files that are there: whose they are, how long, and when they were used.
+fn Store.look(mut s: Store, most: u64) needs { std.os.Libc, std.sys.Fs } {
+    let n: u64 = 0
+    while n < most {
+        let .Ok(name) = (try s.unseen.pop()) else { return }
+        n += 1
+        if s.files.contains(name) { continue }
+        let path = std.path.join(s.dir, name)
+        let st = (try std.sys.Fs.stat(path)).ok() ?? continue
+        s.file(name, title_at(path, st.kind is .File), st.len, st.modified.ns / 1_000_000_000)
+    }
+}
+
+/// The first line of a file says whose it is.
+fn title_at(path: str, readable: bool) -> str needs { std.os.Libc } {
+    if !readable { return "" }
+    let fd = std.os.open(path, std.os.O_RDONLY, 0) catch { _ => return "" }
+    let b = std.bytes.Bytes.new()
+    let _ = try b.read_from_fd_upto(fd, 4096)
+    std.os.close_quiet(move fd)
+    title_of(b)
+}
+
+priv fn Store.file(mut s: Store, name: str, origin: str, size: u64, used: i64) {
+    if s.files.lookup(name) is .Some(f) { s.filed -= f.size }
+    s.filed += size
+    s.files.insert(base.own(name), Filed { origin: base.own(origin), size, used })
+}
+
+/// A page says something. `trust` knows which documents it has.
+fn Store.hear(mut s: Store, serial: u64, trust: Trust, body: [u8], now: u64, unix: i64)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let .Some((h, _)) = net.read_storage_head(body) else { return }
+    match h.word {
+        .Ask => {
+            // Origins from elsewhere, and those of documents that are nobody's, have nothing here.
+            let good = trust.is_at(h.origin) && h.url != "" && h.url.len() <= 64 && s.reads(serial) < MOST_READ
+            if !good { s.refuse(serial, h.origin); return }
+            let i = s.shelf(h.origin, now)
+            s.touch(i, now, unix)
+            s.shelves[i].readers.retain({ r => r.serial != serial })
+            s.shelves[i].readers.push(Reader { serial, by: h.url.clone(), behind: true })
+            // A script waits for it, and nothing that is told before is taken until then.
+            s.catch_up(serial, now, BEHIND)
+        }
+        .Wrote => {
+            let .Some(i) = s.read_by(serial, h.origin) else { s.refuse(serial, h.origin); return }
+            let most = if body.len > MOST_WRITTEN { 0 } else { MOST_CHANGES }
+            let .Some(w) = net.read_storage_news(body, most) else {
+                s.leave_one(i, serial)
+                s.refuse(serial, h.origin)
+                return
+            }
+            let _ = s.shelf(h.origin, now)
+            s.wrote(i, serial, w, now, unix)
+        }
+        .Took => {
+            let left = (s.debts.lookup(serial) ?? 0).saturating_sub(h.n)
+            s.debts.insert(serial, left)
+            s.catch_up(serial, now, CAUGHT_UP)
+        }
+        _ => {}
+    }
+}
+
+/// The place of an origin's shelf, where a page has a copy of it.
+priv fn Store.read_by(s: Store, serial: u64, origin: str) -> Option<u64> {
+    let i = s.places.lookup(origin) ?? return .None
+    for r in s.shelves[i].readers { if r.serial == serial { return .Some(i) } }
+    .None
+}
+
+/// Of how many origins a page has a copy.
+priv fn Store.reads(s: Store, serial: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.shelves.len_linear() { if s.shelves[i].readers.any({ r => r.serial == serial }) { n += 1 } }
+    n
+}
+
+priv fn Store.refuse(mut s: Store, serial: u64, origin: str) {
+    s.tell(.Refused, [(serial, 0)], origin, "", "", [])
+}
+
+fn begin_rest(origin: str, era: str, url: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    net.put_storage_names(mut b, origin, era, url)
+    b
+}
+
+priv fn Store.tell(mut s: Store, word: net.StorageWord, to: Vec<(u64, u64)>, origin: str, era: str, url: str,
+    ops: Vec<net.StorageOp>) {
+    let rest = begin_rest(origin, era, url)
+    for o in ops { net.put_storage_op(mut rest, o.key, o.old, o.value) }
+    s.send(word, to, move rest)
+}
+
+/// How long the word and the number before the rest of a letter are.
+const LETTER_HEAD: u64 = 9
+
+priv fn Store.send(mut s: Store, word: net.StorageWord, to: Vec<(u64, u64)>, move rest: std.bytes.Bytes) {
+    for t in to { s.debts.insert(t.0, (s.debts.lookup(t.0) ?? 0) + LETTER_HEAD + rest.len()) }
+    s.letters.push(Letter { word, to: to.clone(), rest: move rest })
+}
+
+/// The shelf of an origin, with what is on it.
+priv fn Store.shelf(mut s: Store, origin: str, now: u64) -> u64
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let at: u64 = 0
+    if s.places.lookup(origin) is .Some(i) { at = i } else {
+        at = s.shelves.len_linear()
+        for i in 0..at { if s.shelves[i].origin == "" { at = i; break } }
+        if at == s.shelves.len_linear() { s.shelves.push_linear(Shelf.empty()) }
+        s.shelves[at].origin = base.own(origin)
+        s.places.insert(base.own(origin), at)
+    }
+    s.shelves[at].used_ns = now
+    if s.shelves[at].loaded { return at }
+    let (j, text) = Journal.open(s.path(origin))
+    j.many = true
+    j.size = text.len()
+    j.said = s.said
+    std.mem.replace(mut s.shelves[at].journal, move j).close()
+    s.shelves[at].recall(text)
+    s.shelves[at].journal.need = s.shelves[at].weight
+    // The last line may have been cut short. What comes next doesn't belong to it.
+    if text.len() > 0 && text.view_of()[text.len() - 1] != 10 { s.shelves[at].journal.note("") }
+    if s.shelves[at].era == "" && !s.shelves[at].items.is_empty() {
+        // It doesn't say which store it is any more, and from now on it is another one.
+        s.shelves[at].era = new_era()
+        let _ = s.shelves[at].journal.renew(s.shelves[at].text(), now)
+    }
+    s.relieve(at)
+    at
+}
+
+priv fn new_era() -> str needs { std.sys.Random } { hex(std.sys.Random.bytes(16) ?? []) }
+
+priv fn file_name(origin: str) -> str { hex(std.crypto.sha256(std.bytes.of_str(origin))) }
+
+fn Store.path(s: Store, origin: str) -> str {
+    if s.dir == "" { "" } else { std.path.join(s.dir, file_name(origin)) }
+}
+
+/// A file that is only read should look used too.
+priv fn Store.touch(mut s: Store, i: u64, now: u64, unix: i64) needs { std.os.Libc, std.sys.Stdio } {
+    let name = file_name(s.shelves[i].origin)
+    if s.dir == "" || !(s.files.lookup(name) is .Some(f) && f.used < unix - DAY) { return }
+    s.shelves[i].journal.note("")
+    s.keep(i, unix, now)
+}
+
+/// Put what was noted into the file.
+priv fn Store.keep(mut s: Store, i: u64, unix: i64, now: u64) needs { std.os.Libc, std.sys.Stdio } {
+    s.shelves[i].journal.write(now)
+    s.said = s.said || s.shelves[i].journal.said
+    if s.shelves[i].journal.path != "" {
+        s.file(file_name(s.shelves[i].origin), s.shelves[i].origin, s.shelves[i].journal.size, unix)
+    }
+}
+
+/// Do what a page wrote, and say so.
+priv fn Store.wrote(mut s: Store, i: u64, serial: u64, w: net.StorageNews, now: u64, unix: i64)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let origin = s.shelves[i].origin.clone()
+    let by = ""
+    for r in s.shelves[i].readers { if r.serial == serial { by = r.by.clone() } }
+    let did = Outcome {}
+    // It may have been done before, when somebody died before saying so. And what was written for a store that is gone
+    // isn't for this one.
+    if w.n > s.shelves[i].known(by) {
+        if w.era == "" || w.era == s.shelves[i].era { did = s.shelves[i].write(w.ops, s.has_room()) }
+        s.shelves[i].saw(by, w.n)
+    }
+    if !did.told.is_empty() {
+        if s.shelves[i].era == "" {
+            s.shelves[i].era = new_era()
+            s.shelves[i].journal.note(s.shelves[i].title())
+        }
+        s.shelves[i].journal.note(done_row(by, w.n, did.told))
+        s.keep(i, unix, now)
+    }
+    let era = s.shelves[i].era.clone()
+    if !did.told.is_empty() {
+        let url = if w.url.len() < 65_536 && origin_of(w.url) == origin { w.url.clone() } else { "$origin/" }
+        let rest = begin_rest(origin, era, url)
+        for o in did.told { net.put_storage_op(mut rest, o.key, o.old, o.value) }
+        let to = s.within(i, serial, rest.len())
+        if !to.is_empty() { s.send(.Changed, to, move rest) }
+    }
+    s.tell(.Kept, [(serial, s.shelves[i].known(by))], origin, era, "", did.back)
+    if !did.told.is_empty() { s.trim(i); s.relieve(i) }
+}
+
+/// The other pages that have a copy, but those that are behind or come to be.
+priv fn Store.within(mut s: Store, i: u64, serial: u64, size: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for j in 0..s.shelves[i].readers.len() {
+        let r = s.shelves[i].readers[j].clone()
+        if r.serial == serial || r.behind { continue }
+        if s.too_much(r.serial, size) { s.shelves[i].readers[j].behind = true; continue }
+        out.push((r.serial, s.shelves[i].known(r.by)))
+    }
+    out
+}
+
+priv fn Store.too_much(s: Store, serial: u64, size: u64) -> bool {
+    let owes = s.debts.lookup(serial) ?? 0
+    owes > CAUGHT_UP && owes + size > BEHIND
+}
+
+/// Tell a page all of what it has missed, as soon as there is no more than `most` that it hasn't taken.
+priv fn Store.catch_up(mut s: Store, serial: u64, now: u64, most: u64)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    for i in 0..s.shelves.len_linear() {
+        for j in 0..s.shelves[i].readers.len() {
+            if s.shelves[i].readers[j].serial != serial || !s.shelves[i].readers[j].behind { continue }
+            if (s.debts.lookup(serial) ?? 0) > most { return }
+            s.shelves[i].readers[j].behind = false
+            let known = s.shelves[i].known(s.shelves[i].readers[j].by)
+            let origin = s.shelves[i].origin.clone()
+            let _ = s.shelf(origin, now)
+            let rest = begin_rest(origin, s.shelves[i].era, "")
+            for n in 0..s.shelves[i].items.len() {
+                let (k, v) = (s.shelves[i].items.keys_view()[n].clone(), s.shelves[i].items.values_view()[n].clone())
+                net.put_storage_op(mut rest, .Some(k), .None, .Some(v))
+            }
+            s.send(.Whole, [(serial, known)], move rest)
+        }
+    }
+}
+
+/// A page has gone.
+fn Store.leave(mut s: Store, serial: u64) {
+    for i in 0..s.shelves.len_linear() { s.leave_one(i, serial) }
+    let _ = s.debts.remove(serial)
+}
+
+priv fn Store.leave_one(mut s: Store, i: u64, serial: u64) { s.shelves[i].readers.retain({ r => r.serial != serial }) }
+
+/// Whether anybody may write more than is there. Only when what is in use takes all of it there is no room.
+priv fn Store.has_room(s: Store) -> bool {
+    if s.dir == "" { s.in_memory() <= s.limits.memory } else { s.filed <= s.limits.bytes }
+}
+
+fn Store.in_memory(s: Store) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.shelves.len_linear() { n += s.shelves[i].weight }
+    n
+}
+
+/// Nobody has a copy, so it can go.
+priv fn Store.unread(s: Store, origin: str) -> bool {
+    match s.places.lookup(origin) { .Some(i) => s.shelves[i].readers.is_empty(), .None => true }
+}
+
+/// When there is too much, what nobody has used for the longest time goes, and a little more, so that it isn't each
+/// time. Never what is at `but`.
+priv fn Store.trim(mut s: Store, but: u64) needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    if s.dir == "" {
+        if s.in_memory() <= s.limits.memory { return }
+        let all: Vec<(u64, u64)> = []
+        for i in 0..s.shelves.len_linear() {
+            let free = s.shelves[i].origin != "" && s.shelves[i].readers.is_empty()
+            if i != but && free { all.push((s.shelves[i].used_ns, i)) }
+        }
+        all.sort_by({ a, b => a.0.cmp(b.0) })
+        for a in all { if s.in_memory() <= s.limits.memory / 20 * 19 { return }; s.take_down(a.1) }
+        return
+    }
+    if s.files.len() <= s.limits.files && s.filed <= s.limits.bytes { return }
+    s.look(std.u64.MAX)
+    if s.files.len() <= s.limits.files && s.filed <= s.limits.bytes { return }
+    let all: Vec<(i64, str)> = []
+    for (name, f) in s.files.entries() { if s.unread(f.origin) { all.push((f.used, name.clone())) } }
+    all.sort_by({ a, b => a.0.cmp(b.0) })
+    for a in all {
+        if s.files.len() <= s.limits.files / 20 * 19 && s.filed <= s.limits.bytes / 20 * 19 { return }
+        if s.files.lookup(a.1) is .Some(f) && s.places.lookup(f.origin) is .Some(i) { s.take_down(i) }
+        let _ = s.unlink(a.1)
+    }
+}
+
+/// Remove a file. True when it is gone.
+priv fn Store.unlink(mut s: Store, name: str) -> bool needs { std.os.Libc } {
+    let path = std.path.join(s.dir, name)
+    // The new one first: otherwise it could take the place of the old one in between.
+    for end in [NEW, FAILED] { std.os.unlink_bytes_quiet(std.bytes.of_str("$path$end")) }
+    let gone = match try std.os.unlink(path) { .Ok(_) => true, .Err(e) => e.code == std.os.ENOENT }
+    if gone && s.files.remove(name) is .Some(f) { s.filed -= f.size }
+    gone
+}
+
+/// Forget in memory what an origin has, and that there was anything.
+priv fn Store.take_down(mut s: Store, i: u64) needs { std.os.Libc } {
+    let _ = s.places.remove(s.shelves[i].origin)
+    std.mem.replace(mut s.shelves[i], Shelf.empty()).discard()
+}
+
+/// Memory is for what is in use. The rest is in the files, when they have all of it.
+priv fn Store.relieve(mut s: Store, but: u64) needs { std.os.Libc } {
+    if s.dir == "" { return }
+    let all = s.in_memory()
+    while all > s.limits.loaded {
+        let (old, at) = (std.u64.MAX, std.u64.MAX)
+        for i in 0..s.shelves.len_linear() {
+            if i != but && s.shelves[i].weight > 0 && s.shelves[i].used_ns < old && s.shelves[i].journal.is_quiet() {
+                old = s.shelves[i].used_ns
+                at = i
+            }
+        }
+        if at == std.u64.MAX { return }
+        all -= s.shelves[at].weight
+        s.put_away(at)
+    }
+}
+
+priv fn Store.put_away(mut s: Store, i: u64) needs { std.os.Libc } {
+    if s.shelves[i].readers.is_empty() { s.take_down(i); return }
+    // Who wrote last is in the file as well, but for what changed nothing. That did no harm the first time either.
+    s.shelves[i].clear()
+    s.shelves[i].loaded = false
+}
+
+/// What is due: files that are too long or lack something, what should be on the disk by now, and what nobody uses.
+fn Store.tick(mut s: Store, now: u64, syncs: std.sync.Channel<str>)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    s.look(LOOKS)
+    for i in 0..s.shelves.len_linear() {
+        if s.shelves[i].origin == "" { continue }
+        if s.shelves[i].loaded && s.shelves[i].journal.overdue(now) { let _ = s.renew(i, now) }
+        s.shelves[i].journal.look(now)
+        s.shelves[i].journal.tick(now, syncs)
+        if now < s.shelves[i].used_ns + IDLE_NS { continue }
+        if s.dir == "" || s.shelves[i].journal.lost {
+            // There is nothing to forget where nothing was written.
+            if s.shelves[i].readers.is_empty() && s.shelves[i].era == "" { s.take_down(i) }
+        } else if s.shelves[i].journal.is_quiet() && (s.shelves[i].loaded || s.shelves[i].readers.is_empty()) {
+            s.put_away(i)
+        }
+    }
+}
+
+priv fn Store.renew(mut s: Store, i: u64, now: u64) -> bool needs { std.os.Libc, std.sys.Stdio } {
+    let fine = s.shelves[i].journal.renew(s.shelves[i].text(), now)
+    s.said = s.said || s.shelves[i].journal.said
+    fine
+}
+
+/// When to look again.
+fn Store.next(s: Store) -> u64 {
+    if !s.unseen.is_empty() { return 0 }
+    let at = std.u64.MAX
+    for i in 0..s.shelves.len_linear() {
+        if s.shelves[i].origin == "" { continue }
+        at = std.num.min(at, s.shelves[i].journal.next())
+        let idle = s.shelves[i].loaded && s.shelves[i].journal.is_quiet()
+        if idle { at = std.num.min(at, s.shelves[i].used_ns + IDLE_NS) }
+    }
+    at
+}
+
+/// Forget what a site has, or everything for "". Pages that have it in a frame hear that it is gone. True when it is
+/// gone from the disk too.
+fn Store.forget(mut s: Store, site: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    s.look(std.u64.MAX)
+    let fine = true
+    let names: Vec<str> = []
+    // Nobody can say any more whose a file is that doesn't tell. It may be just the one that has to go.
+    for (name, f) in s.files.entries() {
+        if site == "" || f.origin == "" || is_of(f.origin, site) { names.push(name.clone()) }
+    }
+    for i in 0..s.shelves.len_linear() {
+        let origin = s.shelves[i].origin.clone()
+        if origin == "" || !(site == "" || is_of(origin, site)) { continue }
+        // One that couldn't be read isn't among them.
+        if s.dir != "" && !names.contains(file_name(origin)) { names.push(file_name(origin)) }
+        let to: Vec<(u64, u64)> = []
+        for r in s.shelves[i].readers { to.push((r.serial, s.shelves[i].known(r.by))) }
+        let readers = s.shelves[i].readers.clone()
+        for j in 0..readers.len() { readers[j].behind = false }
+        s.take_down(i)
+        if readers.is_empty() { continue }
+        // What these write from now on goes to a new one.
+        s.shelves[i].origin = origin.clone()
+        s.shelves[i].readers = move readers
+        s.places.insert(origin.clone(), i)
+        s.tell(.Forgot, to, origin, "", "", [])
+    }
+    for name in names { if !s.unlink(name) { fine = false } }
+    if s.dir != "" && !names.is_empty() && (try std.os.sync_dir(s.dir)) is .Err(_) { fine = false }
+    fine
+}
+
+priv fn is_of(origin: str, site: str) -> bool {
+    let whole = net.cookie_site(origin)
+    let at = whole.find("://") ?? return false
+    net.in_site(whole[at + 3..], site)
+}
+
+/// Everything is in the files after this, if it can be.
+fn Store.close(move s: Store) needs { std.os.Libc } {
+    for i in 0..s.shelves.len_linear() {
+        let path = s.shelves[i].journal.path.clone()
+        if path == "" || s.shelves[i].journal.is_quiet() { continue }
+        if s.shelves[i].journal.lame { let _ = try std.os.save_atomic(path, s.shelves[i].text()); continue }
+        let fd = std.os.open(path, std.os.O_RDONLY, 0) catch { _ => continue }
+        let _ = try std.os.sync(fd)
+        std.os.close_quiet(move fd)
+    }
+    let Store { shelves, .. } = move s
+    Vec.drain_with(move shelves, { move x => x.discard() })
+}

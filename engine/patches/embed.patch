@@ -319,7 +319,22 @@
      std.mem.swap(mut a.backlog, mut b.backlog)
 --- a/engine/web/inspect.blood
 +++ b/engine/web/inspect.blood
-@@ -150,6 +150,28 @@
+@@ -84,6 +84,14 @@
+     pub storage_overflow: Vec<StorageMutation> = []
+     pub storage_index: Map<(str,str),u64> = Map.new()
+     pub storage_sequence: u64 = 0
++    /// Somebody outside keeps `localStorage`, for other pages too: storage_shared.blood. What the last message was that
++    /// went there, how each origin's store is called, what was written that isn't known to be kept, and how much of what
++    /// was told isn't yet said to be taken in.
++    pub storage_shared: bool = false
++    priv storage_serial: u64 = 0
++    priv storage_eras: Map<str, str> = Map.new()
++    priv storage_mine: Vec<StorageMutation> = []
++    priv storage_took: u64 = 0
+     pub databases: Vec<DatabaseImage> = []
+     /// Stays with the live page across restores, including database deletions.
+     pub database_revision: u64 = 0
+@@ -150,6 +158,28 @@
      /// The controller waits, not the engine (`Page.pump_ready`), and until when it may.
      priv outside: bool = false
      priv wake: u64 = 0
@@ -348,7 +363,7 @@
      /// Out to the front process, from inside a dialog.
      pub out: Option<ToolSink> = .None
  }
-@@ -243,7 +265,8 @@
+@@ -243,7 +273,8 @@
          p.host.enter(back)
          return .None
      }
@@ -358,7 +373,7 @@
      // Nothing outside of the heap holds bare values now.
      p.runtimes[0].tidy()
      p.runtimes[0].no_gc += 1
-@@ -267,6 +290,11 @@
+@@ -267,6 +298,11 @@
      p.runtimes[h.ix].tidy()
      p.runtimes[h.ix].realm = 0
      tools_jobs(mut p.runtimes[h.ix])
@@ -370,7 +385,7 @@
      after_task(mut p.runtimes[h.ix])
      p.runtimes[h.ix].safepoint()
      return_peers(mut p, h.realm)
-@@ -278,11 +306,11 @@
+@@ -278,11 +314,11 @@
  
  /// Where a script asked the document `doc` to go, and forget it. A `<meta>` refresh waits its time.
  pub fn Page.take_refresh(mut p: Page, doc: u32) -> Option<(f64, str, NavigationSource)> {
@@ -387,7 +402,7 @@
      r
  }
  
-@@ -290,6 +318,8 @@
+@@ -290,6 +326,8 @@
  /// an attachment or failed request must not destroy the previous document.
  pub fn Page.commit_frame(mut p: Page, doc: u32, id: net.ReqId, referrer: str, move head: net.Head, start_ns: u64) -> u32 {
      if doc == 0 || doc >= p.host.documents() { return doc }
@@ -396,7 +411,7 @@
      let back = p.host.at
      let gone: Vec<u64> = []
      p.host.loads.for_each { id, l => if l.doc == doc { gone.push(id) } }
-@@ -322,6 +352,8 @@
+@@ -322,6 +360,8 @@
  /// Resolve a single link, never a path supplied by a remote client.
  priv fn zone_file(mut p: Page, name: str) -> Option<Vec<u8>> {
      if p.read_file("/usr/share/zoneinfo/$name") is .Some(data) { return .Some(data.clone()) }
@@ -405,7 +420,7 @@
      let index = p.read_file("/usr/share/zoneinfo/tzdata.zi") ?? return .None
      if index.len() > 1048576 { return .None }
      let text = std.text.from_utf8_lossy(index)
-@@ -626,7 +658,9 @@
+@@ -626,7 +666,9 @@
          let message = if a.argc == 0 { "" } else { rt.to_text(rt.arg(a, 0))? }
          let fallback = if kind != "prompt" || a.argc < 2 { "" } else { rt.to_text(rt.arg(a, 1))? }
          // A page on its way out gets no answer, as in Chrome.

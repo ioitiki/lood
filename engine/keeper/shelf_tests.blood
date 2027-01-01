@@ -1,0 +1,175 @@
+namespace keeper
+
+fn sets(k: str, v: str) -> net.StorageOp { net.StorageOp { key: .Some(base.own(k)), value: .Some(base.own(v)) } }
+fn drops(k: str) -> net.StorageOp { net.StorageOp { key: .Some(base.own(k)) } }
+
+/// The changes, shortly.
+fn brief(ops: Vec<net.StorageOp>) -> str {
+    let out = ""
+    for o in ops { out.push("${o.key ?? "*"}:${o.old ?? "-"}>${o.value ?? "-"} ") }
+    out
+}
+
+fn there(s: Shelf) -> str {
+    let out = ""
+    for (k, v) in s.items.entries() { out.push("$k=$v ") }
+    out
+}
+
+fn shelf(origin: str) -> Shelf {
+    let s = Shelf.empty()
+    s.origin = base.own(origin)
+    s.loaded = true
+    move s
+}
+
+fn count_space(s: Shelf) -> (u64, u64) {
+    let bytes: u64 = 0
+    let weight: u64 = 0
+    for (k, v) in s.items.entries() {
+        bytes += net.storage_space(k) + net.storage_space(v)
+        weight += ITEM + k.len() + v.len()
+    }
+    (bytes, weight)
+}
+
+test "what is written is there, and others hear what it was before" {
+    provide { std.os.Libc } {
+        let s = shelf("https://a.test")
+        let did = s.write([sets("a", "1"), sets("b", "é"), sets("a", "2"), sets("a", "2"), drops("c")], true)
+        assert brief(did.told) == "a:->1 b:->é a:1>2 " && did.back.is_empty()
+        assert there(s) == "a=2 b=é " && s.bytes == 8
+        did = s.write([drops("a"), sets("a", "3"), net.StorageOp {}, net.StorageOp {}, sets("c", "4")], true)
+        assert brief(did.told) == "a:2>- a:->3 *:->- c:->4 " && there(s) == "c=4 "
+        assert count_space(s) == (s.bytes, s.weight)
+        s.discard()
+    }
+}
+
+test "what doesn't fit is given back as it is here" {
+    provide { std.os.Libc } {
+        let s = shelf("https://a.test")
+        let _ = s.write([sets("x", std.text.repeat("x", 2_000_000)), sets("y", "y")], true)
+        let big = std.text.repeat("z", 700_000)
+        let did = s.write([sets("z", big), sets("y", big), sets("q", "1"), sets("y", "2")], true)
+        assert did.back == [drops("z")]
+        assert brief(did.told) == "y:y>2 q:->1 "
+        // Less always fits.
+        assert brief(s.write([drops("y"), sets("x", "1")], true).told).starts_with("y:2>- x:")
+        // Nobody may have more when there is no room at all.
+        did = s.write([sets("q", "12"), sets("n", "1"), drops("x"), sets("q", "3")], false)
+        assert brief(did.told) == "x:1>- q:1>3 " && did.back == [drops("n")]
+        assert count_space(s) == (s.bytes, s.weight)
+        s.discard()
+    }
+}
+
+test "what makes room comes first when it is said too late" {
+    provide { std.os.Libc } {
+        let (half, most) = (std.text.repeat("h", 1_300_000), std.text.repeat("m", 2_000_000))
+        for many in [false, true] {
+            for last in [drops("b"), sets("b", ""), sets("b", "2")] {
+                let s = shelf("https://a.test")
+                let _ = s.write([sets("z", "1"), sets("b", half)], true)
+                let ops: Vec<net.StorageOp> = [sets("n", "1"), sets("a", most), sets("c", "1"), last.clone()
+                    sets("z", "22")]
+                if many { for i in 0..SINGLE { ops.push(drops("gone$i")) } }
+                let did = s.write(ops, true)
+                assert did.back.is_empty() && did.told.len() == 5
+                // What is new stands in the order it was written.
+                let keys: Vec<str> = ["z", "b", "n", "a", "c"]
+                if last.value.is_none() { let _ = try keys.remove(1) }
+                assert s.items.keys() == keys
+                assert s.items.lookup("b") == last.value && s.items.lookup("z") == .Some("22")
+                assert count_space(s) == (s.bytes, s.weight)
+                s.discard()
+            }
+        }
+        // One that goes and comes back is a new one.
+        let s = shelf("https://a.test")
+        let _ = s.write([sets("b", half), sets("y", "1")], true)
+        assert s.write([sets("a", most), drops("b"), sets("b", "2")], true).back.is_empty()
+        assert s.items.keys() == ["y", "a", "b"]
+        s.discard()
+    }
+}
+
+test "of many changes only the end is told" {
+    provide { std.os.Libc } {
+        let s = shelf("https://a.test")
+        let ops: Vec<net.StorageOp> = []
+        for i in 0..1000 { ops.push(sets("k$i", "v")) }
+        assert s.write(ops, true).told.len() == 1000
+        ops = []
+        for i in 0..5000 { ops.push(sets("n", "$i")) }
+        assert brief(s.write(ops, true).told) == "n:->4999 "
+        ops = []
+        for i in 0..1000 { if i != 7 { ops.push(drops("k$i")) } }
+        ops.push(sets("k5", "w"))
+        let did = s.write(ops, true)
+        assert did.told.len() == 1000 && there(s) == "k7=v n=4999 k5=w "
+        let _ = try ops.insert(0, net.StorageOp {})
+        did = s.write(ops, true)
+        assert brief(did.told) == "*:->- k5:->w " && there(s) == "k5=w "
+        assert count_space(s) == (s.bytes, s.weight)
+        s.discard()
+    }
+}
+
+test "a file brings back what was there, in its order, and who wrote it" {
+    provide { std.os.Libc } {
+        let s = shelf("https://a.test")
+        s.era = "e1"
+        let text = std.bytes.Bytes.new()
+        text.push_str("${s.title()}\n")
+        for n in 1..4 {
+            let did = s.write([sets("a$n", "line\n\"$n\" \x00u16:2AA= \u{2028}"), drops("a1"), sets("z", "$n")], true)
+            text.push_str("${done_row("me", n, did.told)}\n")
+            s.saw("me", n)
+        }
+        assert title_of(text) == "https://a.test"
+        let t = shelf("https://a.test")
+        t.recall(text)
+        assert there(t) == there(s) && t.era == "e1" && t.known("me") == 3 && t.known("you") == 0
+        assert (t.bytes, t.weight) == (s.bytes, s.weight)
+        let u = shelf("https://a.test")
+        u.recall(s.text())
+        assert there(u) == there(s) && u.era == "e1" && u.known("me") == 3
+        let other = shelf("https://b.test")
+        other.recall(text)
+        assert there(other) == "" && other.era == "" && other.loaded
+        s.discard()
+        t.discard()
+        u.discard()
+        other.discard()
+    }
+}
+
+test "only what can't be read of a file is lost" {
+    provide { std.os.Libc } {
+        let s = shelf("https://a.test")
+        s.era = "e1"
+        for n in 0..5 { let _ = s.write([sets("k$n", "$n")], true) }
+        let text = base.own(std.bytes.to_str(s.text()) ?? "")
+        let t = shelf("https://a.test")
+        t.recall(std.bytes.of_str(text.replace("\"k2\"", "\"k2").replace("\"4\"}]}\n", "\"4")))
+        assert there(t) == "k0=0 k1=1 k3=3 " && t.era == "e1"
+        t.recall(std.bytes.of_str(text.replace("origin", "or\x01gin")))
+        assert there(t) == "k0=0 k1=1 k2=2 k3=3 k4=4 " && t.era == ""
+        t.recall([0, 255, 10, 10])
+        assert there(t) == "" && title_of([0, 255, 10]) == "" && title_of([]) == ""
+        s.discard()
+        t.discard()
+    }
+}
+
+test "only the last pages that wrote are known" {
+    provide { std.os.Libc } {
+        let s = shelf("https://a.test")
+        for n in 1..MOST_SEEN + 2 { s.saw("p$n", n) }
+        s.saw("p2", 500)
+        s.saw("new", 1)
+        assert s.seen.len() == MOST_SEEN && s.known("p1") == 0 && s.known("p2") == 500 && s.known("p3") == 0
+        s.discard()
+    }
+}

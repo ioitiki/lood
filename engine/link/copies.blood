@@ -1,0 +1,170 @@
+/// The page's books on `localStorage`, beside those on its requests: of which origins it has a copy, and what it wrote
+/// that `lood-net` hasn't confirmed. They outlive the line. When one `lood-net` has died, the next one is asked for the
+/// same origins and told what was written since; it knows by the numbers what the old one had already put on the disk.
+namespace link
+
+priv struct Wrote {
+    n: u64
+    origin: str
+    era: str
+    /// The message.
+    made: Vec<u8>
+    /// It went out over some line, and may have arrived.
+    sent: bool = false
+}
+
+pub struct Copies {
+    /// What this page is called, for the next `lood-net` to know which writes were its own.
+    priv by: str
+    priv origins: Vec<str> = []
+    priv wrote: Vec<Wrote> = []
+    /// How much of that is on its way, and how much hasn't left, and in how many messages.
+    priv away: u64 = 0
+    priv here: u64 = 0
+    priv waits: u64 = 0
+    /// So much may wait here before it is put together.
+    priv room: u64 = HERE
+    /// There is no `lood-net` and never will be.
+    priv alone: bool = false
+}
+
+/// So much may be on its way. What is written beyond that waits here, where the last value of a key is enough.
+const AWAY: u64 = 16_777_216
+const HERE: u64 = 8_388_608
+/// Nor may more messages than this wait here.
+const WAITS: u64 = 1024
+
+pub fn Copies.new(by: str) -> Copies { Copies { by: base.own(by) } }
+
+/// The page says something of its storage. Answers what it has to hear at once, if anything.
+pub fn Copies.say(mut c: Copies, move bytes: Vec<u8>, up: bool, mut out: Pipe) -> Option<Vec<u8>> {
+    let .Some((s, _)) = net.read_storage_head(bytes) else { return .None }
+    match s.word {
+        .Ask => {
+            if c.alone { return .Some(refusal(s.origin)) }
+            if !c.origins.contains(s.origin) { c.origins.push(s.origin.clone()) }
+            if up { c.ask(s.origin, mut out) }
+        }
+        .Wrote => {
+            if c.alone || !c.origins.contains(s.origin) { return .None }
+            c.here += bytes.len()
+            c.waits += 1
+            c.wrote.push(Wrote { n: s.n, origin: s.origin.clone(), era: s.era.clone(), made: move bytes })
+            if up && c.away < AWAY { c.push(mut out) } else if c.here > c.room || c.waits > WAITS { c.squeeze() }
+        }
+        .Took => if up { out.put(.Store, 0, bytes, []) }
+        _ => {}
+    }
+    .None
+}
+
+priv fn refusal(origin: str) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(net.StorageNews { word: .Refused, origin: base.own(origin) }.bytes())
+}
+
+priv fn Copies.ask(c: Copies, origin: str, mut out: Pipe) {
+    out.put(.Store, 0, net.StorageNews { word: .Ask, origin: base.own(origin), url: c.by.clone() }.bytes(), [])
+}
+
+/// Send all that was written. It goes before anything else the page asks: who sees the answer to that may count on it.
+pub fn Copies.push(mut c: Copies, mut out: Pipe) {
+    if c.here == 0 { return }
+    for w in mut c.wrote {
+        if w.sent { continue }
+        out.put(.Store, 0, w.made, [])
+        w.sent = true
+        c.away += w.made.len()
+    }
+    c.here = 0
+    c.waits = 0
+    c.room = HERE
+}
+
+/// `lood-net` says something, which the page hears too.
+pub fn Copies.hear(mut c: Copies, bytes: [u8], mut out: Pipe) {
+    let .Some((s, _)) = net.read_storage_head(bytes) else { return }
+    let refused = s.word == .Refused
+    if refused { c.origins.retain { o => o != s.origin } }
+    // One that was refused may have been asked for again before that was heard.
+    if s.word == .Whole && !c.origins.contains(s.origin) { c.origins.push(s.origin.clone()) }
+    c.wrote.retain { w => w.origin != s.origin || (!refused && w.n > s.n) }
+    c.count()
+    if c.away < AWAY { c.push(mut out) }
+}
+
+priv fn Copies.count(mut c: Copies) {
+    c.away = 0
+    c.here = 0
+    c.waits = 0
+    for w in c.wrote { if w.sent { c.away += w.made.len() } else { c.here += w.made.len(); c.waits += 1 } }
+}
+
+/// Nothing waits to be confirmed.
+pub fn Copies.is_done(c: Copies) -> bool { c.wrote.is_empty() }
+
+/// There is a line again.
+pub fn Copies.again(mut c: Copies, mut out: Pipe) {
+    for o in c.origins { c.ask(o, mut out) }
+    for w in mut c.wrote { w.sent = true; out.put(.Store, 0, w.made, []) }
+    c.count()
+}
+
+/// Nobody will ever come: the page has its storage to itself, and is told so.
+pub fn Copies.give_up(mut c: Copies) -> Vec<Vec<u8>> {
+    c.alone = true
+    c.wrote = []
+    c.count()
+    let out: Vec<Vec<u8>> = []
+    for o in std.mem.take(mut c.origins) { out.push(refusal(o)) }
+    out
+}
+
+/// Put together what hasn't left yet, so that it takes no more room than what it leaves behind. What has left stays as
+/// it was: some of it may have arrived, and then only the rest must be told again.
+priv fn Copies.squeeze(mut c: Copies) {
+    let out: Vec<Wrote> = []
+    let waits: Vec<Wrote> = []
+    for w in move std.mem.take(mut c.wrote) { if w.sent { out.push(move w) } else { waits.push(move w) } }
+    while !waits.is_empty() {
+        let (origin, era) = (waits[0].origin.clone(), waits[0].era.clone())
+        let all = net.StorageNews { word: .Wrote, origin: origin.clone(), era: era.clone() }
+        for w in waits {
+            if w.origin != origin || w.era != era { continue }
+            let .Some(s) = net.read_storage_news(w.made) else { continue }
+            all.n = s.n
+            all.url = s.url.clone()
+            for o in s.ops { all.ops.push(o.clone()) }
+        }
+        all.ops = last_ops(all.ops)
+        let made = std.bytes.Bytes.into_vec(all.bytes())
+        out.push(Wrote { n: all.n, origin: origin.clone(), era: era.clone(), made: move made })
+        waits.retain { w => w.origin != origin || w.era != era }
+    }
+    c.wrote = move out
+    c.count()
+    c.room = std.num.max(HERE, c.here * 2)
+}
+
+/// What is left of changes when only how it ends matters: each key once, where it first came, from what was there
+/// before to what is there after. One that was removed and came again stands behind the others, so it is there twice.
+/// A long value may stand before the removal that made room for it, so nobody may look at the room before all is done.
+pub fn last_ops(ops: [net.StorageOp]) -> Vec<net.StorageOp> {
+    let out: Vec<net.StorageOp> = []
+    let at: Map<str, u64> = Map.new()
+    let back: Set<str> = Set.new()
+    let over: Set<u64> = Set.new()
+    for o in ops {
+        let .Some(k) = o.key else { out = [o.clone()]; at = Map.new(); back = Set.new(); over = Set.new(); continue }
+        if at.lookup(k) is .Some(i) {
+            if o.value.is_none() || out[i].value.is_some() { out[i].value = o.value.clone(); continue }
+            // It had come back before, and nobody has to know of that.
+            if !back.insert(k.clone()) { let _ = over.insert(i) }
+        }
+        at.insert(k.clone(), out.len())
+        out.push(o.clone())
+    }
+    if over.is_empty() { return out }
+    let left: Vec<net.StorageOp> = []
+    for i in 0..out.len() { if !over.contains(i) { left.push(out[i].clone()) } }
+    left
+}

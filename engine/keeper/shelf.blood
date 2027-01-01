@@ -1,0 +1,243 @@
+/// What one origin keeps in `localStorage`, and how that stands in a file. Who is told of it is in store.blood.
+namespace keeper
+
+/// A page that has a copy.
+struct Reader {
+    /// Its line.
+    serial: u64
+    /// What it calls itself, over more than one line.
+    by: str
+    /// It was told too much at once, and then not any more. It has to be told all.
+    behind: bool = false
+}
+
+/// How far what a page wrote has been done.
+@derive(std.Json)
+struct Seen { by: str = "", n: u64 = 0 }
+
+linear struct Shelf {
+    /// "" is a place nobody has.
+    origin: str = ""
+    /// Which store of this origin it is: it gets a new name when it begins anew. "" until something is written.
+    era: str = ""
+    items: Map<str, str>
+    /// What they take, as pages count it and as it is here.
+    bytes: u64 = 0
+    weight: u64 = 0
+    /// What the file says is here too.
+    loaded: bool = false
+    readers: Vec<Reader> = []
+    /// The pages that wrote last. One whose `lood-net` died tells the next one what it wrote, and some of it may be in
+    /// the file already.
+    seen: Vec<Seen> = []
+    journal: Journal
+    used_ns: u64 = 0
+}
+
+/// What a page may keep is counted there, in its own copy. Two that write at the same time may go a little beyond that
+/// together, and more than a little is given back.
+const SHELF_BYTES: u64 = 5 * 1024 * 1024 + 102_400
+/// What it may take here. Only very many short keys get there.
+const SHELF_WEIGHT: u64 = 33_554_432
+/// What an item takes beside its text.
+const ITEM: u64 = 100
+const MOST_SEEN: u64 = 64
+/// Of more changes than this at once, only how they end is told and written down.
+const SINGLE: u64 = 256
+
+fn Shelf.empty() -> Shelf {
+    Shelf { items: Map.new(), journal: Journal.none() }
+}
+
+fn Shelf.discard(move s: Shelf) needs { std.os.Libc } {
+    let Shelf { journal, .. } = move s
+    journal.close()
+}
+
+/// A line of its file. The first one says whose it is, and the others what was done, in order. Of one that was written
+/// anew the second says what it has seen, and then there is a line for each item.
+@derive(std.Json)
+struct Row {
+    origin: str = ""
+    era: str = ""
+    seen: Vec<Seen> = []
+    by: str = ""
+    n: u64 = 0
+    set: Vec<Put> = []
+}
+
+/// Without a value the key is removed, and without a key everything is.
+@derive(std.Json)
+struct Put { k: Option<str> = .None, v: Option<str> = .None }
+
+@derive(std.Json)
+struct TitleRow { origin: str, era: str }
+
+@derive(std.Json)
+struct SeenRow { seen: Vec<Seen> }
+
+@derive(std.Json)
+struct DoneRow { by: str, n: u64, set: Vec<Put> }
+
+@derive(std.Json)
+struct ItemRow { set: Vec<Put> }
+
+fn Shelf.title(s: Shelf) -> str { std.json.encode(TitleRow { origin: s.origin.clone(), era: s.era.clone() }) }
+
+/// All of it as a file.
+fn Shelf.text(s: Shelf) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(s.title())
+    out.push_byte('\n')
+    out.push_str(std.json.encode(SeenRow { seen: s.seen.clone() }))
+    out.push_byte('\n')
+    for i in 0..s.items.len() {
+        let (k, v) = (s.items.keys_view()[i].clone(), s.items.values_view()[i].clone())
+        out.push_str(std.json.encode(ItemRow { set: [Put { k: .Some(k), v: .Some(v) }] }))
+        out.push_byte('\n')
+    }
+    out
+}
+
+/// Whose file it is, from how it begins. "" when that can't be read.
+fn title_of(text: [u8]) -> str {
+    let to = std.bytes.find_byte(text, 0, text.len, '\n')
+    let row = (try std.json.decode_bytes<Row>(text[..to])).ok() ?? return ""
+    row.origin
+}
+
+/// Put back what the file says. A line that can't be read is skipped: a crash can cut the last one short, and a disk
+/// can lose some in the middle.
+fn Shelf.recall(mut s: Shelf, text: [u8]) {
+    s.clear()
+    s.loaded = true
+    let from: u64 = 0
+    while from < text.len {
+        let to = std.bytes.find_byte(text, from, text.len, '\n')
+        if to > from && (try std.json.decode_bytes<Row>(text[from..to])).ok() is .Some(row) {
+            // It isn't ours at all.
+            if row.origin != "" && row.origin != s.origin { s.clear(); return }
+            if row.origin != "" { s.era = row.era.clone() }
+            for w in row.seen { s.saw(w.by, w.n) }
+            if row.by != "" { s.saw(row.by, row.n) }
+            for p in row.set { let _ = s.change(p.k, p.v) }
+        }
+        from = to + 1
+    }
+}
+
+fn Shelf.clear(mut s: Shelf) {
+    s.items = Map.new()
+    s.bytes = 0
+    s.weight = 0
+    s.era = ""
+    s.seen = []
+}
+
+/// A page has written something with this number.
+fn Shelf.saw(mut s: Shelf, by: str, n: u64) {
+    if s.seen.find_index({ w => w.by == by }) is .Some(i) { let _ = try s.seen.remove(i) }
+    else if s.seen.len() >= MOST_SEEN { let _ = try s.seen.remove(0) }
+    s.seen.push(Seen { by: base.own(by), n })
+}
+
+/// How far that page has got.
+fn Shelf.known(s: Shelf, by: str) -> u64 {
+    for w in s.seen { if w.by == by { return w.n } }
+    0
+}
+
+/// What became of a change.
+enum Change { Same, Done(Option<str>), Full }
+
+fn Shelf.change(mut s: Shelf, key: Option<str>, value: Option<str>) -> Change {
+    let .Some(k) = key else {
+        if s.items.is_empty() { return .Same }
+        s.items = Map.new()
+        s.bytes = 0
+        s.weight = 0
+        return .Done(.None)
+    }
+    let .Some(v) = value else {
+        let .Some(old) = s.items.shift_remove(k) else { return .Same }
+        s.bytes -= net.storage_space(k) + net.storage_space(old)
+        s.weight -= ITEM + k.len() + old.len()
+        return .Done(.Some(old))
+    }
+    let old = s.items.lookup(k)
+    if old is .Some(o) && o == v { return .Same }
+    let bytes = s.bytes + net.storage_space(v) + (if old is .Some(o) { 0 } else { net.storage_space(k) })
+    let weight = s.weight + v.len() + (if old is .Some(o) { 0 } else { ITEM + k.len() })
+    if old is .Some(o) { bytes -= net.storage_space(o); weight -= o.len() }
+    if (bytes > s.bytes && bytes > SHELF_BYTES) || (weight > s.weight && weight > SHELF_WEIGHT) { return .Full }
+    s.bytes = bytes
+    s.weight = weight
+    s.items.insert(k.clone(), v.clone())
+    .Done(old)
+}
+
+/// What came of what a page wrote: for the others what has changed, and for itself what isn't as it thinks.
+struct Outcome { told: Vec<net.StorageOp> = [], back: Vec<net.StorageOp> = [] }
+
+/// `grows` is false when there is no room for anybody.
+fn Shelf.write(mut s: Shelf, ops: Vec<net.StorageOp>, grows: bool) -> Outcome {
+    let out = Outcome {}
+    let at: u64 = 0
+    if ops.len() <= SINGLE { while at < ops.len() && s.takes(ops[at], grows, mut out.told) { at += 1 } }
+    if at == ops.len() { return out }
+    // There are very many, or one found no room. A page that puts together what it wrote may say something before what
+    // made the room for it. It never had more than it may at the end, so for the rest only the end counts: first goes
+    // what makes room, and then comes what takes it.
+    let more: Vec<net.StorageOp> = []
+    for o in s.take_away(link.last_ops(ops[at..]), mut out.told) {
+        if !s.shortens(o) || !s.takes(o, grows, mut out.told) { more.push(o.clone()) }
+    }
+    for o in more {
+        if s.takes(o, grows, mut out.told) { continue }
+        if o.key is .Some(k) { out.back.push(net.StorageOp { key: .Some(k.clone()), value: s.items.lookup(k) }) }
+    }
+    out
+}
+
+/// Do one thing, and say what it was before. False when there is no room for it.
+priv fn Shelf.takes(mut s: Shelf, o: net.StorageOp, grows: bool, mut told: Vec<net.StorageOp>) -> bool {
+    if !grows && o.value is .Some(v) && v.len() > (s.items.lookup(o.key ?? "") ?? "").len() { return false }
+    match s.change(o.key, o.value) {
+        .Same => {}
+        .Done(old) => told.push(net.StorageOp { key: o.key.clone(), old, value: o.value.clone() })
+        .Full => return false
+    }
+    true
+}
+
+/// Whether something that is here takes no more room after this.
+priv fn Shelf.shortens(s: Shelf, o: net.StorageOp) -> bool {
+    let .Some(old) = s.items.lookup(o.key ?? "") else { return false }
+    o.key.is_some() && o.value is .Some(v) && net.storage_space(v) <= net.storage_space(old)
+}
+
+/// Remove what is removed of many changes, all in one go: each by itself takes longer the more there is. Answers the
+/// others. Of each key they say only how it ends, and so that may be.
+priv fn Shelf.take_away(mut s: Shelf, ops: Vec<net.StorageOp>, mut told: Vec<net.StorageOp>) -> Vec<net.StorageOp> {
+    let gone: Set<str> = Set.new()
+    let left: Vec<net.StorageOp> = []
+    for o in ops {
+        if o.key is .Some(k) && o.value.is_none() {
+            let .Some(old) = s.items.lookup(k) else { continue }
+            if !gone.insert(k.clone()) { continue }
+            s.bytes -= net.storage_space(k) + net.storage_space(old)
+            s.weight -= ITEM + k.len() + old.len()
+            told.push(net.StorageOp { key: .Some(k.clone()), old: .Some(old) })
+        } else if o.key.is_none() {
+            if s.change(.None, .None) is .Done(_) { told.push(net.StorageOp {}) }
+        } else { left.push(o.clone()) }
+    }
+    s.items.retain({ k, _ => !gone.contains(k) })
+    left
+}
+
+fn done_row(by: str, n: u64, told: Vec<net.StorageOp>) -> str {
+    let set: Vec<Put> = []
+    for o in told { set.push(Put { k: o.key.clone(), v: o.value.clone() }) }
+    std.json.encode(DoneRow { by: base.own(by), n, set })
+}

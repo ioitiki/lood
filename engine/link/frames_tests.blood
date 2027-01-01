@@ -20,11 +20,10 @@ test "a length beyond all reason is refused before anything is waited for" {
     assert next_frame(b, 0) == .Bad
 }
 
-test "every kind has a number of its own, and storage has room" {
+test "every kind has a number of its own" {
     for a in KINDS {
         assert Kind.of(a.1) == .Some(a.0)
         assert a.0.code() == a.1
-        assert a.1 < 70 || a.1 > 79
         let same: u64 = 0
         for b in KINDS { if b.1 == a.1 || b.0 == a.0 { same += 1 } }
         assert same == 1

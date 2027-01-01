@@ -162,7 +162,7 @@ fn run(o: Options, sure: bool, files: u64, ear: std.os.Fd) -> bool
             }
             let linger = o.linger_ms * 1_000_000
             let k = Keeper { lines: Vec.new_linear<Line>(), cookies: move cookies, hosts: move hosts
-                key: seal_key(dir)
+                store: Store.open(dir), key: seal_key(dir)
                 names: Names.new(), alone_ns: io.now, patience_ns: linger * 3, linger_ns: linger }
             // A page would wake its network with this. Here another thread does, when it has done something.
             let waker: Option<std.sys.Waker> = match move boot.try_recv() {
@@ -182,12 +182,13 @@ fn run(o: Options, sure: bool, files: u64, ear: std.os.Fd) -> bool
                 served
             }
             if move waker is .Some(w) { w.release() }
-            let Keeper { lines, cookies, hosts, .. } = move k
+            let Keeper { lines, cookies, hosts, store, .. } = move k
             // When each was last of use isn't told while it changes, and is asked for when there are too many.
             let _ = cookies.renew(cookie_lines(io.jar, io.unix), io.now)
             cookies.close()
             if hosts.lame { let _ = hosts.renew(host_lines(io.hsts, io.unix), io.now) }
             hosts.close()
+            store.close()
             Vec.drain_with(move lines, { move l => l.discard() })
             io.close()
             served

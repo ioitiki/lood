@@ -3,8 +3,9 @@
 /// fail. This is no wall between sites that share a program. It keeps mistakes and simple attacks small.
 namespace keeper
 
-/// The sites of what was delivered over one connection, the last ones of each kind.
-struct Trust { documents: Vec<str> = [], frames: Vec<str> = [] }
+/// The sites of what was delivered over one connection, and the origins: of documents and of frames, the last ones of
+/// each. A page can have very many frames, and they must not push out the document they are in.
+struct Trust { documents: Vec<str> = [], frames: Vec<str> = [], origins: Vec<str> = [], framed: Vec<str> = [] }
 
 /// An address without a site: whoever compares another with it finds a stranger.
 const NOWHERE: str = "data:,"
@@ -20,16 +21,16 @@ fn hex(bytes: [u8]) -> str {
     out
 }
 
-/// Proof that a document of this site was delivered, for the page to show when it finds another `lood-net` here than
+/// Proof that a document of this origin was delivered, for the page to show when it finds another `lood-net` here than
 /// before. Without it a page would be a stranger to its own site after a crash. Only who can read the profile can make
 /// one.
-fn ticket(key: [u8], kind: str, site: str) -> str {
-    let seal = std.crypto.hmac_sha256(key, std.bytes.of_str("$kind $site"))
-    "$kind ${hex(seal)} $site"
+fn ticket(key: [u8], kind: str, origin: str) -> str {
+    let seal = std.crypto.hmac_sha256(key, std.bytes.of_str("$kind $origin"))
+    "$kind ${hex(seal)} $origin"
 }
 
-/// The site in a ticket, if it is one of ours.
-fn ticket_site(key: [u8], kind: str, shown: str) -> Option<str> {
+/// The origin in a ticket, if it is one of ours.
+fn ticket_origin(key: [u8], kind: str, shown: str) -> Option<str> {
     let parts = shown.split(" ")
     if parts.len() != 3 || parts[2] == "" { return .None }
     let right = ticket(key, kind, parts[2])
@@ -37,22 +38,41 @@ fn ticket_site(key: [u8], kind: str, shown: str) -> Option<str> {
     .Some(base.own(parts[2]))
 }
 
+/// The origin of a document at this address. "" for one that is nobody else's equal.
+fn origin_of(url: str) -> str {
+    let u = std.url.parse(url) catch { _ => return "" }
+    let origin = u.origin()
+    if origin.starts_with("http://") || origin.starts_with("https://") { origin } else { "" }
+}
+
 /// What a page shows in its first frame.
 fn Trust.recall(mut t: Trust, key: [u8], h: link.Hello) {
-    for shown in h.documents { if ticket_site(key, "d", shown) is .Some(site) { link.remember(mut t.documents, site) } }
-    for shown in h.frames { if ticket_site(key, "f", shown) is .Some(site) { link.remember(mut t.frames, site) } }
+    for shown in h.documents { if ticket_origin(key, "d", shown) is .Some(o) { t.believe(.Document, o) } }
+    for shown in h.frames { if ticket_origin(key, "f", shown) is .Some(o) { t.believe(.Frame, o) } }
+}
+
+priv fn Trust.believe(mut t: Trust, dest: net.Dest, origin: str) {
+    let site = net.cookie_site(origin)
+    if dest == .Document {
+        link.remember(mut t.documents, site)
+        link.remember(mut t.origins, origin)
+    } else {
+        link.remember(mut t.frames, site)
+        link.remember(mut t.framed, origin)
+    }
 }
 
 /// The head of a document or a frame goes to the page. Answers the ticket for it.
 fn Trust.delivered(mut t: Trust, key: [u8], dest: net.Dest, url: str) -> str {
-    let site = net.cookie_site(url)
-    if site == "" { return "" }
-    match dest {
-        .Document => { link.remember(mut t.documents, site); ticket(key, "d", site) }
-        .Frame => { link.remember(mut t.frames, site); ticket(key, "f", site) }
-        _ => ""
-    }
+    let kind = match dest { .Document => "d", .Frame => "f", _ => return "" }
+    let origin = origin_of(url)
+    if origin == "" || net.cookie_site(url) == "" { return "" }
+    t.believe(dest, origin)
+    ticket(key, kind, origin)
 }
+
+/// Whether the page has a document or a frame of just this origin. What a page keeps is for nobody else of its site.
+fn Trust.is_at(t: Trust, origin: str) -> bool { t.origins.contains(origin) || t.framed.contains(origin) }
 
 /// Whether the page has a document there.
 fn Trust.is_top(t: Trust, url: str) -> bool {

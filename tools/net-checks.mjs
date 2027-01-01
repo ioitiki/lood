@@ -2,12 +2,14 @@
 // Sees that `lood-net` keeps what pages are given, and keeps them apart: with real pages, and with one made up here
 // that says what no page should.
 //
-//   node tools/net-checks.mjs [--net PATH] [--page PATH] [--times N] [NAME ...]
+//   node tools/net-checks.mjs [--net PATH] [--page PATH] [--times N] [--stores N --old PATH] [NAME ...]
 //
 // --net      the program to check, out/lood-net if it isn't given
 // --page     the page program, out/lood-page if it isn't given
 // --times    instead of the checks: how long a page with 60 small files takes, and how long a tab takes to start, with
 //            a `lood-net` and without one. N pairs, the two of each at the same moment; on a busy machine take 200
+// --stores   instead of the checks: how long scripts take with localStorage, beside the page program at --old. N times,
+//            both at the same moment
 // NAME       only these checks
 //
 // Every check has folders, sites and a `lood-net` of its own, so several run at once. Exits with 1 when one fails.
@@ -25,16 +27,18 @@ import { fileURLToPath } from 'node:url'
 import { frames, packed } from './page-wire.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
-const opt = { net: path.join(here, '../out/lood-net'), page: path.join(here, '../out/lood-page'), times: 0 }
+const opt = { net: path.join(here, '../out/lood-net'), page: path.join(here, '../out/lood-page'),
+  times: 0, stores: 0 }
 const names = []
 for (let i = 2; i < process.argv.length; i++) {
   const a = process.argv[i]
-  if (a === '--net' || a === '--page') opt[a.slice(2)] = path.resolve(process.argv[++i] ?? '')
-  else if (a === '--times') opt.times = Number(process.argv[++i])
+  if (a === '--net' || a === '--page' || a === '--old') opt[a.slice(2)] = path.resolve(process.argv[++i] ?? '')
+  else if (a === '--times' || a === '--stores') opt[a.slice(2)] = Number(process.argv[++i])
   else if (a.startsWith('-')) stop(`unknown option ${a}`)
   else names.push(a)
 }
-for (const bin of [opt.net, opt.page]) {
+if (opt.stores && !opt.old) stop('--stores needs a program to compare with: --old PATH')
+for (const bin of [opt.net, opt.page, opt.old ?? opt.page]) {
   if (!fs.statSync(bin, { throwIfNoEntry: false })?.isFile()) stop(`there is no program ${bin}`)
 }
 function stop(why) { console.error(why); process.exit(2) }
@@ -110,6 +114,10 @@ const server = http.createServer(async (req, res) => {
     // What the address says, as what it says.
     case '/say': return answer(url.searchParams.get('text'), { 'content-type': url.searchParams.get('as') })
     case '/calls': return answer("<script>new WebSocket(`ws://${location.host}/ws-framed`)</script>", html)
+    // A page for a frame, which runs what it is told and says what came of it.
+    case '/obeys': return answer(`<script>onmessage = (e) => { let out
+      try { out = (0, eval)(e.data) } catch (x) { out = 'ERROR ' + x }
+      e.source.postMessage(out, '*') }</script>`, html)
     case '/frames': {
       const frames = url.searchParams.getAll('src').map((s) => `<iframe src="${s}"></iframe>`)
       return answer(talking + frames.join(''), html)
@@ -243,6 +251,7 @@ class Place {
     this.sock = path.join(this.dir, 'n')
     this.profile = path.join(this.dir, 'profiles/main')
     this.cookies = path.join(this.profile, 'cookies')
+    this.storage = path.join(this.profile, 'storage')
   }
   host(n = 'a') { return `${this.name}-${n}.localhost` }
   site(n = 'a') { return `http://${this.host(n)}:${server.address().port}` }
@@ -290,15 +299,20 @@ class Place {
 
 // A real page, with us for its window.
 class Tab {
-  constructor(place, { net: uses = place.sock, size = [400, 300] } = {}) {
+  constructor(place, { net: uses = place.sock, size = [400, 300], bin = opt.page } = {}) {
     this.place = place; this.state = {}; this.count = 0; this.pictures = 0; this.began = performance.now()
+    this.asks = [] // What scripts ask: alert, confirm and prompt.
     const sock = path.join(place.dir, `t${place.tabs.length}`)
     this.up = new Promise((r) => {
       this.server = net.createServer((c) => {
         this.conn = c
         c.on('error', () => {})
         c.on('data', frames(5, (all) => {
-          if (all[4] === 1) { const n = JSON.parse(all.subarray(5)); if (n.op === 'state') this.state = n }
+          if (all[4] === 1) {
+            const n = JSON.parse(all.subarray(5))
+            if (n.op === 'state') this.state = n
+            if (n.op === 'ask' && n.kind) this.asks.push(n)
+          }
           if (all[4] === 2) {
             // What still comes of the page before doesn't count.
             if (this.state.url === this.url && !this.pictures++) this.first = performance.now()
@@ -309,7 +323,7 @@ class Tab {
       }).listen(sock, () => {
         const args = ['--socket', sock, '--width', size[0], '--height', size[1], '--scale', 1, '--dark', 0]
         if (uses) args.push('--net', uses)
-        this.page = program(opt.page, args, { XDG_CACHE_HOME: path.join(place.dir, 'cache') })
+        this.page = program(bin, args, { XDG_CACHE_HOME: path.join(place.dir, 'cache') })
       })
     })
   }
@@ -350,13 +364,41 @@ class Tab {
 
 // A page that isn't one: it says to `lood-net` whatever it likes.
 const KIND = { hello: 0, start: 1, cancel: 2, cookie: 3, upload: 4, wsOpen: 5, wsSend: 6, wsClose: 7, head: 16,
-  data: 17, part: 18, done: 19, failed: 20, cookies: 21, order: 64, obeyed: 65 }
+  data: 17, part: 18, done: 19, failed: 20, cookies: 21, order: 64, obeyed: 65, store: 70, stored: 71 }
+// What pages and `lood-net` say of localStorage: see engine/vendor/net/storage_news.blood. A change is a key, what was
+// there and what is.
+const WORDS = ['Ask', 'Wrote', 'Took', 'Whole', 'Changed', 'Kept', 'Forgot', 'Refused']
+function news(word, origin, ops = [], { n = 0, era = '', url = '' } = {}) {
+  const head = Buffer.alloc(9)
+  head[0] = WORDS.indexOf(word)
+  head.writeBigUInt64LE(BigInt(n), 1)
+  const put = (s) => {
+    const b = Buffer.from(s ?? ''), size = Buffer.alloc(4)
+    size.writeUInt32LE(s == null ? 0xffffffff : b.length)
+    return Buffer.concat([size, b])
+  }
+  return Buffer.concat([head, put(origin), put(era), put(url), ...ops.flatMap(([k, v]) => [put(k), put(null), put(v)])])
+}
+function readNews(b) {
+  let at = 9
+  const get = () => {
+    const n = b.readUInt32LE(at)
+    at += 4
+    if (n === 0xffffffff) return null
+    at += n
+    return b.toString('utf8', at - n, at)
+  }
+  const s = { word: WORDS[b[0]], n: Number(b.readBigUInt64LE(1)), origin: get(), era: get(), url: get(), ops: [] }
+  while (at < b.length) s.ops.push([get(), get(), get()])
+  return s
+}
 class Raw {
   static async open(sock, hello = { v: 1, role: 'page' }) {
     const r = new Raw()
     r.id = 0
     r.open = new Map() // Who waits for an answer, by its number.
     r.heard = []
+    r.stored = [] // What it was told of localStorage.
     await new Promise((ok, no) => { r.conn = net.connect(sock, ok).on('error', no) })
     r.conn.on('error', () => {})
     r.closed = new Promise((ok) => r.conn.on('close', () => {
@@ -378,6 +420,7 @@ class Raw {
         const body = have.subarray(at + 13, at + 13 + n)
         at += 13 + n
         this.heard.push({ kind, id, size: n })
+        if (kind === KIND.stored) this.stored.push(readNews(body))
         this.open.get(id)?.({ kind, body })
       }
       have = have.subarray(at)
@@ -425,6 +468,12 @@ class Raw {
     })
   }
   cookie(url, set = '', top = url) { return this.one(KIND.cookie, { url, set, top, above: [] }) }
+  // Say something of localStorage, and wait for the answer: the next thing that is no change of somebody else.
+  async store(word, origin, ops, more) {
+    const before = this.stored.length
+    this.say(KIND.store, 0, news(word, origin, ops, more))
+    return until(`an answer to ${word}`, () => this.stored.slice(before).find((s) => s.word !== 'Changed'))
+  }
   async forget(site) { return JSON.parse(await this.one(KIND.order, { op: 'forget', site })) }
   close() { this.conn.destroy() }
 }
@@ -452,6 +501,10 @@ const used = (child) => {
   const s = fs.readFileSync(`/proc/${child.pid}/stat`, 'latin1'), f = s.slice(s.lastIndexOf(')') + 2).split(' ')
   return (+f[11] + +f[12]) * 10
 }
+// In a page: note what is heard of localStorage, and wait until it was so often.
+const listening = `window.got = []; addEventListener('storage', (e) => got.push([e.key, e.oldValue, e.newValue, e.url,
+  e.storageArea === localStorage]))`
+const heard = (n) => `for (let i = 0; i < 1000 && got.length < ${n}; i++) await new Promise((r) => setTimeout(r, 10))`
 const mode = (file) => (fs.statSync(file).mode & 0o777).toString(8)
 
 // ---- the checks
@@ -1018,6 +1071,400 @@ const checks = {
     same('and says so, once', a.page.said.match(/nobody listens at/g)?.length, 1)
   },
 
+  // ---- localStorage
+  // What one tab writes is in all others, which hear of it, and the one that wrote doesn't.
+  async stored(p) {
+    await p.start()
+    const [a, b] = await Promise.all([p.tab(`${p.site()}/page`), p.tab(`${p.site()}/page`)])
+    // One of them has its copy already, and the other has never asked for one.
+    same('nothing at first', await b.run('return localStorage.length'), 0)
+    await Promise.all([a, b].map((t) => t.run(listening)))
+    await a.run("localStorage.name = 'Ada'; localStorage.setItem('n', 1); localStorage.n = 2; sessionStorage.s = 'own'")
+    await b.run(heard(3))
+    const from = await b.run('return got.splice(0)')
+    same('what the other one hears', from.map((e) => e.slice(0, 3)),
+      [['name', null, 'Ada'], ['n', null, '1'], ['n', '1', '2']])
+    holds('where it was written', from.every((e) => e[3].startsWith(`${p.site()}/page`) && e[4]))
+    same('and has', await b.run('return [localStorage.name, localStorage.n, sessionStorage.length]'), ['Ada', '2', 0])
+    await b.run("delete localStorage.n; localStorage.clear(); localStorage.odd = '\\ud800\\0é😀'")
+    await a.run(heard(3))
+    same('and back', (await a.run('return got.splice(0)')).map((e) => e.slice(0, 3)),
+      [['n', '2', null], [null, null, null], ['odd', null, '\ud800\0é😀']])
+    same('the writer hears nothing', await b.run('await new Promise((r) => setTimeout(r, 200)); return got.length'), 0)
+    // A tab that comes later, and one of another site.
+    const [c, d] = await Promise.all([p.tab(`${p.site()}/page?c`), p.tab(`${p.site('b')}/page`)])
+    same('a new tab', await c.run('return Object.entries(localStorage)'), [['odd', '\ud800\0é😀']])
+    same('another site', await d.run('return Object.entries(localStorage)'), [])
+    same('it ends well', await p.stop(), 0)
+    await p.start()
+    const e = await p.tab(`${p.site()}/page`)
+    same('after it was started again', await e.run('return Object.entries(localStorage)'), [['odd', '\ud800\0é😀']])
+    same('who may read it', fs.readdirSync(p.storage).map((f) => mode(path.join(p.storage, f))), ['600'])
+    same('and the folder', mode(p.storage), '700')
+  },
+
+  // Two that write the same at the same moment end with the same.
+  async raced(p) {
+    await p.start()
+    const two = await Promise.all([p.tab(`${p.site()}/page`), p.tab(`${p.site()}/page`)])
+    for (const t of two) await t.run('return localStorage.length')
+    const race = (who) => `for (let i = 0; i < 300; i++) {
+      localStorage.same = '${who}' + i; localStorage['k' + i % 7] = '${who}' + i
+      if (i % 5 == 0) localStorage.removeItem('k' + i % 3)
+      if (i % 3 == 0) await new Promise((r) => setTimeout(r)) }
+      await text('/small')`
+    await Promise.all(two.map((t, i) => t.run(race('ab'[i]))))
+    const all = 'return Object.entries(localStorage).sort()'
+    // What the other one wrote last may be on its way.
+    await until('both to have the same', async () => {
+      const [x, y] = await Promise.all(two.map((t) => t.run(all)))
+      return JSON.stringify(x) === JSON.stringify(y)
+    })
+    const c = await p.tab(`${p.site()}/page`)
+    same('and so has the next one', await c.run(all), await two[0].run(all))
+  },
+
+  // What was written before something else was answered is kept, whoever dies then.
+  async survives(p) {
+    await p.start()
+    const a = await p.tab(`${p.site()}/page`)
+    for (let i = 0; i < 5; i++) {
+      const how = ["await text('/small')", "document.cookie = 'x=1'; document.cookie"][i % 2]
+      await a.run(`for (let j = 0; j < 50; j++) localStorage['k' + j] = ${i} + 'x'.repeat(j); ${how}`)
+      await p.kill()
+      await p.start()
+      const b = await p.tab(`${p.site()}/page`)
+      same('after lood-net was killed', await b.run('return [localStorage.length, localStorage.k49]'),
+        [50, i + 'x'.repeat(49)])
+      b.close()
+    }
+    await a.run("localStorage.last = 'yes'; await text('/small')")
+    a.page.kill('SIGKILL')
+    const c = await p.tab(`${p.site()}/page`)
+    same('after the page was killed', await c.run('return localStorage.last'), 'yes')
+    // The window hangs up while that is on its way.
+    await c.run("localStorage.end = 'x'.repeat(2000000)")
+    c.conn.destroy()
+    same('the page ends by itself', await c.page.ended, 0)
+    const d = await p.tab(`${p.site()}/page`)
+    same('and what it wrote last is there', await d.run('return localStorage.end.length'), 2000000)
+    // Just then there is no lood-net, and soon there is one again.
+    await p.kill()
+    await d.run("localStorage.end = 'away'")
+    d.conn.destroy()
+    await sleep(150)
+    await p.start()
+    same('that page ends by itself too', await d.page.ended, 0)
+    const e = await p.tab(`${p.site()}/page`)
+    same('and what it wrote is there', await e.run('return localStorage.end.slice(0, 9)'), 'away')
+  },
+
+  // Of thousands of writes, or of very long ones, only how each name ends is told. What makes room has to come before
+  // what needs it, or a page alone loses what it was allowed to write.
+  async room(p) {
+    await p.start()
+    const has = 'return Object.entries(localStorage).map(([k, v]) => [k, v.length])'
+    const often = 'for (let i = 0; i < 5000; i++) localStorage.n = i'
+    const ways = [
+      ['one is removed', "localStorage.b = 'x'.repeat(1300000)",
+        `${often}; localStorage.a = '1'; delete localStorage.b; localStorage.a = 'x'.repeat(2000000)`],
+      ['one gets short', "localStorage.b = 'x'.repeat(1300000)",
+        `${often}; localStorage.a = '1'; localStorage.b = ''; localStorage.a = 'x'.repeat(2000000)`],
+      ['one goes and comes back', "localStorage.b = 'x'.repeat(1300000)",
+        `${often}; localStorage.a = '1'; delete localStorage.b; localStorage.a = 'x'.repeat(2000000)
+         localStorage.b = '2'`],
+      ['they are long', "localStorage.old = 'x'.repeat(1300000)",
+        `for (let i = 0; i < 9; i++) localStorage.next = i + 'x'.repeat(1000000)
+         localStorage.next = ''; delete localStorage.old; localStorage.next = 'x'.repeat(1500000)`],
+    ]
+    const a = await p.tab(`${p.site()}/page`)
+    for (const [what, before, then] of ways) {
+      await a.run(`localStorage.clear(); ${before}; await text('/small')`)
+      const own = await a.run(`${then}; ${has}`)
+      await a.run("await text('/small')")
+      // It hears now what isn't kept.
+      await sleep(100)
+      same(`${what}, in the page`, await a.run(has), own)
+      const b = await p.tab(`${p.site()}/page`)
+      same(`${what}, in a new one`, await b.run(has), own)
+      b.close()
+    }
+    // The same while there is no lood-net, in more turns than it waits for one by one.
+    await a.run("localStorage.clear(); localStorage.b = 'x'.repeat(1300000); await text('/small')")
+    await p.kill()
+    const own = await a.run(`localStorage.a = '1'; delete localStorage.b; localStorage.a = 'x'.repeat(2000000)
+      for (let i = 0; i < 1100; i++) { localStorage['n' + i % 3] = i; await new Promise((r) => setTimeout(r)) } ${has}`)
+    await p.start()
+    const b = await p.tab(`${p.site()}/page`)
+    await until('a new one to have it', async () => JSON.stringify(await b.run(has)) === JSON.stringify(own))
+    same('and the page still has it', await a.run(has), own)
+  },
+
+  // Who only listens, and never looked at what is stored, hears of it as well.
+  async listens(p) {
+    await p.start()
+    const a = await p.tab(`${p.site()}/page`)
+    const hears = 'window.got = []; window.hear = (e) => got.push([e.key, e.oldValue, e.newValue])'
+    const ways = {
+      'a listener': `${hears}; addEventListener('storage', hear)`,
+      'a handler': `${hears}; onstorage = hear`,
+      'an attribute': `${hears}; document.body.setAttribute('onstorage', 'hear(event)')`,
+    }
+    await a.run("localStorage.was = '1'; await text('/small')")
+    const tabs = []
+    for (const [what, code] of Object.entries(ways)) {
+      const t = await p.tab(`${p.site()}/page`)
+      // What is asked before something else is there before the answer to that.
+      await t.run(`${code}; await text('/small')`)
+      tabs.push([what, t])
+    }
+    const in_b = await p.tab(`${p.site('b')}/frames?src=${encodeURIComponent(`${p.site()}/obeys`)}`)
+    const ask = (code) => `return Promise.race([new Promise((r) => setTimeout(r, 1000, 0)), new Promise((r) => {
+      onmessage = (e) => r(e.data)
+      document.querySelector('iframe').contentWindow.postMessage(${JSON.stringify(code)}, '*') })])`
+    await until('the frame', () => in_b.run(ask("window.got = []; onstorage = (e) => got.push(e.key + e.newValue); 1")))
+    await in_b.run("await text('/small')")
+    await a.run("localStorage.logout = 'x'; localStorage.logout = 'y'; await text('/small')")
+    for (const [what, t] of tabs) {
+      await t.run('for (let i = 0; i < 300 && got.length < 2; i++) await new Promise((r) => setTimeout(r, 10))')
+      same(`${what} hears`, await t.run('return got'), [['logout', null, 'x'], ['logout', 'x', 'y']])
+      same(`${what} has it`, await t.run('return Object.entries(localStorage)'), [['was', '1'], ['logout', 'y']])
+    }
+    await until('the one in a frame to hear', async () => await in_b.run(ask('got.join()')) === 'logoutx,logouty')
+    // And who listens and looks at once has all of it, and hears nothing of what was there.
+    const c = await p.tab(`${p.site()}/page`)
+    same('at once', await c.run(`${ways['a listener']}; return Object.entries(localStorage)`),
+      [['was', '1'], ['logout', 'y']])
+    same('without a word', await c.run("await text('/small'); return got"), [])
+  },
+
+  // A question holds the script, maybe for hours. What was written before it is kept meanwhile.
+  async asking(p) {
+    await p.start()
+    const [a, b] = await Promise.all([p.tab(`${p.site()}/page`), p.tab(`${p.site()}/page`)])
+    await b.run('return localStorage.length')
+    a.begin("localStorage.note = 'saved'; alert('Saved'); localStorage.note = 'later'")
+    await until('the question', () => a.asks.length)
+    await until('the other one to have it', async () => await b.run('return localStorage.note') === 'saved', 5000)
+    a.page.kill('SIGKILL')
+    const c = await p.tab(`${p.site()}/page`)
+    same('and it is there when the page dies then', await c.run('return localStorage.note'), 'saved')
+  },
+
+  // Without a profile nobody can prove to the next lood-net what the last one gave him. With the next document he can.
+  async unproven(p) {
+    const start = async () => { p.net = program(opt.net, ['--socket', p.sock]); await p.listens() }
+    await start()
+    const [a, b] = await Promise.all([p.tab(`${p.site()}/page`), p.tab(`${p.site()}/page`)])
+    await a.run("localStorage.x = '1'; await text('/small')")
+    await until('the other one to have it', async () => await b.run('return localStorage.x') === '1')
+    await p.kill()
+    await start()
+    await a.run("localStorage.y = '1'; await text('/small')")
+    same('it has its own', await a.run('return Object.keys(localStorage)'), ['x', 'y'])
+    await Promise.all([a, b].map((t, i) => t.open(`${p.site()}/page?${i}`)))
+    await b.run(`${listening}; await text('/small')`)
+    await a.run("localStorage.z = '1'; await text('/small')")
+    await b.run(heard(1))
+    same('they hear of each other', (await b.run('return got')).map((e) => e.slice(0, 3)), [['z', null, '1']])
+    const c = await p.tab(`${p.site()}/page`)
+    same('and a new one has it', await c.run('return localStorage.z'), '1')
+  },
+
+  // While there is no `lood-net` pages go on with what they have. Then they hear what they missed, and tell what they
+  // wrote.
+  async orphans(p) {
+    await p.start()
+    const [a, b] = await Promise.all([p.tab(`${p.site()}/page`), p.tab(`${p.site()}/page`)])
+    await a.run("localStorage.x = 'before'; localStorage.y = 'before'; await text('/small')")
+    await b.run(listening)
+    await until('the other one to have it', async () => await b.run('return localStorage.y') === 'before')
+    for (let i = 0; i < 3; i++) {
+      await p.kill()
+      await a.run(`for (let j = 0; j < 1000; j++) localStorage.x = ${i} + 'a' + j; localStorage.removeItem('y')`)
+      await b.run(`localStorage.b = 'b${i}'`)
+      same('they have their own', [await a.run('return localStorage.x'), await a.run("return localStorage.b ?? ''"),
+        await b.run('return localStorage.x')], [`${i}a999`, i ? `b${i - 1}` : '', i ? `${i - 1}a999` : 'before'])
+      await p.start()
+      await until('both to have all', async () => {
+        const has = 'return [localStorage.x, localStorage.b, localStorage.length].join()'
+        return (await Promise.all([a.run(has), b.run(has)])).every((x) => x === `${i}a999,b${i},2`)
+      })
+    }
+    const got = await b.run('return got')
+    const what = (key, value) => got.some((e) => e[0] === key && e[2] === value)
+    holds('it heard of it', what('x', '2a999') && what('y', null))
+  },
+
+  // An origin is only for who was given a document of it. What no page would say does no harm.
+  async foreign(p) {
+    await p.start()
+    const a = await p.tab(`${p.site()}/page`)
+    await a.run("localStorage.secret = 'yes'; await text('/small')")
+    const r = await p.raw()
+    await r.visit(`${p.site('b')}/page`)
+    await r.get(`${p.site()}/small`, { referrer: `${p.site('b')}/page` })
+    for (const origin of [p.site(), `http://deep.${p.host('b')}:${httpPort()}`, `http://${p.host('b')}`, 'null', '',
+      `${p.site('b')}/`]) {
+      same(`asked for ${origin}`, (await r.store('Ask', origin, [], { url: 'me' })).word, 'Refused')
+      same(`written to ${origin}`, (await r.store('Wrote', origin, [['secret', 'no']], { n: 1 })).word, 'Refused')
+    }
+    same('its own', (await r.store('Ask', p.site('b'), [], { url: 'me' })).ops, [])
+    same('may be written', (await r.store('Wrote', p.site('b'), [['k', 'v']], { n: 1 })).word, 'Kept')
+    // Halves of messages, lengths that are wrong, and words that only lood-net has.
+    const good = news('Wrote', p.site('b'), [['k', 'evil']], { n: 2 })
+    for (let n = 0; n < good.length; n++) r.say(KIND.store, 0, good.subarray(0, n))
+    for (let n = 9; n <= good.length - 4; n += 4) {
+      const b = Buffer.from(good)
+      b.writeUInt32LE(0xfffffff0, n)
+      r.say(KIND.store, 0, b)
+    }
+    for (const word of WORDS.slice(3)) r.say(KIND.store, 0, news(word, p.site('b'), [['k', 'evil']]))
+    same('nobody is at it', (await (await p.raw()).visit(`${p.site()}/small`)).text, 'small ')
+    // Nor a text that says it is base64, and isn't.
+    const odd = await p.raw()
+    await odd.visit(`${p.site('b')}/page`)
+    await odd.store('Ask', p.site('b'), [], { url: 'odd' })
+    for (const [n, text] of ['', '=', '==', '===', 'A==', '=='.repeat(9)].map((t) => '\0u16:' + t).entries()) {
+      const answer = await odd.store('Wrote', p.site('b'), [[text, text], [text, null]], { n: n + 1 })
+      same(`after ${text.slice(1)}`, [answer.word, answer.n], ['Kept', n + 1])
+    }
+    const own = await p.raw()
+    await own.visit(`${p.site('b')}/page`)
+    same('and it is as it was', (await own.store('Ask', p.site('b'), [], { url: 'me' })).ops.map((o) => o[0]), ['k'])
+    same('the secret too', await a.run('return Object.entries(localStorage)'), [['secret', 'yes']])
+    // After a crash the proof of a document is good for its origin, and for no other.
+    const { ticket } = (await own.visit(`${p.site()}/page`)).head
+    await p.kill()
+    await p.start()
+    const again = await p.raw({ v: 1, role: 'page', documents: [ticket], frames: [] })
+    same('with a ticket', (await again.store('Ask', p.site(), [], { url: 'x' })).ops, [['secret', null, 'yes']])
+    same('for elsewhere', (await again.store('Ask', p.site('b'), [], { url: 'x' })).word, 'Refused')
+  },
+
+  // A frame has what its own origin has, wherever it is shown. One that is nobody's has nothing.
+  async framed(p) {
+    await p.start()
+    const a = await p.tab(`${p.site()}/page`)
+    await a.run("localStorage.of = 'a'; await text('/small')")
+    const in_b = `${p.site('b')}/frames?src=${encodeURIComponent(`${p.site()}/obeys`)}`
+    const b = await p.tab(in_b)
+    const ask = (code) => `return new Promise((r) => { onmessage = (e) => r(e.data)
+      document.querySelector('iframe').contentWindow.postMessage(${JSON.stringify(code)}, '*') })`
+    await b.run("localStorage.of = 'b'")
+    await until('the frame to be there', () => b.run(`return Promise.race([new Promise((r) => setTimeout(r, 300, 0)),
+      (async () => { ${ask('1')} })()])`))
+    same('the frame', await b.run(ask('localStorage.of')), 'a')
+    same('above it', await b.run('return localStorage.of'), 'b')
+    await a.run(listening)
+    await b.run(ask("localStorage.from = 'the frame'"))
+    await a.run(heard(1))
+    same('its site hears', (await a.run('return got')).map((e) => e.slice(0, 3)), [['from', null, 'the frame']])
+    await b.run(ask("window.got = []; onstorage = (e) => got.push(e.newValue); 1"))
+    await a.run("localStorage.back = 'there'")
+    await until('the frame to hear', async () => (await b.run(ask('got.join()'))) === 'there')
+    const said = await b.run(`const f = document.createElement('iframe'); f.sandbox = 'allow-scripts'
+      return new Promise((r) => { onmessage = (e) => r(e.data); f.srcdoc = "<script>" +
+        "let t; try { t = String(localStorage.length) } catch (e) { t = e.name } parent.postMessage(t, '*')<\/script>"
+        document.body.append(f) })`)
+    same('a frame of nobody', said, 'SecurityError')
+  },
+
+  // Forgetting a site takes it from the disk, and from those that have it in a frame, which don't hear of it.
+  async unstored(p) {
+    await p.start()
+    const a = await p.tab(`${p.site()}/page`), w = await p.raw({ v: 1, role: 'window' })
+    await a.run("localStorage.of = 'a'; await text('/small')")
+    const b = await p.tab(`${p.site('b')}/frames?src=${encodeURIComponent(`${p.site()}/obeys`)}`)
+    await b.run("localStorage.of = 'b'; await text('/small')")
+    const ask = (code) => `return Promise.race([new Promise((r) => setTimeout(r, 1000, 0)), new Promise((r) => {
+      onmessage = (e) => r(e.data)
+      document.querySelector('iframe').contentWindow.postMessage(${JSON.stringify(code)}, '*') })])`
+    await until('the frame', () => b.run(ask("window.got = []; onstorage = (e) => got.push(e.key); localStorage.of")))
+    a.close()
+    same('the answer', await w.forget(p.host()), { ok: true })
+    const kept = () => fs.readdirSync(p.storage).map((f) => fs.readFileSync(path.join(p.storage, f), 'utf8')).join('')
+    holds('nothing of it is on the disk', !kept().includes(p.host()))
+    holds('the other one is', kept().includes(p.host('b')))
+    await until('the frame to have nothing', async () => await b.run(ask('"" + localStorage.length')) === '0')
+    same('it heard nothing', await b.run(ask('"" + got.length')), '0')
+    same('the other one is there', await b.run('return localStorage.of'), 'b')
+    await b.run(ask("localStorage.again = '1'"))
+    const c = await p.tab(`${p.site()}/page`)
+    await until('it to begin anew', async () => await c.run('return Object.entries(localStorage).join()') === 'again,1')
+    await p.kill()
+    await p.start()
+    const v = await p.raw({ v: 1, role: 'window' })
+    same('all of it', await v.forget(''), { ok: true })
+    same('no file is left', fs.readdirSync(p.storage), [])
+  },
+
+  // There is as much room as ever, and two that write at once don't get more.
+  async quota(p) {
+    await p.start()
+    const [a, b] = await Promise.all([p.tab(`${p.site()}/page`), p.tab(`${p.site()}/page`)])
+    await Promise.all([a, b].map((t) => t.run('return localStorage.length')))
+    const fill = `let n = 0
+      try { for (; n < 100; n++) localStorage['k' + n] = 'x'.repeat(100000) } catch (e) { return [n, e.name] }`
+    same('a page alone', await a.run(fill), [26, 'QuotaExceededError'])
+    await until('the other one to have it', async () => await b.run('return localStorage.length') === 26)
+    same('the other one', await b.run("try { localStorage.more = 'x'.repeat(100000) } catch (e) { return e.name }"),
+      'QuotaExceededError')
+    await a.run("localStorage.clear(); await text('/small')")
+    await until('room', async () => await b.run('return localStorage.length') === 0)
+    // Each of them thinks that there is enough.
+    await Promise.all([a, b].map((t, i) => t.run(`for (let n = 0; n < 15; n++)
+      localStorage['${'ab'[i]}' + n] = 'x'.repeat(100000)
+      await text('/small')`)))
+    const size = (t) => t.run('return [localStorage.length, JSON.stringify(localStorage).length]')
+    await until('both to have the same', async () => {
+      const [x, y] = await Promise.all([size(a), size(b)])
+      return x[0] === y[0] && x[1] === y[1] && x[1] < 2_700_000
+    })
+    await p.kill()
+    await p.start()
+    const c = await p.tab(`${p.site()}/page`)
+    same('and the next one', await size(c), await size(a))
+  },
+
+  // A page that writes all the time, and one that doesn't listen: neither fills the memory of the others.
+  async flood(p) {
+    if (os.platform() !== 'linux') return 'skipped: needs /proc'
+    await p.start()
+    const a = await p.tab(`${p.site()}/page`), b = await p.tab(`${p.site()}/page`)
+    await b.run('return localStorage.length')
+    const deaf = await p.raw()
+    await deaf.visit(`${p.site()}/page`)
+    await deaf.store('Ask', p.site(), [], { url: 'deaf' })
+    deaf.conn.pause()
+    const before = [memory(p.net), memory(b.page)]
+    await a.run(`for (let i = 0; i < 400; i++) { localStorage.big = i + 'x'.repeat(1000000)
+      if (i % 4 == 0) await new Promise((r) => setTimeout(r)) } await text('/small')`)
+    for (let i = 0; i < 10; i++) {
+      await a.run(`for (let i = 0; i < 10000; i++) localStorage['k' + i % 100] = i; await text('/small')`)
+    }
+    await until('the other one to have it', async () => await b.run('return localStorage.big?.slice(0, 4)') === '399x')
+    const grown = [memory(p.net) - before[0], memory(b.page) - before[1]].map(Math.round)
+    holds(`lood-net took ${grown[0]} MB more, and the other page ${grown[1]}`, grown[0] < 150 && grown[1] < 250)
+    const files = fs.readdirSync(p.storage).map((f) => fs.statSync(path.join(p.storage, f)).size)
+    holds(`the files are ${files} long`, files.every((n) => n < 12_000_000))
+    // What was too much for it is told at once when it listens again.
+    deaf.conn.resume()
+    deaf.say(KIND.store, 0, news('Took', '', [], { n: 1e12 }))
+    await until('it to hear all', () => deaf.stored.at(-1)?.word === 'Whole' && deaf.stored.at(-1).ops.length === 101)
+    p.note = `lood-net took ${grown[0]} MB more, and the other page ${grown[1]}`
+  },
+
+  // Without `lood-net` it is as it always was: for one page, and gone with it.
+  async unshared(p) {
+    const [a, b] = await Promise.all([p.tab(`${p.site()}/page`, { net: '' }), p.tab(`${p.site()}/page`, { net: '' })])
+    await a.run("localStorage.x = '1'")
+    await a.open(`${p.site()}/page?again`)
+    same('it has it', await a.run('return localStorage.x'), '1')
+    same('the other one doesn\'t', await b.run('return localStorage.length'), 0)
+  },
+
+  // ---- much of everything
   // Much at once, and beside it what is small. It comes whole, in both directions.
   async big(p) {
     await p.start()
@@ -1490,9 +1937,59 @@ async function times(n) {
   await p.end()
 }
 
+// What scripts do with localStorage, in this page program and in an older one at the same moment.
+async function stores(n) {
+  const p = new Place('stores')
+  await p.start()
+  const loops = {
+    '10,000 writes to one key': "for (let i = 0; i < 10000; i++) localStorage.setItem('k', v + i)",
+    '10,000 writes to 100 keys': "for (let i = 0; i < 10000; i++) localStorage.setItem('k' + i % 100, v + i)",
+    '10,000 writes to as many keys': "for (let i = 0; i < 10000; i++) localStorage.setItem('k' + i, v + i)",
+    '100 writes of 50 kB':
+      "const w = v.repeat(1000); for (let i = 0; i < 100; i++) localStorage.setItem('k' + i % 10, w + i)",
+    '100,000 reads': "for (let i = 0; i < 100000; i++) s += localStorage.getItem('k' + i % 10)?.length ?? 0",
+  }
+  // `task` comes when the page is done with what the script left to do. All of this is in the page before: what it is
+  // told to run is in its address, and each write has that with it.
+  const prepare = (what) => `window.task = () => new Promise((r) => { const c = new MessageChannel()
+    c.port1.onmessage = r; c.port2.postMessage(0) })
+    window.timed = async () => { const v = 'x'.repeat(50); let s = 0; await task(); const t = performance.now()
+      ${what}; const u = performance.now(); await task(); return [u - t, performance.now() - t] }
+    window.clean = () => { localStorage.clear(); for (let i = 0; i < 10; i++) localStorage['k' + i] = 'v' }`
+  const tabs = await Promise.all([opt.page, opt.old].map((bin) => p.tab(`${p.site()}/page`, { bin })))
+  for (const [what, code] of Object.entries(loops)) {
+    const got = [[], []]
+    await Promise.all(tabs.map((t) => t.run(prepare(code))))
+    for (let i = 0; i < n + 2; i++) {
+      await Promise.all(tabs.map((t) => t.run('clean()')))
+      const both = await Promise.all(tabs.map((t) => t.run('return timed()')))
+      // The first rounds warm both up.
+      if (i > 1) both.forEach((x, k) => got[k].push(x))
+    }
+    for (const [k, part] of ['the loop', 'until the next task'].entries()) {
+      const [a, b] = got.map((all) => middle(all.map((x) => x[k])))
+      const more = ((a / b - 1) * 100).toFixed(0)
+      console.log(`${what}, ${part}: ${a.toFixed(2)} ms, ${b.toFixed(2)} ms before (${more}%)`)
+    }
+  }
+  // How long the first look takes, with a little in it and with a lot.
+  for (const size of [100, 4_000_000]) {
+    await tabs[0].run(`localStorage.clear(); localStorage.big = 'x'.repeat(${size} / 2); await text('/small')`)
+    const got = []
+    for (let i = 0; i < n; i++) {
+      const t = await p.tab(`${p.site()}/page`)
+      got.push(await t.run('const t = performance.now(); localStorage.length; return performance.now() - t'))
+      t.close()
+    }
+    console.log(`the first look at ${size} bytes: ${middle(got).toFixed(2)} ms`)
+  }
+  await p.end()
+}
+
 server.keepAliveTimeout = 60000
 server.listen(0, '127.0.0.1', async () => {
   if (opt.times) { await times(opt.times); process.exit(0) }
+  if (opt.stores) { await stores(opt.stores); process.exit(0) }
   const todo = names.length ? names : Object.keys(checks)
   let fine = true
   const worker = async () => { while (todo.length) fine = await play(todo.shift()) && fine }

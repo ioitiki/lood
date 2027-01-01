@@ -64,7 +64,7 @@
  }
  
  /// The clients between the frame `doc` is in and the top one.
-@@ -123,6 +124,24 @@
+@@ -123,8 +124,27 @@
      out
  }
  
@@ -88,8 +88,11 @@
 +
  /// Start a request whose events the loader handles.
  pub fn Host.request(mut h: Host, move req: net.Request, move what: Load, frame_blob: bool = false) -> net.ReqId {
++    h.publish_storage()
      // Document URLs may already have been replaced by navigate(); only the
-@@ -138,6 +157,7 @@
+     // captured inherited state describes the initiating client.
+     if (what is .Document && h.view.secure_context) || (!(what is .Document) && mixed_client(h).starts_with("https:")) { req.chain.secure_context = true }
+@@ -138,6 +158,7 @@
          req.referrer = request_client(h, h.at)
          if req.top.is_empty() { req.top = request_client(h, frame_top(h, h.at)); req.above = frames_between(h, h.at) }
      }
@@ -462,7 +465,7 @@
      let ok = false
 --- a/engine/web/ws_socket.blood
 +++ b/engine/web/ws_socket.blood
-@@ -61,8 +61,11 @@
+@@ -61,8 +61,12 @@
          rt.host.backlog.push(.Failed { id,kind:.Blocked,message:"Refused by the Content Security Policy" })
          return v
      }
@@ -472,10 +475,19 @@
 +    let origin = fetch_origin(request_client(rt.host, rt.host.at))
 +    let doc = worker_frame(rt.host, rt.host.at)
 +    let top = request_client(rt.host, frame_top(rt.host, doc))
++    rt.host.publish_storage()
 +    rt.host.io.send_socket(.WsOpen { inspect:rt.host.io.tap.bodies,id,url:move url,protocols:move names,origin:move origin,top:move top,above:frames_between(rt.host, doc) })
      v
  }
  pub fn WebSocket_url(rt: js.Runtime, this: Handle) -> str { rt.host.slots.web_socket.at[this.ix].url.clone() }
+@@ -100,6 +104,7 @@
+     rt.host.slots.web_socket.at[this.ix].queued = queued.saturating_add(bytes.len())
+     if state != 1 { return }
+     let id = net.ReqId { raw:rt.host.slots.web_socket.at[this.ix].id }
++    rt.host.publish_storage()
+     rt.host.io.send_socket(.WsSend { id,text,bytes:move bytes })
+     if queued == 0 {
+         let v = wrap_web_socket(mut rt,this)
 --- a/net/csp_origin.blood
 +++ b/net/csp_origin.blood
 @@ -1,7 +1,7 @@
@@ -614,3 +626,14 @@
      /// Host paths captured before fork (the environment service is not shareable).
      pub profile_dir: str = ""
      pub font_dirs: Vec<str> = []
+--- a/net/tap.blood
++++ b/net/tap.blood
+@@ -103,7 +103,7 @@
+         .Failed { id, kind, message, sent, cookies } => h.tap.notes.push(.Failed { id, kind, message: message.clone(), sent: sent.clone(), cookies, at })
+         .EncodedSize { id, bytes } => h.tap.notes.push(.EncodedSize { id, bytes })
+         .WsHandshake { id, status, reason, raw } => h.tap.notes.push(.WsHandshake { id, status, reason: reason.clone(), raw: raw.clone() })
+-        .WsMessage { id, text, bytes } if id != WIRE => h.tap.notes.push(.WsFrame { id, sent: false, text, bytes: bytes.clone() })
++        .WsMessage { id, text, bytes } if id != WIRE && id != STORE => h.tap.notes.push(.WsFrame { id, sent: false, text, bytes: bytes.clone() })
+         .WsClosed { id, .. } => h.tap.notes.push(.WsClosed(id))
+         _ => {}
+     }
