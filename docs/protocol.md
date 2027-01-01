@@ -145,9 +145,9 @@ only for a `pick` of something else than was chosen.
     lood-net --socket PATH [--profile DIR] [--cache DIR]
 
 It has the cookies, the list of sites that want `https`, the cache and the connections. In DIR it keeps what has to
-last, and without `--profile` nothing does. It takes the lock `DIR/lock`, and ends with 3 and without a word when
-another one has that. It ends when there has been no connection for 10 s (30 s after its start if there never was one)
-and on SIGTERM, after everything is on disk.
+last, `cookies` and `hsts`, and without `--profile` nothing does. The cache has at most 512 MB in 20,000 files. It takes
+the lock `DIR/lock`, and ends with 3 and without a word when another one has that. It ends when there has been no
+connection for 10 s (30 s after its start if there never was one) and on SIGTERM, after everything is on disk.
 
 The window starts it and never ends it: the next window, or a second one, finds it at the same place. `LOOD_NET` names
 another program, and without the one beside `lood` pages do as they did before there was one.
@@ -175,7 +175,7 @@ and within 5 s: kind 0, `{"v":1,"role":"page"}` or `{"v":1,"role":"window"}`. Wi
 | kind | way | body |
 |---|---|---|
 | 0 | to `lood-net` | the greeting |
-| 64 | window to `lood-net` | `{"op":"forget","site":"example.com"}`: cookies, storage and cache of that site go, with an empty `site` those of all |
+| 64 | window to `lood-net` | `{"op":"forget","site":"example.com"}`: cookies, storage and cache of that site go, with an empty `site` those of all and the list of sites that want `https` |
 | 65 | back | `{"ok":true}` with the same `request`, once that is on disk, or `{"ok":false}` |
 
 A page sends its requests and gets the answers, as `engine/link/` writes them. It can't ask for all cookies, for

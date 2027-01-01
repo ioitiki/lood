@@ -219,3 +219,26 @@ test "what is written later is known to this version as far as it goes" {
     let cookie = "{\"name\":\"z\",\"value\":\"1\",\"domain\":\"a.test\",\"later\":7}"
     assert names(jar_of("{\"at\":1,\"new\":[1,{}],\"cookie\":$cookie}\n"), 5) == "z=1 "
 }
+
+fn hosts_of(text: str, now: i64) -> str {
+    let list = net.Hsts.new()
+    recall_hosts(mut list, std.bytes.of_str(text), now)
+    let out: Vec<str> = []
+    for h in list.all(now) { out.push("${h.host} ${h.until} ${h.below}") }
+    out.sort()
+    std.text.join(out, ", ")
+}
+
+test "hosts that want https come back as they were, the last line for each" {
+    let text = ""
+    for (host, until, below) in [("a.test", 500i64, false), ("b.test", 150, true), ("a.test", 600, true),
+        ("c.test", 500, false), ("c.test", 0, false)] {
+        text.push("${host_line(net.HstsHost { host: base.own(host), until, below })}\n")
+    }
+    assert hosts_of(text, 100) == "a.test 600 true, b.test 150 true"
+    assert hosts_of("%%\n$text{\"host\":\"d", 200) == "a.test 600 true"
+    let list = net.Hsts.new()
+    recall_hosts(mut list, std.bytes.of_str(text), 100)
+    let anew = host_lines(list, 200)
+    assert std.bytes.count_byte(anew, '\n') == 1 && hosts_of(anew.to_str() ?? "", 200) == "a.test 600 true"
+}

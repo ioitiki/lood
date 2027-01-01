@@ -25,17 +25,26 @@ fn cookie_lines(jar: net.Jar, now: i64) -> std.bytes.Bytes {
     out
 }
 
-/// Put back what a file says, line by line in the order it happened. A line that can't be read is skipped: a crash can
-/// cut the last one short, and a disk can lose some in the middle.
-fn recall_cookies(mut jar: net.Jar, text: [u8]) {
+/// Where each line of a file begins and ends.
+fn lines_of(text: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
     let from: u64 = 0
     while from < text.len {
         let to = std.bytes.find_byte(text, from, text.len, '\n')
+        out.push((from, to))
+        from = to + 1
+    }
+    out
+}
+
+/// Put back what a file says, line by line in the order it happened. A line that can't be read is skipped: a crash can
+/// cut the last one short, and a disk can lose some in the middle.
+fn recall_cookies(mut jar: net.Jar, text: [u8]) {
+    for (from, to) in lines_of(text) {
         if (try std.json.decode_bytes<CookieLine>(text[from..to])).ok() is .Some(l) {
             let c = l.cookie.clone()
             if l.gone { c.expires = .Some(0) }
             jar.put(move c, l.at)
         }
-        from = to + 1
     }
 }

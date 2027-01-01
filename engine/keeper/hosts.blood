@@ -1,0 +1,19 @@
+/// Hosts that want https only, as lines of a journal, and back. The last line for a host counts, and one without an end
+/// says that it is none of them any more.
+namespace keeper
+
+fn host_line(h: net.HstsHost) -> str { std.json.encode(h) }
+
+/// All that are known, as a file.
+fn host_lines(list: net.Hsts, now: i64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for h in list.all(now) { out.push_str(host_line(h)); out.push_byte('\n') }
+    out
+}
+
+/// Put back what a file says, as with cookies.
+fn recall_hosts(mut list: net.Hsts, text: [u8], now: i64) {
+    for (from, to) in lines_of(text) {
+        if (try std.json.decode_bytes<net.HstsHost>(text[from..to])).ok() is .Some(h) { list.put(h, now) }
+    }
+}

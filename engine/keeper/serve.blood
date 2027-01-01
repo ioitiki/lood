@@ -7,6 +7,7 @@ linear struct Keeper {
     /// The serial that was given last.
     last: u64 = 0
     cookies: Journal
+    hosts: Journal
     /// What tickets are made with.
     key: Vec<u8>
     names: Names
@@ -19,6 +20,9 @@ linear struct Keeper {
     linger_ns: u64
     /// What windows have asked for: by whom, under which number, and the site to forget.
     orders: Vec<(u64, u64, Option<str>)> = []
+    /// Who still waits until the files of the cache were looked into, in the order of the sites: by whom and under
+    /// which number it was asked for, and whether the rest went well.
+    looking: Vec<(u64, u64, bool)> = []
     /// Somebody has just become one of those that don't read.
     filled: bool = false
     /// Whose turn it is first.
@@ -202,23 +206,40 @@ fn Keeper.order(mut k: Keeper, i: u64, kind: u8, id: u64, body: [u8]) {
 
 /// Do what windows have asked for. Nothing that the network has said may still wait to be written: it would bring back
 /// what is forgotten.
-fn Keeper.obey(mut k: Keeper, mut io: net.Io) needs { std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Stdio } {
+fn Keeper.obey(mut k: Keeper, mut io: net.Io, sites: std.sync.Channel<str>, gone: std.sync.Channel<str>)
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Stdio } {
+    while move gone.try_recv() is .Ok(site) {
+        io.cache.end_forget(site)
+        if move (try k.looking.remove(0)) is .Ok(l) { k.obeyed(l.0, l.1, l.2) }
+    }
     for o in std.mem.take(mut k.orders) {
-        let ok = match o.2 { .Some(site) => k.forget(mut io, site), .None => false }
-        if k.find(o.0) is .Some(i) {
-            k.lines[i].outbox.put(.Obeyed, o.1, std.bytes.of_str(std.json.encode(link.Obeyed { ok })), [])
-        }
+        let .Some(site) = o.2 else { k.obeyed(o.0, o.1, false); continue }
+        let ok = k.forget(mut io, site)
+        if io.config.cache_dir == "" { io.cache.end_forget(site); k.obeyed(o.0, o.1, ok); continue }
+        k.looking.push((o.0, o.1, ok))
+        let _ = sites.try_send(site.clone())
     }
 }
 
-/// Forget a site, or all of them for "". True when it is gone from the disk too.
+fn Keeper.obeyed(mut k: Keeper, serial: u64, id: u64, ok: bool) {
+    let i = k.find(serial) ?? return
+    k.lines[i].outbox.put(.Obeyed, id, std.bytes.of_str(std.json.encode(link.Obeyed { ok })), [])
+}
+
+/// Forget a site, or all of them for "": all but its files in the cache, of which none is used any more. True when it
+/// is gone from the other files.
 fn Keeper.forget(mut k: Keeper, mut io: net.Io, site: str) -> bool
     needs { std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Stdio } {
     forget_requests(mut io, site)
     forget_connections(mut io, site)
-    forget_cached(mut io, site)
-    forget_cookies(mut io.jar, site, io.unix)
-    k.cookies.renew(cookie_lines(io.jar, io.unix), io.now)
+    io.cache.begin_forget(site)
+    io.jar.forget(site)
+    if site == "" { io.hsts.clear() }
+    // The files are written without what has gone, so nobody has to be told of it.
+    let _ = io.jar.take_changes()
+    let fine = k.cookies.renew(cookie_lines(io.jar, io.unix), io.now)
+    let hosts = site != "" || k.hosts.renew(host_lines(io.hsts, io.unix), io.now)
+    fine && hosts
 }
 
 /// What the network said since goes to the pages it is for. What changed in the jar goes into the file first: a page
@@ -229,7 +250,9 @@ fn Keeper.deliver(mut k: Keeper, mut io: net.Io, events: std.sync.Channel<net.Ev
     while move events.try_recv() is .Ok(e) { said.push(move e) }
     for e in said { if e is .CookieBatch(list) { for c in list { k.cookies.note(cookie_line(c, io.unix)) } } }
     for c in io.jar.take_changes() { k.cookies.note(cookie_line(c, io.unix)) }
+    for h in io.hsts.take_changes() { k.hosts.note(host_line(h)) }
     k.cookies.write(io.now)
+    k.hosts.write(io.now)
     for e in said {
         let whole = link.event_id(e)
         let Some(i) = k.find(whole >> OWN_BITS) else { continue }
@@ -361,7 +384,7 @@ fn Keeper.served(k: Keeper, mut io: net.Io, t: u64, e: std.sys.PollEvent)
 
 /// When something has to be done though nothing comes.
 fn Keeper.next(k: Keeper) -> u64 {
-    let at = k.cookies.next()
+    let at = std.num.min(k.cookies.next(), k.hosts.next())
     for i in 0..k.lines.len_linear() {
         if k.lines[i].serial != 0 && k.lines[i].role == .Unknown { at = std.num.min(at, k.lines[i].born_ns + HELLO_NS) }
     }
@@ -377,7 +400,9 @@ fn Keeper.tick(mut k: Keeper, mut io: net.Io, ear: std.os.Fd, syncs: std.sync.Ch
         }
     }
     if k.cookies.overdue(io.now) { let _ = k.cookies.renew(cookie_lines(io.jar, io.unix), io.now) }
+    if k.hosts.overdue(io.now) { let _ = k.hosts.renew(host_lines(io.hsts, io.unix), io.now) }
     k.cookies.tick(io.now, syncs)
+    k.hosts.tick(io.now, syncs)
     if k.count() == 0 && io.now >= k.alone_ns + k.patience_ns {
         // Somebody may have knocked since.
         k.greet(mut io, ear)
@@ -387,7 +412,8 @@ fn Keeper.tick(mut k: Keeper, mut io: net.Io, ear: std.os.Fd, syncs: std.sync.Ch
 
 /// Serve until nobody is here any more, or until we are told to end. False when the poller broke.
 fn Keeper.serve(mut k: Keeper, mut io: net.Io, events: std.sync.Channel<net.Event>, ear: std.os.Fd,
-    signals: std.sys.SignalWatcher, syncs: std.sync.Channel<str>) -> bool
+    signals: std.sys.SignalWatcher, syncs: std.sync.Channel<str>, sites: std.sync.Channel<str>,
+    gone: std.sync.Channel<str>) -> bool
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process,
           std.sys.Signals, std.os.Libc, std.sys.Stdio } {
     let evs: Vec<std.sys.PollEvent> = []
@@ -395,7 +421,7 @@ fn Keeper.serve(mut k: Keeper, mut io: net.Io, events: std.sync.Channel<net.Even
         if !io.root_checks.is_empty_linear() { io.poll_roots() }
         io.settle()
         k.deliver(mut io, events)
-        k.obey(mut io)
+        k.obey(mut io, sites, gone)
         let more = k.send(mut io)
         k.filled = false
         k.hold(mut io)
@@ -447,6 +473,5 @@ fn Keeper.serve(mut k: Keeper, mut io: net.Io, events: std.sync.Channel<net.Even
     }
     // What the last answers brought is kept, though nobody hears them any more.
     k.deliver(mut io, events)
-    if k.cookies.lame { let _ = k.cookies.renew(cookie_lines(io.jar, io.unix), io.now) }
     true
 }

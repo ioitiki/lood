@@ -105,7 +105,13 @@ fn ear_at(path: str) -> Option<std.os.Fd> needs { std.os.Libc, std.sys.Stdio } {
 fn settings(cache: str, files: u64) -> net.Config needs { std.sys.Env } {
     net.host_paths(net.Config { cache_dir: base.own(cache), allow_file: false, page_bits: OWN_BITS.to_u32()
         max_open: std.num.min(files - files / 4, 4096), max_page_open: std.num.min(files / 4, 512)
-        pass_bodies: true })
+        pass_bodies: true, disk_bytes: 536_870_912, disk_files: 20_000 })
+}
+
+/// One of the files in the profile, and what it says. Without a profile there is none.
+fn file_in(dir: str, name: str) -> (Journal, std.bytes.Bytes) needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    if dir != "" { sweep(dir, name) }
+    Journal.open(if dir == "" { "" } else { std.path.join(dir, name) })
 }
 
 fn run(o: Options, sure: bool, files: u64, ear: std.os.Fd) -> bool
@@ -128,6 +134,8 @@ fn run(o: Options, sure: bool, files: u64, ear: std.os.Fd) -> bool
     let sink = events.sink()
     let boot = std.sync.Channel.unbounded<net.Boot>()
     let syncs = std.sync.Channel.unbounded<str>()
+    let sites = std.sync.Channel.unbounded<str>()
+    let gone = std.sync.Channel.unbounded<str>()
     let fine = match move (try net.io_open(config, sink, boot)) {
         .Err(e) => {
             std.sys.Stdio.eprintln("lood-net: $e")
@@ -136,12 +144,16 @@ fn run(o: Options, sure: bool, files: u64, ear: std.os.Fd) -> bool
         }
         .Ok(opened) => {
             let io = opened
-            let (cookies, was) = Journal.open(if dir == "" { "" } else { std.path.join(dir, "cookies") })
-            if !sure && o.profile != "" { cookies.lost = true }
-            if dir != "" { sweep(dir, "cookies") }
+            let (cookies, was) = file_in(dir, "cookies")
             recall_cookies(mut io.jar, was)
             cookies.start(was, cookie_lines(io.jar, io.unix), io.now)
-            io.jar.watch_changes()
+            let (hosts, were) = file_in(dir, "hsts")
+            recall_hosts(mut io.hsts, were, io.unix)
+            hosts.start(were, host_lines(io.hsts, io.unix), io.now)
+            if !sure && o.profile != "" { cookies.lost = true; hosts.lost = true }
+            // With those that have to go for want of room, or the file would bring them back.
+            io.jar.watch_changes(true)
+            io.hsts.watch_changes()
             let _ = try std.sys.Poll.register_fd(mut io.poller, ear.borrow(), std.sys.Token { raw: TOKEN_EAR },
                 std.sys.Interest.of(.Readable))
             if std.sys.Signals.poll_fd(signals) is .Some(fd) {
@@ -149,25 +161,41 @@ fn run(o: Options, sure: bool, files: u64, ear: std.os.Fd) -> bool
                     std.sys.Interest.of(.Readable))
             }
             let linger = o.linger_ms * 1_000_000
-            let k = Keeper { lines: Vec.new_linear<Line>(), cookies: move cookies, key: seal_key(dir)
+            let k = Keeper { lines: Vec.new_linear<Line>(), cookies: move cookies, hosts: move hosts
+                key: seal_key(dir)
                 names: Names.new(), alone_ns: io.now, patience_ns: linger * 3, linger_ns: linger }
+            // A page would wake its network with this. Here another thread does, when it has done something.
+            let waker: Option<std.sys.Waker> = match move boot.try_recv() {
+                .Ok(b) => { let told = b; let w = std.mem.replace(mut told.waker, .None); told.release(); move w }
+                .Err(_) => .None
+            }
             let served = scope {
                 let t = fork { sync_files(syncs) }
-                let served = k.serve(mut io, events, ear, signals, syncs)
+                let u = fork { forget_files(o.cache, sites, gone, waker) }
+                let served = k.serve(mut io, events, ear, signals, syncs, sites, gone)
                 // Writing may take a while from here on. Who comes now must not find us, but wait for the next one.
                 std.os.unlink_bytes_quiet(std.bytes.of_str(o.socket))
                 std.sync.Channel.close(syncs)
+                std.sync.Channel.close(sites)
                 std.tasks.Task.join_ok(move t)
+                std.tasks.Task.join_ok(move u)
                 served
             }
-            let Keeper { lines, cookies, .. } = move k
+            if move waker is .Some(w) { w.release() }
+            let Keeper { lines, cookies, hosts, .. } = move k
+            // When each was last of use isn't told while it changes, and is asked for when there are too many.
+            let _ = cookies.renew(cookie_lines(io.jar, io.unix), io.now)
             cookies.close()
+            if hosts.lame { let _ = hosts.renew(host_lines(io.hsts, io.unix), io.now) }
+            hosts.close()
             Vec.drain_with(move lines, { move l => l.discard() })
             io.close()
             served
         }
     }
     syncs.release()
+    sites.release()
+    gone.release()
     std.sync.Channel.close_drain(move boot, { move b => b.release() })
     sink.release()
     events.release()

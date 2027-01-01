@@ -47,6 +47,7 @@ test "one page can have some of the connections, and all of them together not al
             let c = settings("", files)
             assert c.max_page_open >= 64 && c.max_page_open <= 512 && c.max_page_open < c.max_open
             assert c.max_open <= files / 4 * 3 && c.page_bits.to_u64() == OWN_BITS && c.pass_bodies
+            assert c.disk_bytes == 536_870_912 && c.disk_files == 20_000
         }
     }
 }

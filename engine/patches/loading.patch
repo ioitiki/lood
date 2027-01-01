@@ -464,15 +464,17 @@
  priv struct CacheSlot {
      keep: Option<CacheKeep> = .None
      has_nvs: bool = false
-@@ -37,6 +41,7 @@
+@@ -37,6 +41,9 @@
      seq: u64 = 0
      by_url: Map<str, Vec<u32>> = Map.new()
      nvs_slots: Vec<u32> = []
 +    tidy: Tidy = Tidy {}
++    /// Sites whose files are being removed: see `begin_forget`.
++    leaving: Vec<str> = []
  }
  
  pub fn Cache.new(n: u64, dir: str) -> Cache { Cache { limit: n, dir: net.own(dir) } }
-@@ -119,17 +124,45 @@
+@@ -119,17 +126,45 @@
      if a < b { .Some((a,b)) } else { .None }
  }
  
@@ -523,7 +525,7 @@
      let path = cache_path(dir, url)
      let .Some(s) = (try std.sys.Fs.stat(path)).ok() else { return .None }
      if !(s.kind is .File) || (s.len > limit && s.len - limit > 524288) { return .None }
-@@ -138,8 +171,8 @@
+@@ -138,8 +173,8 @@
      let n = std.bytes.find_byte(raw, 0, raw.len(), '\n')
      if n >= raw.len() || n > 524288 || raw.len() - n - 1 > limit { return .None }
      let .Some(meta) = (try std.json.decode<Metadata>(std.bytes.to_str(raw.view_of()[0..n]) ?? "")).ok() else { return .None }
@@ -534,7 +536,7 @@
  }
  
  priv fn charge(k: CacheKeep) -> u64 {
-@@ -149,7 +182,7 @@
+@@ -149,7 +184,7 @@
      n
  }
  
@@ -543,7 +545,7 @@
      let si = s.to_u64()
      let prev = cache.slots[si].prev
      let next = cache.slots[si].next
-@@ -186,15 +219,12 @@
+@@ -186,15 +221,12 @@
      if cache.head != NONE { let _ = cache.unlink_slot(cache.head) }
  }
  
@@ -562,7 +564,7 @@
      }
      let dup: Vec<u32> = []
      if cache.by_url.get_view(k.meta.url) is .Some(list) {
-@@ -234,7 +264,7 @@
+@@ -234,7 +266,7 @@
  }
  
  priv fn disk_ok(io: Io, h: Vec<Header>) -> bool {
@@ -571,7 +573,7 @@
  }
  
  priv fn cache_redirect(status:u16,headers:Vec<Header>) -> bool {
-@@ -287,7 +317,7 @@
+@@ -287,7 +319,7 @@
                      let s = bucket[i]
                      let si = s.to_u64()
                      if io.cache.slots[si].seq > best_seq && io.cache.slots[si].keep is .Some(entry) {
@@ -580,7 +582,7 @@
                              best_slot = s
                              best_seq = io.cache.slots[si].seq
                              break
-@@ -305,7 +335,7 @@
+@@ -305,7 +337,7 @@
                      if io.cache.slots[si].keep is .Some(entry) {
                          if entry.meta.partition == partition &&
                             search_match(entry.meta.url, url, entry.meta.headers) &&
@@ -589,18 +591,18 @@
                             (entry.meta.url == url || cache_reusable(entry.meta, io.jobs[ji].req, mode, io.unix)) {
                              best_slot = s
                              best_seq = io.cache.slots[si].seq
-@@ -316,8 +346,8 @@
+@@ -316,8 +348,8 @@
              }
              if best_slot != NONE { item = io.cache.unlink_slot(best_slot) }
              if item is .None && !io.cache.dir.is_empty() && disk_ok(io, sent) {
 -                let disk = cache_load(io.cache.dir, url, std.num.min(io.cache.limit, io.config.max_body))
 -                if disk is .Some(d) && d.meta.partition == partition && matches_vary(d.meta, sent) { item = move disk }
 +                let disk = cache_load(io.cache.dir, url, std.num.min(io.cache.limit, io.config.max_body), io.config.pass_bodies)
-+                if disk is .Some(d) && d.meta.partition == partition && matches_vary(d.meta, sent, io.jobs[ji].account) { item = move disk }
++                if disk is .Some(d) && d.meta.partition == partition && matches_vary(d.meta, sent, io.jobs[ji].account) && !io.cache.is_leaving(d.meta) { item = move disk }
              }
              if move item is .Some(k) {
                  // The body of a followed redirect is never read. A manual
-@@ -367,6 +397,7 @@
+@@ -367,6 +399,7 @@
          io.job_fail(j, .Cors, why)
          return
      }
@@ -608,7 +610,7 @@
      io.jobs[ji].hollow = false
      if !io.check_opaque(j,k.meta.status,k.meta.headers) {
          io.cache.save(move k,false)
-@@ -384,6 +415,7 @@
+@@ -384,6 +417,7 @@
          let _ = io.job_head(j,status,reason,fields,"cache")
          return
      }
@@ -616,7 +618,7 @@
      // A validated hit has a 304 on the wire and a usable 200 for the
      // consumer. Only inspector metadata reports the validation exchange.
      let protocol = io.jobs[ji].validation_protocol.clone()
-@@ -422,7 +454,9 @@
+@@ -422,7 +456,9 @@
          if replaced.insert(h.name.clone()) { k.meta.headers.retain({ old => old.name != h.name }) }
          k.meta.headers.push(h.clone())
      }
@@ -627,7 +629,7 @@
          k.meta.disk = false
          io.cache.invalidate(k.meta.url)
      }
-@@ -478,22 +512,24 @@
+@@ -478,22 +514,24 @@
      let until = lifetime(headers,status,io.unix)
      if until <= io.unix && cache_seconds(net.lower(cc),"max-age").is_none() && !has_header(headers, "expires") && !has_header(headers, "etag") && !has_header(headers, "last-modified") { return }
      let sent = std.mem.take(mut io.jobs[ji].sent)
@@ -656,7 +658,7 @@
  }
  
  pub fn Io.cache_body(mut io: Io, j: u64, bytes: [u8]) {
-@@ -504,6 +540,7 @@
+@@ -504,6 +542,7 @@
  
  pub fn Io.cache_end(mut io: Io, j: u64) needs { std.sys.Fs } {
      if move (try io.jobs[j].keep.pop()) is .Ok(k) { io.cache.save(move k, true) }
@@ -730,7 +732,7 @@
  /// Something went wrong with a connection: its jobs are retried where that is safe, or failed.
 --- a/netio/disk_cache.blood
 +++ b/netio/disk_cache.blood
-@@ -0,0 +1,238 @@
+@@ -0,0 +1,260 @@
 +/// The part of the HTTP cache that outlives the program: one file for each address, readable only by its owner. Its time
 +/// is when it was last of use, to the day. The files lie in 256 folders, by the first two digits of their names, so that
 +/// reading one folder never takes long.
@@ -949,19 +951,41 @@
 +}
 +
 +/// Forgets what a site has sent and what its pages have asked for, in memory and on disk. `site` is a registrable domain, or
-+/// "" for everything. It looks into every file before it returns.
++/// "" for everything. It looks into every file before it returns, which takes a while: who can't wait so long begins it,
++/// calls `forget_files` on another thread, and ends it when that is done.
 +pub fn Cache.forget(mut cache: Cache, site: str) needs { std.sys.Fs } {
++    cache.begin_forget(site)
++    forget_files(cache.dir, site)
++    cache.end_forget(site)
++}
++
++/// What is in memory goes at once, and until the end of it nothing of the site is taken from the disk.
++pub fn Cache.begin_forget(mut cache: Cache, site: str) {
 +    let drop: Vec<u32> = []
 +    for s in 0..cache.slots.len() {
 +        if cache.slots[s].keep is .Some(k) && (site == "" || of_site(k.meta, site)) { drop.push(s.to_u32()) }
 +    }
 +    for s in drop { let _ = cache.unlink_slot(s) }
-+    if cache.dir.is_empty() { return }
-+    for e in std.sys.Fs.list(cache.dir) ?? [] {
-+        let path = std.path.join(cache.dir, e.name)
-+        if e.name.len() == 2 && all_hex(e.name) {
-+            for f in std.sys.Fs.list(path) ?? [] { forget_file(std.path.join(path, f.name), f.name, site) }
-+        } else { forget_file(path, e.name, site) }
++    cache.leaving.push(net.own(site))
++}
++
++pub fn Cache.end_forget(mut cache: Cache, site: str) {
++    if cache.leaving.find_index({ s => s == site }) is .Some(i) { let _ = try cache.leaving.remove(i) }
++}
++
++pub fn Cache.is_leaving(cache: Cache, meta: Metadata) -> bool { cache.leaving.any({ s => s == "" || of_site(meta, s) }) }
++
++pub fn forget_files(dir: str, site: str) needs { std.sys.Fs } {
++    if dir.is_empty() { return }
++    // First what lies in the folder itself. It may be moved into one of the others meanwhile, and these come after it,
++    // whether they were there before or not.
++    for e in std.sys.Fs.list(dir) ?? [] { forget_file(std.path.join(dir, e.name), e.name, site) }
++    let digits = "0123456789abcdef"
++    for a in 0..16u64 {
++        for b in 0..16u64 {
++            let folder = std.path.join(dir, "${digits[a..a + 1]}${digits[b..b + 1]}")
++            for f in std.sys.Fs.list(folder) ?? [] { forget_file(std.path.join(folder, f.name), f.name, site) }
++        }
 +    }
 +}
 +
@@ -1435,7 +1459,7 @@
 +
 +/// The same address with `scheme`, which is `https` or `wss`. Port 80 becomes 443, which goes without saying, and another
 +/// port stays.
-+priv fn secure_address(u: std.url.Url, scheme: str) -> str {
++pub fn secure_address(u: std.url.Url, scheme: str) -> str {
 +    let host = if u.port is .Some(80) { u.host.clone() } else { url_authority(u) }
 +    "$scheme://$host${url_target(u)}"
 +}
@@ -1898,7 +1922,7 @@
  }
 --- a/netio/lood_cache_tests.blood
 +++ b/netio/lood_cache_tests.blood
-@@ -0,0 +1,374 @@
+@@ -0,0 +1,407 @@
 +/// The HTTP cache on disk: what may lie there, for whom, and how much of it.
 +namespace net
 +
@@ -2271,6 +2295,39 @@
 +        assert !there(cache_path(place, "https://cdn.test/1")) && !there(cache_path(place, "https://cdn.test/2")) && there(cache_path(place, "https://cdn.test/3"))
 +        c.forget("")
 +        assert c.count == 0 && files_in(place) == ["$place/mine"]
++    }
++}
++
++test "while a site is being forgotten nothing of it comes from the disk any more" {
++    provide { std.sys.Host } {
++        let dir = std.r#test.TempDir.new()?
++        defer dir.close_quiet()
++        let config = Config { cache_dir: net.own(dir.path()) }
++        let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
++        defer events.release()
++        let own = Request { url: "https://cdn.test/x", dest: .Image, referrer: "https://www.a.test/" }
++        let other = Request { url: "https://cdn.test/y", dest: .Image, referrer: "https://b.test/" }
++        let io = quiet_io(config, events)?
++        defer io.close()
++        for req in [own.clone(), other.clone()] { answered(mut io, req, "cache-control: public, max-age=600", "body")? }
++        for site in ["a.test", ""] {
++            let next = quiet_io(config, events)?
++            defer next.close()
++            next.cache.begin_forget("c.test")
++            next.cache.begin_forget(site)
++            assert kept(mut next, events, own)? == ""
++            assert kept(mut next, events, other)? == (if site == "" { "" } else { "body" })
++            // It was only put off: nobody has removed a file yet.
++            next.cache.end_forget(site)
++            assert kept(mut next, events, own)? == "body"
++        }
++        let last = quiet_io(config, events)?
++        defer last.close()
++        assert kept(mut last, events, own)? == "body"
++        last.cache.begin_forget("a.test")
++        forget_files(dir.path(), "a.test")
++        last.cache.end_forget("a.test")
++        assert kept(mut last, events, own)? == "" && kept(mut last, events, other)? == "body"
 +    }
 +}
 --- a/netio/lood_hsts_tests.blood
