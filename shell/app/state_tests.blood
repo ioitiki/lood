@@ -2781,7 +2781,7 @@ test "signing out of all starts every page anew that runs, and wakes none" {
 }
 
 test "when nothing is kept the pages start anew all the same, and when it didn't work they come back" {
-    for (how, word) in [(Forgotten.Nothing, "Nothing is kept right now"), (Forgotten.Failed, "Signing out didn't work. Try again.")] {
+    for (how, word) in [(Forgotten.Nothing, "Nothing is kept right now"), (Forgotten.Failed, "Signing out didn't work. Try again."), (Forgotten.Missing, "Signing out didn't work: lood-net is missing")] {
         let (s, ids) = signed_in()
         s.sign_out("site1.co.uk")
         assert answers(mut s, "site1.co.uk", how) == ["open ${ids[1]} https://site1.co.uk/"]
@@ -2968,6 +2968,21 @@ test "that sign-ins can't be kept is said once" {
     s.word = ""
     s.hear_unkept()
     assert s.word == ""
+}
+
+test "without lood-net there may still be sign-ins from before" {
+    provide { std.sys.MemFs } {
+        let _ = try std.sys.Fs.make_dir_all("/a/storage")
+        let _ = try std.sys.Fs.write("/a/cookies", [])
+        assert !still_kept("") && !still_kept("/nowhere") && !still_kept("/a")
+        let _ = try std.sys.Fs.write("/a/hsts", std.bytes.of_str("{}\n"))
+        assert !still_kept("/a")
+        let _ = try std.sys.Fs.write("/a/cookies", std.bytes.of_str("{}\n"))
+        assert still_kept("/a")
+        let _ = try std.sys.Fs.make_dir_all("/b/storage")
+        let _ = try std.sys.Fs.write("/b/storage/0123", std.bytes.of_str("x"))
+        assert still_kept("/b")
+    }
 }
 
 test "every window finds the same socket for a profile" {

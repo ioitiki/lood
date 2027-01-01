@@ -395,6 +395,7 @@ priv fn run() -> u8
     let dir = socket_dir()
     let program = page_program()
     let net = net_plan(profile, dir)
+    if net.missing != "" { std.sys.Stdio.eprintln("lood: sign-ins can't be kept: ${net.missing} is missing") }
     let at = asset_dir()
     for a in args { if as_url(a) is .Some(url) { let k = s.space; s.spaces[k].at = s.add_tab(url, "", s.here(), false) } }
     let first: Vec<Post> = []

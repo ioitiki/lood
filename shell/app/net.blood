@@ -22,8 +22,9 @@ priv const NET_HELLO: u8 = 0
 priv const NET_FORGET: u8 = 64
 priv const NET_FORGOT: u8 = 65
 
-/// How to start it and where it listens. Without a `program` nothing is kept, and pages don't hear of any.
-pub struct NetPlan { program: str = "", path: str = "", profile: str = "", cache: str = "" }
+/// How to start it and where it listens. Without a `program` nothing is kept, and pages don't hear of any. `missing`: the
+/// file that isn't there then. What was kept before still is.
+pub struct NetPlan { program: str = "", path: str = "", profile: str = "", cache: str = "", missing: str = "" }
 
 /// `told`: it took too long, and whoever had it has heard that it didn't work.
 priv struct Wish { n: u64, site: str, due: u64, sent: bool = false, told: bool = false }
@@ -78,12 +79,20 @@ fn net_path(profile: str, run: str, dir: str, pid: u32) -> str {
 fn net_plan(profile: str, dir: str) -> NetPlan needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     let program = std.sys.Env.var_non_empty("LOOD_NET") ?? beside("lood-net")
     let path = net_path(profile, std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? "", dir, std.os.current_pid())
-    if path == "" || !(std.sys.Fs.exists(program) catch { _ => false }) { return NetPlan {} }
+    if path == "" { return NetPlan { profile: profile.clone() } }
+    if !(std.sys.Fs.exists(program) catch { _ => false }) { return NetPlan { missing: program, profile: profile.clone() } }
     // It makes its own folder and not those above.
     if profile != "" { let _ = try std.sys.Fs.make_dir_all(std.path.parent(profile) catch { _ => "." }) }
     let home = std.sys.Env.var_non_empty("HOME") ?? "/tmp"
     let cache = std.path.join(std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? std.path.join(home, ".cache"), "lood/http")
     NetPlan { program, path, profile: profile.clone(), cache }
+}
+
+/// Whether `profile` has anything that signs someone in, or that sites have stored.
+fn still_kept(profile: str) -> bool needs { std.sys.Fs } {
+    if profile == "" { return false }
+    let cookies = match try std.sys.Fs.stat(std.path.join(profile, "cookies")) { .Ok(f) => f.len > 0, .Err(_) => false }
+    cookies || !(std.sys.Fs.list(std.path.join(profile, "storage")) catch { _ => [] }).is_empty()
 }
 
 /// Whether a page is to go there. One that waits for nothing would only come late.

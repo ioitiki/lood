@@ -99,9 +99,9 @@ pub enum Order {
     Forget { site: str }
 }
 
-/// What became of that. `Nothing`: nobody keeps anything.
+/// What became of that. `Nothing`: there is nothing to forget. `Missing`: there is, and no program to do it.
 @derive(Copy, Eq)
-pub enum Forgotten { Done, Failed, Nothing }
+pub enum Forgotten { Done, Failed, Missing, Nothing }
 
 /// Something from a page, or from the thread itself.
 pub enum Mail {

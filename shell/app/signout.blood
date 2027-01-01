@@ -125,6 +125,7 @@ fn St.hear_unkept(mut s: St) {
 fn St.signed_out(mut s: St, site: str, how: Forgotten) {
     if s.outs.find_index({ o => o == site }) is .Some(k) { let _ = try s.outs.remove(k) }
     if how == .Failed { s.word = "Signing out didn't work. Try again."; return }
+    if how == .Missing { s.word = "Signing out didn't work: lood-net is missing"; return }
     // One that someone opened meanwhile has come signed in. So have all when this took longer than anyone waited for.
     s.end_pages(site)
     s.word = if how == .Nothing { "Nothing is kept right now" } else if site == "" { "Signed out everywhere" } else { "Signed out of $site" }
