@@ -1218,19 +1218,26 @@ const checks = {
       await t.run(`${code}; await text('/small')`)
       tabs.push([what, t])
     }
-    const in_b = await p.tab(`${p.site('b')}/frames?src=${encodeURIComponent(`${p.site()}/obeys`)}`)
+    const framed = `/frames?src=${encodeURIComponent(`${p.site()}/obeys`)}`
+    const [in_b, also] = [await p.tab(p.site('b') + framed), await p.tab(p.site('b') + framed)]
     const ask = (code) => `return Promise.race([new Promise((r) => setTimeout(r, 1000, 0)), new Promise((r) => {
       onmessage = (e) => r(e.data)
       document.querySelector('iframe').contentWindow.postMessage(${JSON.stringify(code)}, '*') })])`
-    await until('the frame', () => in_b.run(ask("window.got = []; onstorage = (e) => got.push(e.key + e.newValue); 1")))
-    await in_b.run("await text('/small')")
+    for (const t of [in_b, also]) {
+      await until('the frame', () => t.run(ask("window.got = []; onstorage = (e) => got.push(e.key + e.newValue); 1")))
+      await t.run("await text('/small')")
+    }
     await a.run("localStorage.logout = 'x'; localStorage.logout = 'y'; await text('/small')")
     for (const [what, t] of tabs) {
       await t.run('for (let i = 0; i < 300 && got.length < 2; i++) await new Promise((r) => setTimeout(r, 10))')
       same(`${what} hears`, await t.run('return got'), [['logout', null, 'x'], ['logout', 'x', 'y']])
       same(`${what} has it`, await t.run('return Object.entries(localStorage)'), [['was', '1'], ['logout', 'y']])
     }
-    await until('the one in a frame to hear', async () => await in_b.run(ask('got.join()')) === 'logoutx,logouty')
+    // In the page of another site it is somewhere else, the same in all pages of that site.
+    await in_b.run(ask("localStorage.within = 'b'; 1"))
+    await until('the one in another frame to hear', async () => await also.run(ask('got.join()')) === 'withinb')
+    same('and nothing else', await also.run(ask('JSON.stringify(localStorage)')), '{"within":"b"}')
+    same('nor does the one who wrote', await in_b.run(ask('got.join()')), '')
     // And who listens and looks at once has all of it, and hears nothing of what was there.
     const c = await p.tab(`${p.site()}/page`)
     same('at once', await c.run(`${ways['a listener']}; return Object.entries(localStorage)`),

@@ -152,6 +152,41 @@ test "what was written for a store that is gone doesn't come back" {
     }) }
 }
 
+/// A page writes its own name into each of these.
+fn fill(mut s: Store, names: Vec<str>, t: Trust) needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    for name in names {
+        let _ = says(mut s, 1, asks(name, "one"), t)
+        let i = s.places.lookup(name) ?? 0
+        let n = s.shelves[i].known("one") + 1
+        let _ = says(mut s, 1, wrote(n, [sets("x", name)], "", name), t)
+    }
+}
+
+test "what is kept in the pages of another site is apart, and goes with either" {
+    provide { std.sys.Host, std.os.Libc } { with_profile({ dir =>
+        let s = Store.open(dir)
+        let (within, other) = ("$A^$B", "$B^https://c.test")
+        let t = at_home([A, B, "https://c.test"])
+        fill(mut s, [A, B, within.clone(), other.clone()], t)
+        assert says(mut s, 2, asks(A, "two"), t).contains("x:->$A]") && s.files.len() == 4
+        assert says(mut s, 2, asks(within, "two"), t).contains("x:->$within]")
+        // Who wrote is told by the address of the frame, not by the name.
+        let w = wrote(9, [sets("y", "1")], era_of(s, within), within)
+        w.url = "$A/frame"
+        assert says(mut s, 1, w, t).contains("Changed 2/0 a a.test/frame [y:->1]")
+        w.n = 10
+        w.url = "$B/"
+        w.ops = [drops("y")]
+        assert says(mut s, 1, w, t).contains("Changed 2/0 a a.test/ [y:1>-]")
+        // Out of the one: what it has in the other goes, and what the other has stays.
+        assert s.forget("a.test") && whole(s.path(A)) == "" && whole(s.path(within)) == ""
+        assert whole(s.path(B)) != "" && whole(s.path(other)) != ""
+        fill(mut s, [A, B, within.clone(), other.clone()], t)
+        assert s.forget("b.test") && whole(s.path(A)) != "" && s.files.len() == 1
+        s.close()
+    }) }
+}
+
 test "forgetting finds files that nobody has asked for, and those that don't say whose they are" {
     provide { std.sys.Host, std.os.Libc } { with_profile({ dir =>
         let s = Store.open(dir)

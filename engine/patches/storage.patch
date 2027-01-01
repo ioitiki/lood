@@ -1,6 +1,6 @@
 --- a/engine/web/lood_storage_tests.blood
 +++ b/engine/web/lood_storage_tests.blood
-@@ -0,0 +1,425 @@
+@@ -0,0 +1,478 @@
 +/// `localStorage` that somebody outside keeps. Here that is the test itself: it reads what the page says, and answers.
 +namespace web
 +
@@ -281,6 +281,59 @@
 +    }
 +}
 +
++test "shared storage: in the page of another site an origin has a store for just that" {
++    provide { std.sys.Host } {
++        let s = shared(true)?
++        let _ = s.run("var heard=[],inner=[],inside=frames[0].eval('(c)=>eval(c)');frames[0].onstorage=e=>inner.push(e.newValue);addEventListener('storage',e=>heard.push(e.newValue))")
++        let _ = s.said()
++        // From here on the frame is a document of another site.
++        s.p.host.parked[1].doc.url = "https://b.test/in"
++        s.p.host.deadline = deadline_in(60_000)
++        let within = "https://b.test^https://a.test"
++        let there = news(.Whole, 0, [op("k", "within")])
++        there.origin = within
++        s.tell(news(.Whole, 0, [op("k", "home")]))
++        s.tell(there)
++        assert s.run("localStorage.k+inside('localStorage.k')") == "homewithin"
++        let _ = s.run("sessionStorage.s=1;inside('localStorage.k=2')")
++        assert s.run("String(inside('sessionStorage.length'))") == "0"
++        s.p.host.publish_storage()
++        let said = s.said()
++        assert said.any({ n => n.word is .Ask && n.origin == within })
++        assert said.find({ n => n.word is .Wrote }) is .Some(w) && w.origin == within && w.url == "https://b.test/in"
++        // What is written there by another page of that site is heard in the frame only.
++        there.word = .Changed
++        there.ops = [op("k", "3", .Some("2"))]
++        s.tell(there)
++        s.settle()
++        assert s.run("JSON.stringify([heard,inner,localStorage.k])") == "[[],[\"3\"],\"home\"]"
++        s.close()
++    }
++}
++
++test "shared storage: whose a store is depends on all pages around" {
++    provide { std.sys.Host } {
++        let s = shared(false, "<iframe srcdoc=\"<iframe srcdoc='<p>in'></iframe>\"></iframe>")?
++        assert s.p.host.documents() == 3
++        let inner = if frame_parent(s.p.host, 2) == 0 { 1u32 } else { 2u32 }
++        let outer = 3 - inner
++        assert frame_parent(s.p.host, inner) == outer && storage_key(s.p.host, inner) == HERE
++        // Its own site is on top, and a stranger between.
++        s.p.host.parked[outer].doc.url = "https://b.test/"
++        s.p.host.parked[inner].doc.url = "https://www.a.test/"
++        assert storage_key(s.p.host, inner) == "https://www.a.test^https://a.test"
++        assert storage_key(s.p.host, outer) == "https://b.test^https://a.test" && storage_key(s.p.host, 0) == HERE
++        // All of one site.
++        s.p.host.parked[outer].doc.url = "https://in.a.test/"
++        assert storage_key(s.p.host, inner) == "https://www.a.test"
++        // Where nobody else keeps anything there is nothing to tell apart.
++        s.p.host.tools.storage_shared = false
++        s.p.host.parked[outer].doc.url = "https://b.test/"
++        assert storage_key(s.p.host, inner) == "https://www.a.test"
++        s.close()
++    }
++}
++
 +test "shared storage: who only listens has it asked for, and hears" {
 +    provide { std.sys.Host } {
 +        let set = "document.body.setAttribute('onstorage','hear(event)')"
@@ -428,6 +481,24 @@
 +}
 --- a/engine/web/storage_area.blood
 +++ b/engine/web/storage_area.blood
+@@ -2,7 +2,7 @@
+ 
+ priv const STORAGE_BYTES: u64 = 5 * 1024 * 1024
+ 
+-/// One area per origin and kind. Never persist data in a process-wide cache.
++/// One area per origin and kind, where `origin` is what storage_key() says. Never persist data in a process-wide cache.
+ pub struct Storage { pub area: u32 = 0 }
+ priv struct StorageData {
+     /// Upper bound on the prefix containing front-confirmed insertions.
+@@ -13,7 +13,7 @@
+ priv struct StorageArea { origin: str, session: bool, data: StorageData, file: str = "", dirty: bool = false }
+ 
+ priv fn storage_area(mut rt: js.Runtime, session: bool) -> Handle fails { js.Throw } {
+-    let origin = WindowOrWorkerGlobalScope_origin(rt)
++    let origin = storage_key(rt.host, rt.host.at)
+     if origin == "null" { fail win_error(mut rt, "SecurityError", "Storage unavailable on opaque origin") }
+     let index = rt.host.platform.areas.len().to_u32()
+     for i in 0u32..index {
 @@ -21,11 +21,12 @@
          if area.session == session && area.origin == origin { index = i; break }
      }
@@ -499,9 +570,27 @@
      }
      if !h.o.scripts || h.documents() <= 1 { return }
      let sender = h.at
+@@ -33,7 +33,7 @@
+         // an onstorage attribute even when it has no realm yet.
+         if h.view.scripts.realm == NO_SLOT && h.doc.atoms.find("onstorage").is_none() || h.platform.realm.worker_cls != 0 { continue }
+         if h.platform.realm.changes.len() >= 1024 || h.platform.realm.change_bytes + bytes > 16777216 { continue }
+-        if frame_origin(h,h.at) != h.platform.areas[area].origin { continue }
++        if storage_key(h,h.at) != h.platform.areas[area].origin { continue }
+         let init = StorageEventInit { url: url.clone(), key: key.clone(), old_value: old.clone(), new_value: value.clone() }
+         h.platform.realm.changes.push(StorageChange { area, init: move init, bytes })
+         h.platform.realm.change_bytes += bytes
+@@ -47,7 +47,7 @@
+     let c = rt.host.platform.realm.changes.remove(0) catch { NotFound {} => return }
+     rt.host.platform.realm.change_bytes -= c.bytes
+     if !rt.host.o.scripts || rt.host.platform.realm.worker_cls != 0 { return }
+-    if rt.host.platform.areas[c.area].origin != Window_origin(rt) { return }
++    if rt.host.platform.areas[c.area].origin != storage_key(rt.host, rt.host.at) { return }
+     let session = rt.host.platform.areas[c.area].session
+     let init = c.init.clone()
+     init.storage_area = storage_area(mut rt,session)?
 --- a/engine/web/storage_shared.blood
 +++ b/engine/web/storage_shared.blood
-@@ -0,0 +1,285 @@
+@@ -0,0 +1,304 @@
 +/// `localStorage` that all pages share, kept by somebody outside of them. Scripts read and write a copy that is here,
 +/// as they always did. What they write goes out by itself and what others wrote comes in, both as `net.StorageNews`.
 +/// Off unless `Tools.storage_shared`, and then `Tools.on` has to be too. Added by lood.
@@ -517,6 +606,25 @@
 +priv const STORAGE_TAKEN: u64 = 1_048_576
 +/// After so many writes that nobody has confirmed, those that don't matter any more are dropped.
 +priv const STORAGE_MINE: u64 = 65_536
++
++/// The name of what a document keeps: its origin. In a page of another site an origin has a store for just that site,
++/// as in other browsers, or whoever is in many pages could tell there who somebody is. Between them stands what no
++/// origin has in it.
++priv fn storage_key(h: Host, doc: u32) -> str {
++    let origin = frame_origin(h, doc)
++    let up = frame_view(h, doc).parent
++    if !h.tools.storage_shared || origin == "null" || up == NO_SLOT { return origin }
++    let own = net.cookie_site(origin)
++    let top = ""
++    let apart = false
++    for _i in 0..MAX_FRAME_DEPTH {
++        if up == NO_SLOT { break }
++        top = net.cookie_site(request_client(h, up))
++        if top != own { apart = true }
++        up = frame_view(h, up).parent
++    }
++    if apart { "$origin^$top" } else { origin }
++}
 +
 +/// Say what scripts have written since the last time. It has to come before anything else that leaves the page: who
 +/// gets that can count on it that what was written before is kept.
@@ -634,7 +742,7 @@
 +/// scripts ever looks at one. Nobody waits for it here.
 +priv fn want_storage(mut h: Host) {
 +    if !h.tools.storage_shared || h.platform.realm.worker_cls != 0 { return }
-+    let origin = frame_origin(h, h.at)
++    let origin = storage_key(h, h.at)
 +    let _ = ask_storage(mut h, origin)
 +}
 +
@@ -849,7 +957,7 @@
 +}
 --- a/net/storage_news.blood
 +++ b/net/storage_news.blood
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,143 @@
 +/// What a page and whoever keeps `localStorage` for all pages say to each other. The keeper has the truth; every page
 +/// has a copy, to read from without asking. It goes as bytes, where the messages of a WebSocket go. Added by lood.
 +namespace net
@@ -884,6 +992,7 @@
 +    /// Pages count what they write. From a page: the number of this. From the keeper: everything of that page up to
 +    /// this number is in what it says. Of `Took`: how many bytes.
 +    pub n: u64 = 0
++    /// Whose it is. In a page of another site, also what site that is: see `storage_key` in engine/web.
 +    pub origin: str = ""
 +    /// Which store it is, as its keeper named it. Another name is another store, and what was written for the one
 +    /// before isn't for this one. "" for one with nothing in it yet.

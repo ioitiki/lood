@@ -74,6 +74,18 @@ fn Trust.delivered(mut t: Trust, key: [u8], dest: net.Dest, url: str) -> str {
 /// Whether the page has a document or a frame of just this origin. What a page keeps is for nobody else of its site.
 fn Trust.is_at(t: Trust, origin: str) -> bool { t.origins.contains(origin) || t.framed.contains(origin) }
 
+/// What stands between an origin and the site of the page it is in, in the name of what it keeps there.
+const WITHIN: str = "^"
+
+/// Whether the page has what keeps something under this name: the origin alone where its own site is on top, or the
+/// origin in a page of that site.
+fn Trust.keeps(t: Trust, name: str) -> bool {
+    match try name.find(WITHIN) {
+        .Ok(at) => t.is_at(name[..at]) && t.documents.contains(name[at + WITHIN.len()..])
+        .Err(_) => t.origins.contains(name) || t.framed.contains(name) && t.is_top(name)
+    }
+}
+
 /// Whether the page has a document there.
 fn Trust.is_top(t: Trust, url: str) -> bool {
     let site = net.cookie_site(url)
