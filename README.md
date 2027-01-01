@@ -19,8 +19,8 @@ spaces, a command bar and split view, and it is built around motion: things glid
 </p>
 
 > [!WARNING]
-> lood is young. It opens real pages, but don't sign in to anything that matters: neither the engine nor its TLS has
-> been audited.
+> lood is young. It opens real pages and keeps you signed in, but don't sign in to anything that matters yet: neither
+> the engine nor its TLS has been audited, and every program you run can read what lood keeps.
 
 ## A closer look
 
@@ -69,6 +69,9 @@ And the small things:
 - **Scrolling** keeps moving even while a page is busy with its own scripts.
 - **A page that crashes** takes down its tab and nothing else.
 - **Everything is still there** the next time: tabs, pins and spaces.
+- **Sign in once**, and you are signed in on every tab, the next time too, until the site ends it or you sign out: on
+  the site, or with "Sign out of ..." and "Sign out everywhere" in the command bar. Cookies and `localStorage` are kept
+  in your home folder, closed to other users but not encrypted.
 
 ## Run it
 
@@ -94,8 +97,8 @@ themselves; [nixGL](https://github.com/nix-community/nixGL) is made for that: `n
 ### On a Mac
 
 You need Apple silicon and macOS 15 or later, and a Linux machine as above. The engine takes some 16 GB of memory to
-compile, so the page program is compiled on Linux and linked on the Mac, over SSH. The Mac needs Apple's command line tools
-and Remote Login turned on, and `ssh you@your-mac` has to work without asking for a password.
+compile, so the two programs made from it are compiled on Linux and linked on the Mac, over SSH. The Mac needs Apple's
+command line tools and Remote Login turned on, and `ssh you@your-mac` has to work without asking for a password.
 
 ```sh
 nix develop                              # on the Linux machine, in the same folder as above
@@ -103,7 +106,9 @@ tools/mac/build.sh you@your-mac          # leaves ~/lood/lood.app on the Mac
 ```
 
 The app is signed for that Mac only. To sign it with a Developer ID, and have Apple check it so that it opens on other
-Macs, run `~/lood/sign.sh` in Terminal on the Mac.
+Macs, run `~/lood/sign.sh` in Terminal on the Mac. `LOOD_AT=trial tools/mac/build.sh you@your-mac` puts it all in
+`~/trial` instead, and leaves the app you have alone. Both have the same tabs and sign-ins, and both use the `lood-net`
+of the one you opened first: close that one and wait ten seconds before you open the other.
 
 ## Keys
 
@@ -152,30 +157,38 @@ space to change it. Some pages have a right-click menu of their own; with <kbd>S
   a shop's 21.
 - **No sound, no video, no WebGL.**
 - **No downloads**, and the buttons that open a file, date or color picker do nothing.
-- **Signing in on one tab doesn't sign in the next.** Every tab has its own cookies, gone when it closes.
+- **Some "Sign in with ..." buttons don't work.** They open a small window that has to answer the page that opened it,
+  and in lood it can't yet.
+- **What big web apps keep in IndexedDB** is gone when their tab closes.
 - **No input methods** for Chinese, Japanese and the like.
 - **Some sites take it for a robot** and show a check it can't pass.
 
 ## How it is made
 
 <p align="center">
-  <img src="docs/media/how.svg" width="100%" alt="The window, lood, talks to one lood-page process for each tab over a Unix socket. Clicks, keys and the wheel go to the page; pictures, title and icon come back.">
+  <img src="docs/media/how.svg" width="100%" alt="The window, lood, talks to one lood-page process for each tab over a Unix socket. Clicks, keys and the wheel go to the page; pictures, title and icon come back. All pages send their requests to one lood-net, which has the sign-ins, the cache and the connections for every tab, and talks to the web.">
 </p>
 
-Two programs, with a Unix socket between them for every tab. They are separate because they need two versions of Blood:
-the engine only builds with 0.0.21, and the `ui` package needs 0.0.27.
+Three programs, which talk over Unix sockets: `lood` is the window, each tab has a `lood-page` of its own, and one
+`lood-net` asks the web for all of them and keeps what signs you in. When `lood-net` dies, the window starts another one
+and the pages go on. The window also needs another version of Blood than the other two: the engine only builds with
+0.0.21, and the `ui` package needs 0.0.27.
 
 | Where | What |
 |---|---|
 | [`shell/`](shell) | the window: tabs, spaces, command bar, color and motion |
 | [`engine/page/`](engine/page) | one page, in a process of its own |
+| [`engine/keeper/`](engine/keeper) | `lood-net`: the network and the sign-ins of all pages |
+| [`engine/link/`](engine/link) | what the pages and `lood-net` say to each other |
 | [`engine/patches/`](engine/patches), [`shell/patches/`](shell/patches) | what lood changes in the engine and in `ui` |
-| [`docs/protocol.md`](docs/protocol.md) | what the two programs say to each other |
+| [`docs/protocol.md`](docs/protocol.md) | what the window says to the other two, and they to it |
 | [`tools/`](tools) | building, installing, and trying a page without a window |
 
 ### Working on it
 
-`tools/build.sh window` builds only the window, which takes seconds. `--dev` skips optimization.
+`tools/build.sh window` builds only the window, which takes seconds, and `tools/build.sh net` only `lood-net`, which takes
+about a minute. `--dev` skips optimization. `lood-net` stays for ten seconds after the last window has closed, so wait
+that long before you try a new one.
 
 The engine isn't in this repository. `tools/vendor.sh` fetches it at a pinned commit into `engine/vendor/` and applies the
 patches, and `tools/build.sh` does that by itself the first time. Change what you like in `engine/vendor/`, then run
@@ -184,12 +197,18 @@ After a pull that moves the engine or `ui` to another version, the tools ask you
 both folders anew, so save what you changed in there before you pull.
 
 `tools/engine-tests.sh` runs the engine's tests on what is in `engine/vendor/`: the quick packages in about
-three minutes, or the ones you name. What fails because of our patches is listed in `engine/tests.known`.
+three minutes, or the ones you name. `keeper` and `link` among them are `lood-net`'s own. What fails because of our
+patches is listed in `engine/tests.known`.
 
 `node tools/page-checks.mjs` opens the pages in `tools/checks/` in the page program you built and sees that forms, history,
 styles, images, timers and the rest still do what they should, in about three minutes. With `--against PATH` it also
-compares the pictures with those of another build. Some checks count pictures a second; on a machine that is busy with
-other things, name one that fails and run it again by itself.
+compares the pictures with those of another build, and with `--net out/lood-net` the pages go to the web through that.
+Some checks count pictures a second; on a machine that is busy with other things, name one that fails and run it again by
+itself.
+
+`node tools/net-checks.mjs` tries `lood-net` with real pages, and with made-up ones that ask for too much: that sign-ins
+last, also when it is killed, that signing out forgets them, and that no page takes from the others what is there for
+all. It needs the page program too, and takes about 15 seconds.
 
 <details>
 <summary><b>Variables and files</b></summary>
@@ -198,15 +217,21 @@ other things, name one that fails and run it again by itself.
 | Variable | What it sets |
 |---|---|
 | `LOOD_PAGE` | the page program, if it isn't beside `lood` |
+| `LOOD_NET` | the same for `lood-net` |
 | `LOOD_ASSETS` | the font folder |
-| `LOOD_SESSION` | the file tabs and history are kept in; empty keeps neither, but pages still go into the cache |
+| `LOOD_SESSION` | the file tabs and history are kept in, with the sign-ins beside it; empty keeps none of them, but pages still go into the cache |
 | `LOOD_FONTS` | extra font folders for pages, separated by `:` |
 
 Tabs, pins, spaces and the last 500 pages you opened are in `~/.local/state/lood/session.json`, on a Mac in
 `~/Library/Application Support/lood/`, with the icons of the sites beside it. A file that can't be read is put aside as
-`session.json.bad`. What pages load is cached in `~/.cache/lood/`; you can delete that folder at any time.
+`session.json.bad`.
 
-A second window opened beside the first starts like the very first one did, and doesn't keep its tabs.
+What signs you in is in the folder `profiles/main/` beside that file: cookies, what sites keep in `localStorage`, and
+which sites want `https`. Other users can't open it, but every program you run can. What pages load is cached in
+`~/.cache/lood/http/`; you can delete that folder at any time.
+
+A second window opened beside the first starts like the very first one did, and doesn't keep its tabs. You are signed in
+there too.
 
 </details>
 
