@@ -10,6 +10,8 @@ pub struct Nav {
     start_ns: u64
     /// Asked for by the window, so its address shows before the page does.
     typed: bool = false
+    /// Asked for by a page in another tab.
+    handed: bool = false
     how: web.Arrival = .Auto
     /// With `.Traverse`: the place in the history it is for.
     step: u64 = 0
@@ -28,8 +30,8 @@ fn openable(url: str) -> bool {
         url.starts_with("data:") || url.starts_with("blob:")
 }
 
-/// The window asks for an address.
-fn go(mut t: Tab, mut p: web.Page, url: str) {
+/// The window asks for an address. With a `site` it is for a document of that origin, in another tab.
+fn go(mut t: Tab, mut p: web.Page, url: str, from: str = "", site: str = "", policy: str = "") {
     // The window shows the new address already. Whatever comes of it, tell it how things are.
     let loading = t.told.loading || t.first
     t.told = Note {}
@@ -48,7 +50,32 @@ fn go(mut t: Tab, mut p: web.Page, url: str) {
         if to_fragment(mut p, url) { return }
     }
     p.host.view.arrival = if here == url { .Reload } else { .Auto }
-    start(mut t, mut p, net.Request { url: base.own(url), dest: .Document, mode: .Navigate, stream: true }, true)
+    let req = net.Request { url: base.own(url), dest: .Document, mode: .Navigate, stream: true }
+    if site == "" { start(mut t, mut p, move req, true); return }
+    // Whoever asks is known by the origin, and what the server hears of the address is another matter.
+    req.referrer = client_of(site)
+    req.referer_source = base.own(from)
+    req.referer_policy = base.own(policy)
+    start(mut t, mut p, move req, true)
+    if t.nav is .Some(n) { let nav = n.clone(); nav.handed = true; t.nav = .Some(move nav) } else { t.handed = t.loader.clone() }
+}
+
+/// An address that stands for a whole origin. One that is like no other has to have one too: without any, the request
+/// would be one that a person typed.
+fn client_of(site: str) -> str {
+    match site_of_client(site) { "null" => "about:blank", s => if s == "file://" { "file:///" } else { s } }
+}
+
+/// The origin of a document by its address. The disk is an origin too: a page on it may link to others there.
+fn site_of_client(url: str) -> str {
+    let u = std.url.parse(url) ?? return "null"
+    if u.scheme == "file" { "file://" } else if u.scheme is "http" | "https" { u.origin() } else { "null" }
+}
+
+/// The origin of document `doc`, whose address is `url`.
+fn site_in(p: web.Page, doc: u32, url: str) -> str {
+    let own = p.host.storage_origin(doc)
+    if own == "null" && !p.host.is_boxed(doc) && url.starts_with("file:") { "file://" } else { own }
 }
 
 /// While a page loads the window sends its address to load it again. For what is on its way, or for the answer to a form,
@@ -82,7 +109,8 @@ fn reload(mut t: Tab, mut p: web.Page) {
     let id = p.host.form_at(w, p.host.history_at(w))
     let form = t.forms.lookup(id)
     if id != 0 && !may_resend(mut t, form.is_some()) { return }
-    let req = form ?? net.Request { url: p.host.doc.url.clone(), dest: .Document, mode: .Navigate, stream: true, referrer: p.host.view.referrer.clone(), cache: .NoCache }
+    let from = if t.handed == t.loader { "" } else { p.host.view.referrer.clone() }
+    let req = form ?? net.Request { url: p.host.doc.url.clone(), dest: .Document, mode: .Navigate, stream: true, referrer: move from, cache: .NoCache }
     p.host.view.arrival = .Reload
     start(mut t, mut p, move req, true)
 }
@@ -93,7 +121,9 @@ fn again(mut t: Tab, mut p: web.Page, n: Nav) {
     p.host.enter(p.top)
     p.host.view.arrival = n.how
     if n.how is .Traverse { p.host.bind_step(p.host.window_of(p.top), n.step) }
-    start(mut t, mut p, n.req.clone(), true)
+    let req = n.req.clone()
+    if n.handed { req.referrer = ""; req.referer_source = "about:client"; req.referer_policy = "" }
+    start(mut t, mut p, move req, true)
 }
 
 /// Sending a form a second time may buy something twice. Whoever asks for it again soon after means it.
@@ -228,7 +258,7 @@ fn start(mut t: Tab, mut p: web.Page, move req: net.Request, typed: bool) {
         replace(mut t, mut p, url, fresh, how)
         // There is no answer to take them from: the page knows of where we come from what a server would hear, and what
         // is asked for from it keeps to the same.
-        p.host.view.referrer = web.document_referrer_policy(req.referrer, url, req.referer_policy)
+        p.host.view.referrer = web.document_referrer_policy(if req.referer_source == "about:client" { req.referrer } else { req.referer_source }, url, req.referer_policy)
         p.host.view.referer_policy = req.referer_policy.clone()
         let _ = p.host.set_content("", url)
         t.fresh = true
@@ -377,7 +407,7 @@ fn arrived(mut t: Tab, mut p: web.Page, head: net.Head) {
         carry(mut req, nav.req, head.status)
         carry_referrer(mut req, nav.req, head)
         let id = p.host.start_control_navigation(req.clone())
-        t.nav = .Some(Nav { raw: id.raw, req: move req, hops: nav.hops + 1, start_ns: nav.start_ns, typed: nav.typed, how: nav.how, step: nav.step })
+        t.nav = .Some(Nav { raw: id.raw, req: move req, hops: nav.hops + 1, start_ns: nav.start_ns, typed: nav.typed, handed: nav.handed, how: nav.how, step: nav.step })
         return
     }
     if head.status == 204 || head.status == 205 {
@@ -404,6 +434,7 @@ fn arrived(mut t: Tab, mut p: web.Page, head: net.Head) {
     let alone = !nav.typed && !p.host.in_use(w)
     if alone && nav.how is .Auto | .Push { p.host.pass_by(w) }
     replace(mut t, mut p, nav.req.url, loader, nav.how)
+    if nav.handed { t.handed = t.loader.clone() }
     keep_form(mut t, mut p, nav.req, alone)
     t.parkable = head.status == 200
     t.begun = nav.start_ns
@@ -573,7 +604,6 @@ fn frame_arrived(mut t: Tab, mut p: web.Page, doc: u32, id: net.ReqId, head: net
     p.host.enter(p.top)
 }
 
-/// Windows the page opened go to the window as addresses, for tabs of their own.
 /// A script may open windows without end. The window hears of four in a second.
 fn Tab.may_open(mut t: Tab) -> bool {
     let now = std.perf.now_ns()
@@ -582,20 +612,54 @@ fn Tab.may_open(mut t: Tab) -> bool {
     t.opened <= 4
 }
 
+/// Ask the window for a tab with `url`, for a document of the origin `site`.
+fn ask_for_tab(mut t: Tab, fd: std.os.Fd, url: str, from: str, site: str, policy: str) needs { std.os.Libc } {
+    if !openable(url) || url.len() > MOST_ADDRESS || !t.may_open() { return }
+    send_note(fd, Note { op: "open", url: base.own(url), from: told_by(site, from), site: base.own(site), policy: base.own(policy), on: t.aside })
+}
+
+/// Who is like no other doesn't tell its address either.
+fn told_by(site: str, from: str) -> str { if site == "null" { "" } else { base.own(from) } }
+
+/// The address of whoever opened the blank page at `doc`, which has none of its own to tell.
+fn opener_of(mut p: web.Page, doc: u32) -> str {
+    p.host.enter(doc)
+    let by = p.host.view.creator
+    if by != web.NO_SLOT { p.host.enter(by) }
+    let url = if by == web.NO_SLOT || p.host.view.retired { "" } else { p.host.doc.url.clone() }
+    p.host.enter(p.top)
+    url
+}
+
+/// Windows the page opened go to the window as addresses, for tabs of their own.
 fn new_windows(mut t: Tab, mut p: web.Page, fd: std.os.Fd) needs { std.os.Libc } {
-    for u in std.mem.take(mut p.host.tools.popups) {
-        if openable(u.url) && u.url.len() <= MOST_ADDRESS && t.may_open() { send_note(fd, Note { op: "open", url: u.url.clone(), on: t.aside }) }
-    }
+    for u in std.mem.take(mut p.host.tools.popups) { ask_for_tab(mut t, fd, u.url, u.referrer, site_of_client(u.client), u.policy) }
     let i: u64 = 0
     while i < p.host.tops.len() {
         let context = p.host.tops[i].context
         if context == 0 || p.host.tops[i].closed { i += 1; continue }
         let doc = if p.host.tops[i].doc == web.NO_SLOT { context } else { p.host.tops[i].doc }
         let url = ""
+        let from = ""
+        let site = ""
+        let policy = ""
         let form: Option<net.Request> = .None
-        if p.take_navigation(doc) is .Some(req) { url = req.url.clone(); if req.method != "GET" { form = .Some(req.clone()) } }
-        else if p.take_refresh(doc) is .Some(r) { url = r.1.clone() }
-        else if p.host.tops[i].submission is .Some(req) { url = req.url.clone(); if req.method != "GET" { form = .Some(req.clone()) } }
+        // A form says itself whom it is from. Otherwise the blank page there still has the origin of whoever opened it.
+        let sent = std.mem.take(mut p.host.tops[i].submission)
+        if sent is .Some(req) { site = site_of_client(req.referrer) } else { sent = p.take_navigation(doc) }
+        if sent is .Some(req) {
+            url = req.url.clone()
+            policy = req.referer_policy.clone()
+            from = if req.referrer.starts_with("about:") { web.document_referrer_policy(opener_of(mut p, doc), url, policy) } else { net.inspector_referer(req) }
+            if site == "" { site = site_in(p, doc, req.referrer) }
+            if req.method != "GET" { form = .Some(req.clone()) }
+        }
+        else if p.take_refresh(doc) is .Some(r) {
+            url = r.1.clone()
+            policy = r.2.policy.clone()
+            from = web.document_referrer_policy(if r.2.url.starts_with("about:") { opener_of(mut p, doc) } else { r.2.url }, url, policy)
+            site = site_in(p, if r.2.doc == web.NO_SLOT { doc } else { r.2.doc }, r.2.url)
+        }
         if url == "" {
             // It may be told where to go by the script that opened it, in a moment.
             if t.windows.lookup(context) is .Some(since) {
@@ -611,7 +675,7 @@ fn new_windows(mut t: Tab, mut p: web.Page, fd: std.os.Fd) needs { std.os.Libc }
             i += 1
             continue
         }
-        if openable(url) && url.len() <= MOST_ADDRESS && !url.starts_with("about:") && t.may_open() { send_note(fd, Note { op: "open", url, on: t.aside }) }
+        if !url.starts_with("about:") { ask_for_tab(mut t, fd, url, from, site, policy) }
         i += 1
     }
     if p.host.tools.closing.is_some() {

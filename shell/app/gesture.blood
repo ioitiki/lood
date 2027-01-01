@@ -51,7 +51,7 @@ fn stroke_input(mut s: St, i: u64, e: ui.InputEvent, mut cmds: ui.Cmds<Msg>) -> 
             if said == "" {
                 // It was a click, where the button went down.
                 let from = s.stroke.line[0]
-                if !asks { s.right_click(Menu { x: at.x, y: at.y, tab: id, link: s.tabs[i].link.clone(), page: true }, (from.x - e.rect.x) / zoom, (from.y - e.rect.y) / zoom, mods) }
+                if !asks { s.right_click(Menu { x: at.x, y: at.y, tab: id, link: s.tabs[i].link.clone(), link_from: s.tabs[i].link_from.clone(), page: true }, (from.x - e.rect.x) / zoom, (from.y - e.rect.y) / zoom, mods) }
                 return true
             }
             if s.stroke.does { cmds.send(s.act_msg(s.stroke.act)) }

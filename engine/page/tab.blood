@@ -19,6 +19,8 @@ pub struct Tab {
     /// Of the page shown, for finding it again in the history.
     loader: str = ""
     loaders: u64 = 0
+    /// The one that a page in another tab asked for. Loading it again is what someone here wants.
+    handed: str = ""
     parkable: bool = false
     begun: u64 = 0
     committed: u64 = 0
@@ -381,7 +383,7 @@ fn obey(mut t: Tab, mut p: web.Page, fd: std.os.Fd, c: Cmd) -> bool needs { std.
     if c.op is "wheel" | "key" | "down" | "scroll" { t.find_until = 0 }
     match c.op {
         "quit" => return false
-        "go" => go(mut t, mut p, c.url)
+        "go" => go(mut t, mut p, c.url, c.from, c.site, c.policy)
         "reload" => reload(mut t, mut p)
         "stop" => stop(mut t, mut p)
         "close" => {

@@ -1517,3 +1517,108 @@ test "the dark never shows through a page whose picture comes on the way" {
         assert last > 0.9
     }
 }
+
+priv fn in_question(name: str) -> ui.Id { sure_key().child("ways").child(name).child("hit") }
+
+/// Typed into the command bar, as a person does: a message of a test's own wouldn't move the keyboard.
+priv fn Desk.wish_out(mut d: Desk, mut s: St) {
+    d.key(mut s, .Char { ch: 't' }, ctrl())
+    d.send_in(mut s, .Commit { text: "everywhere" })
+    // The first line is a search for it.
+    d.key(mut s, .Down)
+    d.tick(mut s, 300)
+    s.orders.clear()
+    d.key(mut s, .Enter)
+    d.tick(mut s, 16)
+    s.settle()
+}
+
+/// The window asks whether to sign out everywhere, and that has come to rest. Two pages are behind it.
+priv fn in_doubt(w: f32, h: f32) -> (St, Desk) {
+    let s = first_state()
+    for i in 0..2u64 { s.open_url("https://row$i.com/", false) }
+    let d = desk(mut s, w, h)
+    d.wish_out(mut s)
+    d.tick(mut s, 1000)
+    s.settle()
+    (s, d)
+}
+
+priv fn signs_out(s: St) -> bool { s.orders.find_index({ o => o is .Forget { site } && site == "" }) is .Some(_) }
+
+test "the question whether to sign out everywhere stands in the middle of the window, whole" {
+    for (w, h) in [(1360.0f32, 860.0f32), (640.0, 420.0)] {
+        let (s, d) = in_doubt(w, h)
+        let r = d.scene.rect_of(sure_key()) ?? ui.Rect.zero()
+        assert r.w > 300.0 && (r.x + r.w * 0.5 - w * 0.5).abs() < 0.6
+        assert r.y > PAD && r.bottom() < h - PAD
+        let (no, yes) = (d.scene.rect_of(in_question("no")) ?? ui.Rect.zero(), d.scene.rect_of(in_question("yes")) ?? ui.Rect.zero())
+        assert no.w > 40.0 && yes.w > 40.0 && no.right() < yes.x && yes.right() < r.right() && yes.bottom() < r.bottom()
+        assert s.sure.open
+    }
+}
+
+test "a click signs out everywhere, or doesn't" {
+    for name in ["yes", "no", "beside", "words"] {
+        let (s, d) = in_doubt(1360.0, 860.0)
+        let r = d.scene.rect_of(sure_key()) ?? ui.Rect.zero()
+        if name == "beside" { d.click(mut s, r.x - 40.0, r.y + 20.0) }
+        else if name == "words" { d.click(mut s, r.x + 60.0, r.y + 30.0) }
+        else { d.click_in(mut s, d.scene.rect_of(in_question(name)) ?? ui.Rect.zero()) }
+        assert "$name ${signs_out(s)} ${s.sure.open}" == "$name ${name == "yes"} ${name == "words"}"
+    }
+}
+
+test "the question has the keyboard, and gives it back" {
+    for (key, out) in [(ui.KeyIn.Enter, false), (ui.KeyIn.Escape, false), (ui.KeyIn.Tab, true)] {
+        let (s, d) = in_doubt(1360.0, 860.0)
+        d.send_in(mut s, .Commit { text: "x" })
+        assert keys_told(s) == 0
+        // A click on the words of it leaves the keyboard where it is.
+        let r = d.scene.rect_of(sure_key()) ?? ui.Rect.zero()
+        d.click(mut s, r.x + 60.0, r.y + 30.0)
+        d.key(mut s, key)
+        if out { assert s.sure.open; d.key(mut s, .Enter) }
+        assert !s.sure.open && signs_out(s) == out
+        // The pages come back once that is done.
+        if out { s.signed_out("", .Done); s.settle() }
+        d.send_in(mut s, .Commit { text: "x" })
+        assert keys_told(s) == 1
+    }
+}
+
+test "the command bar leads to the question, and its Enter doesn't answer it" {
+    let s = first_state()
+    s.open_url("https://row0.com/", false)
+    let d = desk(mut s, 1360.0, 860.0)
+    d.wish_out(mut s)
+    assert s.sure.open && !s.bar.open
+    d.key(mut s, .Tab)
+    d.key(mut s, .Enter)
+    assert s.sure.open && !signs_out(s)
+    d.tick(mut s, 500)
+    s.settle()
+    d.key(mut s, .Enter)
+    assert !s.sure.open && signs_out(s)
+}
+
+test "the question fades once it has its answer, and leaves nothing behind" {
+    let (s, d) = in_doubt(1360.0, 860.0)
+    d.key(mut s, .Escape)
+    d.tick(mut s, 16)
+    assert d.scene.rect_of(sure_key()) is .Some(_)
+    for _i in 0..90u64 { d.tick(mut s, 16) }
+    assert d.scene.rect_of(sure_key()) is .None
+}
+
+test "a sign-out from the start page has the keyboard too" {
+    let s = first_state()
+    let d = desk(mut s, 1360.0, 860.0)
+    assert s.focused() == 0
+    d.wish_out(mut s)
+    d.tick(mut s, 1000)
+    s.settle()
+    d.key(mut s, .Tab)
+    d.key(mut s, .Enter)
+    assert !s.sure.open && signs_out(s)
+}

@@ -452,6 +452,17 @@
  /// Load `url` and return once its response has started. Follow it with `wait`.
  pub fn Page.goto(mut p: Page, url: str) -> Loaded fails { LoadError } { p.goto_timed(url, 30_000)? }
  
+--- a/engine/web/page_navigation.blood
++++ b/engine/web/page_navigation.blood
+@@ -6,7 +6,7 @@
+ /// navigate listener runs before the request. Never read the target's URL
+ /// as the source of a policy supplied by another window.
+ pub struct NavigationSource {
+-    doc: u32 = NO_SLOT
++    pub doc: u32 = NO_SLOT
+     pub url: str = ""
+     pub policy: str = ""
+ }
 --- a/engine/web/page_render.blood
 +++ b/engine/web/page_render.blood
 @@ -108,6 +108,9 @@

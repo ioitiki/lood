@@ -48,11 +48,11 @@ fn search_url(query: str) -> str {
 
 priv struct ActWord { act: Act, words: str }
 
-priv const ACTS: [(Act, str); 10] = [
+priv const ACTS: [(Act, str); 12] = [
     (.Split, "Split view"), (.Theme, "Switch between light and dark"), (.Space, "New space")
     (.CopyUrl, "Copy page address"), (.Pin, "Pin or unpin this tab"), (.Reload, "Reload page")
     (.CloseTab, "Close tab"), (.Reopen, "Reopen closed tab"), (.Sidebar, "Show or hide the sidebar")
-    (.Tabs, "Show all tabs")
+    (.Tabs, "Show all tabs"), (.SignOut, "Sign out of"), (.SignOutAll, "Sign out everywhere")
 ]
 
 fn act_words(a: Act) -> str {
@@ -60,10 +60,14 @@ fn act_words(a: Act) -> str {
     ""
 }
 
+/// As the bar offers it: with the name of what it is about, where that is not the tab.
+fn St.act_name(s: St, a: Act) -> str { if a == .SignOut { "${act_words(a)} ${s.site_here()}" } else { act_words(a) } }
+
 fn St.act_msg(s: St, a: Act) -> Msg {
     match a {
         .Split => .Split { id: 0 }, .Theme => .Theme, .Space => .NewSpace, .CopyUrl => .CopyUrl, .Pin => .PinThis, .Reload => .Reload
         .CloseTab => .CloseThis, .Reopen => .Reopen, .Sidebar => if s.peek { .Stay } else { .Side }, .Tabs => .Grid
+        .SignOut => .SignOut { site: s.site_here() }, .SignOutAll => .SignOutAll
     }
 }
 
@@ -116,7 +120,8 @@ fn bar_hits(s: St) -> Vec<Hit> {
     }
     for x in ACTS {
         if hits.len() >= most { break }
-        if fresh || words.len() > 0 && words[0].len() > 1 && matches(x.1, words) { hits.push(.Act { act: x.0 }) }
+        if x.0 == .SignOut && s.site_here() == "" { continue }
+        if fresh || words.len() > 0 && words[0].len() > 1 && matches(s.act_name(x.0), words) { hits.push(.Act { act: x.0 }) }
     }
     hits
 }
@@ -145,14 +150,17 @@ fn bar_go(mut s: St, mut cmds: ui.Cmds<Msg>) {
     let pick = s.bar.pick
     s.bar.open = false
     if pick >= hits.len() { return }
+    let then: Option<Msg> = .None
     match hits[pick] {
         .Go { url } | .Past { url, .. } => bar_visit(mut s, url, edit)
         .Ask { query } => bar_visit(mut s, search_url(query), edit)
         .Open { id } => s.show(id)
-        .Act { act } => cmds.send(s.act_msg(act))
+        .Act { act } => then = .Some(s.act_msg(act))
     }
     s.bar.hits = hits
     to_page(s, mut cmds)
+    // After that, or the page would take the keyboard from what the command opens.
+    if move then is .Some(m) { cmds.send(move m) }
 }
 
 /// `edit` is the tab the address is for, however the window has changed since; 0 for a new one.

@@ -6,6 +6,15 @@ pub struct Tab {
     id: u64
     space: u64
     url: str
+    /// The page that asked for it, until its own page is under way.
+    whence: Whence = Whence {}
+    /// What the address belongs to, as `example.com`, once the page has said.
+    site: str = ""
+    /// The sites its process has shown, and those that were signed out of since, which it still has things of.
+    been: Vec<str> = []
+    stale: Vec<str> = []
+    /// Its process has been ended to sign out, and the next one waits until that is done.
+    held: bool = false
     title: str = ""
     pinned: bool = false
     /// A process stands behind it. Pinned and restored tabs start one when first looked at.
@@ -48,6 +57,7 @@ pub struct Tab {
     caret_ink: u32 = NO_TINT
     caret_at: u64 = 0
     link: str = ""
+    link_from: Whence = Whence {}
     cursor: ui.PointerCursor = .Default
     /// The address its title is of.
     named: str = ""
@@ -116,7 +126,7 @@ pub enum Hit {
 }
 
 @derive(Copy, Eq)
-pub enum Act { Split, Theme, Space, CopyUrl, Pin, Reload, CloseTab, Reopen, Sidebar, Tabs }
+pub enum Act { Split, Theme, Space, CopyUrl, Pin, Reload, CloseTab, Reopen, Sidebar, Tabs, SignOut, SignOutAll }
 
 pub struct Bar {
     open: bool = false
@@ -141,7 +151,7 @@ pub enum Roll { Wheel, Finger, Show }
 pub struct Tide { tab: u64 = 0, level: f32 = 0.0, on: bool = false }
 
 /// A menu at a point: for a tab of the sidebar, for a page and the link under the pointer, or for a space.
-pub struct Menu { x: f32, y: f32, tab: u64, link: str = "", page: bool = false, space: u64 = 0 }
+pub struct Menu { x: f32, y: f32, tab: u64, link: str = "", link_from: Whence = Whence {}, page: bool = false, space: u64 = 0 }
 
 @derive(Copy, Eq)
 pub enum Clip { Cut, Copy, Paste }
@@ -180,6 +190,12 @@ pub struct St {
     /// The line drawn with the right button, or the last one while it fades.
     stroke: Stroke = Stroke {}
     naming: Option<Naming> = .None
+    /// The window's own question: whether to sign out everywhere.
+    sure: Ask = Ask {}
+    /// The sites that are being signed out of, an empty one for all.
+    outs: Vec<str> = []
+    /// It was said that sign-ins can't be kept.
+    unkept: bool = false
     /// The menu of a field in a page, or the last one while it fades.
     choice: Choice = Choice {}
     /// What a form has to say, and what the thing under the pointer is called, once that rests at a point of the window.
@@ -315,7 +331,10 @@ pub enum Msg {
     FindStep { by: i64 }
     /// A click beside the text: the keyboard goes there.
     FindFocus { id: u64 }
-    OpenLink { url: str }
+    OpenLink { url: str, whence: Whence = Whence {} }
+    SignOut { site: str }
+    SignOutAll
+    SureShut
     CopyText { text: str, said: str }
     ToastOver { n: u64 }
     /// Opens all tabs, or goes back.
@@ -328,7 +347,7 @@ pub enum Msg {
     GridRoll { dy: f32, how: Roll }
     Page { id: u64, ev: ui.InputEvent }
     Choice { ev: ui.InputEvent }
-    /// A click on one of the answers to a page, and Enter or Escape for one.
+    /// A click on one of the answers to a page, and Enter or Escape for one. With the `id` 0 to the window itself.
     Answer { id: u64, how: Reply }
     AskKey { id: u64, yes: bool }
     AskStep { id: u64, by: i64 }
@@ -411,6 +430,14 @@ fn St.tell(mut s: St, id: u64, move cmd: Cmd) {
         if s.choosing(id) { s.shut_choice() }
         if s.find(id) is .Some(i) { s.tabs[i].ask.open = false }
     }
+    if s.find(id) is .Some(i) && s.tabs[i].held {
+        // Nobody is there to hear it. The next one starts where this one was to go.
+        if cmd.op == "go" {
+            if host_of(cmd.url) != host_of(s.tabs[i].url) { s.leave_site(i) }
+            s.tabs[i].url = cmd.url.clone()
+        }
+        return
+    }
     s.orders.push(.Say { tab: id, cmd })
 }
 
@@ -426,12 +453,12 @@ fn St.add_tab(mut s: St, url: str, title: str, space: u64, pinned: bool) -> u64 
 /// Start the page of a tab that has none yet.
 fn St.wake(mut s: St, id: u64) {
     let .Some(i) = s.find(id) else { return }
-    if s.tabs[i].live { return }
+    if s.tabs[i].live || s.tabs[i].held { return }
     let size = s.page_size(id)
     let zoom = s.tabs[i].zoom
     let t = Tab { live: true, loading: true, error: "", said_w: size.w / zoom, said_h: size.h / zoom,
-        said_scale: s.win.scale * zoom, said_seen: true, began: false, caret: .None, link: "", cursor: .Default, ask: Ask {}, find: Find {}, takes: false, chosen: 0, used: false, leaving: 0, kept_at: 0, ..s.tabs[i].clone() }
-    s.orders.push(.Open { tab: id, url: t.url.clone(), w: t.said_w, h: t.said_h, scale: t.said_scale, dark: s.dark })
+        said_scale: s.win.scale * zoom, said_seen: true, began: false, been: [], stale: [], caret: .None, whence: Whence {}, link: "", cursor: .Default, ask: Ask {}, find: Find {}, takes: false, chosen: 0, used: false, leaving: 0, kept_at: 0, ..s.tabs[i].clone() }
+    s.orders.push(.Open { tab: id, url: t.url.clone(), whence: s.tabs[i].whence.clone(), w: t.said_w, h: t.said_h, scale: t.said_scale, dark: s.dark })
     s.tabs[i] = t
 }
 
@@ -444,6 +471,7 @@ fn St.leave_site(mut s: St, i: u64) {
     s.tabs[i].tint_said = NO_TINT
     s.tabs[i].tint_run = 0
     s.tabs[i].seek = true
+    s.tabs[i].site = ""
 }
 
 /// The window follows a page that changes its colour now and then. One that never rests would keep the whole window
@@ -522,8 +550,9 @@ fn St.walk_of(s: St, space: u64) -> Vec<u64> {
     v
 }
 
-fn St.open_url(mut s: St, url: str, beside: bool) {
+fn St.open_url(mut s: St, url: str, beside: bool, whence: Whence = Whence {}) {
     let id = s.add_tab(url, "", s.here(), false)
+    s.tabs[s.tabs.len() - 1].whence = whence.clone()
     // It takes the place that has the keyboard, as a tab picked from the list does.
     if beside { s.spaces[s.space].beside = id; s.on_beside = true }
     s.show(id)
@@ -650,8 +679,10 @@ fn St.anchor(mut s: St) {
 /// Tell the pages on show how large they are, and the others that nobody looks. A size that keeps
 /// changing goes out every other frame at most, or a page would spend its time on layouts nobody sees.
 fn St.settle(mut s: St) {
+    s.start_held()
     s.follow()
     s.see_asks()
+    if s.sure.open && !s.sure.seen { s.sure.seen = true; s.sure.due = s.now + HASTE_NS }
     s.keep_finds()
     if s.choice.open && !s.on_show(s.choice.tab) { s.shut_choice() }
     if s.said.open && !s.on_show(s.said.tab) { s.said.open = false }

@@ -6,6 +6,10 @@ namespace lood
 pub struct Cmd {
     pub op: str = ""
     pub url: str = ""
+    /// Of `go`, when another page asked for it: a `Whence`.
+    pub from: str = ""
+    pub site: str = ""
+    pub policy: str = ""
     pub text: str = ""
     pub key: str = ""
     pub code: str = ""
@@ -33,6 +37,11 @@ pub struct Cmd {
 pub struct Note {
     pub op: str = ""
     pub url: str = ""
+    /// Of a page that a document asks for, or of a link: a `Whence`. Of the state of a page `site` is what its address
+    /// belongs to, as `example.com`.
+    pub from: str = ""
+    pub site: str = ""
+    pub policy: str = ""
     pub title: str = ""
     pub text: str = ""
     pub kind: str = ""
@@ -69,20 +78,41 @@ const MOD_CTRL: u32 = 2
 const MOD_ALT: u32 = 4
 const MOD_SUPER: u32 = 8
 
-/// Something for the thread that talks to the pages.
-pub enum Order {
-    Open { tab: u64, url: str, w: f32, h: f32, scale: f32, dark: bool }
-    Say { tab: u64, cmd: Cmd }
-    Close { tab: u64 }
+/// The document that asked for a page: what the page may hear of its address, its origin, and its rule for what the page
+/// hears after a redirect. Without a `site` a person did, and for those a server makes exceptions.
+@derive(Eq)
+pub struct Whence { pub from: str = "", pub site: str = "", pub policy: str = "" }
+
+/// The `Whence` of something a page said. One that doesn't say where it is must not pass for a person.
+fn whence_of(n: Note) -> Whence {
+    let long = n.site.len() > MOST_URL || n.policy.len() > 64
+    if n.site == "" || long { return Whence { site: "null" } }
+    Whence { from: if n.from.len() > MOST_URL { "" } else { n.from.clone() }, site: n.site.clone(), policy: n.policy.clone() }
 }
 
-/// Something from a page.
+/// Something for the thread that talks to the pages.
+pub enum Order {
+    Open { tab: u64, url: str, whence: Whence, w: f32, h: f32, scale: f32, dark: bool }
+    Say { tab: u64, cmd: Cmd }
+    Close { tab: u64 }
+    /// Forget the sign-ins of `site` and what it has stored; of all when it is empty.
+    Forget { site: str }
+}
+
+/// What became of that. `Nothing`: nobody keeps anything.
+@derive(Copy, Eq)
+pub enum Forgotten { Done, Failed, Nothing }
+
+/// Something from a page, or from the thread itself.
 pub enum Mail {
     Said { tab: u64, note: Note }
     /// `kind` is one of `KIND_PICTURE`, `KIND_ICON` and `KIND_THUMB`; `body` is the frame's.
     Pixels { tab: u64, kind: u8, body: Vec<u8> }
     /// The page's process ended without being asked to.
     Gone { tab: u64, why: str }
+    Forgot { site: str, how: Forgotten }
+    /// Sign-ins can't be kept any more.
+    Unkept
 }
 
 /// A picture is some 10 MB. A Mac gives a socket 8 kB unless it is asked for more, and then the two programs have to

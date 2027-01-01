@@ -79,12 +79,12 @@ priv fn face_of(s: St, h: Hit) -> Face {
             .None => Face { ico: .Tabs, title: "", sub: "" }
         }
         .Past { url, title } => Face { ico: .Clock, title: if title != "" { title.clone() } else { url.clone() }, sub: host_of(url) }
-        .Act { act } => Face { ico: act_ico(act), title: act_words(act), sub: chord(act_keys(act)) }
+        .Act { act } => Face { ico: act_ico(act), title: s.act_name(act), sub: chord(act_keys(act)) }
     }
 }
 
 priv fn act_ico(a: Act) -> Ico {
-    match a { .Split => .Split, .Theme => .Moon, .Space => .Drop, .CopyUrl => .Copy, .Pin => .Pin, .Reload => .Reload, .CloseTab => .Close, .Reopen => .Back, .Sidebar => .Side, .Tabs => .Tabs }
+    match a { .Split => .Split, .Theme => .Moon, .Space => .Drop, .CopyUrl => .Copy, .Pin => .Pin, .Reload => .Reload, .CloseTab => .Close, .Reopen => .Back, .Sidebar => .Side, .Tabs => .Tabs, .SignOut | .SignOutAll => .Out }
 }
 
 priv fn act_keys(a: Act) -> str {
@@ -133,7 +133,7 @@ priv fn items(s: St, m: Menu) -> Vec<Item> {
         } else if t.chosen > 0 { v.push(Item { ico: .Copy, text: "Copy", msg: .Clip { id, how: .Copy }, keys: "Ctrl C" }) }
         let rule = !v.is_empty()
         if m.link != "" {
-            v.push(Item { ico: .Plus, text: "Open link in new tab", msg: .OpenLink { url: m.link.clone() }, rule })
+            v.push(Item { ico: .Plus, text: "Open link in new tab", msg: .OpenLink { url: m.link.clone(), whence: m.link_from.clone() }, rule })
             v.push(Item { ico: .Copy, text: "Copy link address", msg: .CopyText { text: m.link.clone(), said: "Link copied" } })
         } else {
             v.push(Item { ico: .Back, text: "Back", msg: .Back, keys: if on_mac() { "⌘[" } else { "Alt ←" }, off: !t.can_back, rule })

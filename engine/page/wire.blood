@@ -6,6 +6,10 @@ namespace page
 pub struct Cmd {
     op: str = ""
     url: str = ""
+    /// Of `go`, when another page asked for it: see `Note`.
+    from: str = ""
+    site: str = ""
+    policy: str = ""
     text: str = ""
     key: str = ""
     code: str = ""
@@ -34,6 +38,12 @@ pub struct Note {
     op: str = ""
     kind: str = ""
     url: str = ""
+    /// Of a page that a document asks for, or of the link under the pointer: what the other page may hear of where it
+    /// comes from, the origin of that document, `null` for one of its own, and its rule for what the page hears after a
+    /// redirect. Of the state of a page `site` is what its address belongs to, as `example.com`.
+    from: str = ""
+    site: str = ""
+    policy: str = ""
     title: str = ""
     text: str = ""
     error: str = ""

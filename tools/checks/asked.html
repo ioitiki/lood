@@ -1,0 +1,38 @@
+<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="plain.css"><script src="report.js"></script>
+<style>.at { left: 20px; width: 200px; height: 20px } iframe { position: absolute; left: 300px; border: 0 }</style>
+<script>
+// Ways to ask for a tab. What each of them gets is told by /asked in tools/page-checks.mjs. Names that end with
+// localhost are this machine, and the part before it makes them sites of their own.
+const at = (host) => `http://${host}:${location.port}`
+const asked = (host, name) => `${at(host)}/asked?name=${name}`
+const own = 'a.localhost', near = 'x.a.localhost', other = 'b.localhost'
+const inFrame = location.search.slice(1)
+let down = 20
+function put(html) {
+  document.write(html.replace(/^<\w+/, `$& class="at" style="top:${down}px"`))
+  down += 30
+}
+function later(url) {
+  const tab = open()
+  setTimeout(() => { tab.location = url })
+}
+if (inFrame) put(`<a href="${asked(own, inFrame)}" target="_blank">${inFrame}</a>`)
+else {
+  put(`<a href="${asked(other, 'other')}" target="_blank">Another site</a>`)
+  put(`<a href="${asked(near, 'near')}" target="_blank">The same site</a>`)
+  put(`<a href="${asked(own, 'own')}" target="_blank">The same origin</a>`)
+  put(`<button onclick="window.open('${asked(other, 'script')}')">Script</button>`)
+  put(`<button onclick="later('${asked(other, 'later')}')">Later</button>`)
+  put(`<a href="${asked(other, 'middle')}">Middle button</a>`)
+  put(`<a href="${asked(other, 'ctrl')}">Ctrl</a>`)
+  put(`<a href="${asked(other, 'silent')}" target="_blank" rel="noopener noreferrer">Silent</a>`)
+  put(`<a href="${asked(other, 'open')}" target="_blank" referrerpolicy="unsafe-url">Open</a>`)
+  const hop = `${at(own)}/hop?target=${encodeURIComponent(asked(other, 'hop'))}`
+  put(`<a href="${hop}" target="_blank" referrerpolicy="same-origin">Redirect</a>`)
+  put(`<form action="${at(other)}/asked" target="_blank"><button name="name" value="form">Form</button></form>`)
+  document.write(`<iframe style="top:0" width="240" height="60" src="${at(other)}/asked.html?frame"></iframe>`)
+  const box = 'sandbox="allow-scripts allow-popups"'
+  document.write(`<iframe style="top:60px" width="240" height="60" ${box} src="?box"></iframe>`)
+}
+addEventListener('load', () => saw('page', 'ready'))
+</script>

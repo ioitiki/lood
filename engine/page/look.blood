@@ -101,6 +101,17 @@ fn address(url: str) -> str {
     clipped(url[..std.num.min(url.find("?") ?? url.len(), url.find("#") ?? url.len())], MOST_ADDRESS)
 }
 
+/// What the address of a page belongs to: the part of its name that someone registered. Cookies can't be for more.
+fn belongs(url: str) -> str {
+    if !(url.starts_with("https://") || url.starts_with("http://")) { return "" }
+    // Without what comes after the name, which a page can make as long as it likes.
+    let end = url.find("://") ?? 0
+    end += 3
+    while end < url.len() && !(url.byte(end) is '/' | '?' | '#') { end += 1 }
+    let u = std.url.parse(url[..end]) ?? return ""
+    net.site_of(u.host)
+}
+
 /// Tell the window how things stand, if that is news.
 fn tell_state(mut t: Tab, mut p: web.Page, fd: std.os.Fd) needs { std.os.Libc } {
     let begun = std.perf.now_ns()
@@ -142,6 +153,7 @@ fn tell_state(mut t: Tab, mut p: web.Page, fd: std.os.Fd) needs { std.os.Libc } 
     }
     if t.nav is .Some(nav) { if nav.typed || n.url.starts_with("about:") { n.url = address(nav.req.url) } }
     if t.error != "" { n.error = t.error.clone(); n.url = address(t.failed); n.title = ""; n.loading = t.nav.is_some() }
+    n.site = if t.told.op != "" && n.url == t.told.url { t.told.site.clone() } else { belongs(n.url) }
     n.can_back = way(t, p, true).is_some()
     n.can_forward = way(t, p, false).is_some()
     n.secure = n.url.starts_with("https://") && n.error == ""
@@ -185,7 +197,13 @@ fn tell_hover(mut t: Tab, mut p: web.Page, fd: std.os.Fd) needs { std.os.Libc } 
             while at.is_some() && !((p.host.doc.is_element(at, base.atom.A) || p.host.doc.is_element(at, base.atom.AREA)) && p.host.doc.has_attr(at, base.atom.HREF)) {
                 at = web.shown_parent(p.host, at)
             }
-            if at.is_some() { n.url = clipped(p.host.resolve(p.host.doc.attr(at, base.atom.HREF) ?? "") ?? "", 8192) }
+            if at.is_some() {
+                n.url = clipped(p.host.resolve(p.host.doc.attr(at, base.atom.HREF) ?? "") ?? "", 8192)
+                // The window's menu can open it in a tab of its own, which is then no less asked for by this document.
+                n.policy = web.navigation_referrer_policy(p.host.doc, at, p.host.view.referer_policy.clone())
+                n.site = site_in(p, t.under.doc, p.host.doc.url)
+                n.from = told_by(n.site, web.document_referrer_policy(p.host.doc.url, n.url, n.policy))
+            }
         }
         p.host.enter(p.top)
     }

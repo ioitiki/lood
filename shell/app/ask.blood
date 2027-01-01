@@ -94,12 +94,15 @@ priv fn Ask.ways(a: Ask) -> Vec<Reply> {
 }
 
 fn St.ask_step(mut s: St, id: u64, by: i64) {
-    let .Some(i) = s.find(id) else { return }
-    let v = s.tabs[i].ask.ways()
+    if s.find(id) is .Some(i) { s.tabs[i].ask.step(by) }
+}
+
+fn Ask.step(mut a: Ask, by: i64) {
+    let v = a.ways()
     let n = v.len().to_i64()
-    let at = v.find_index({ x => x == s.tabs[i].ask.pick }) ?? 0
-    s.tabs[i].ask.pick = v[((at.to_i64() + by + n) % n).to_u64()]
-    s.tabs[i].ask.moved = n > 1
+    let at = v.find_index({ x => x == a.pick }) ?? 0
+    a.pick = v[((at.to_i64() + by + n) % n).to_u64()]
+    a.moved = n > 1
 }
 
 /// Enter and Escape, wherever the keyboard is in it.
