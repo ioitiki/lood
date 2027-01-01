@@ -66,6 +66,24 @@ test "with a line everything goes out at once, and its answer ends it" {
     assert d.next() == std.u64.MAX
 }
 
+test "a body comes as a whole unless it was asked for as it comes" {
+    for stream in [false, true] {
+        let d = Desk.new()
+        let p = Pipe {}
+        let id = net.ReqId { raw: 1 }
+        let _ = d.ask(.Start { id, req: net.Request { url: "http://a.test/", stream } }, true, 5, mut p)
+        assert told(says(mut d, head(1))) == "head:1 "
+        for n in [1u8, 2] {
+            let some = says(mut d, .Data { id, bytes: [n] })
+            if !stream { assert some.is_empty(); continue }
+            let .Data { bytes, .. } = some[0] else { assert false; return }
+            assert bytes == [n]
+        }
+        let .Done { bytes, .. } = says(mut d, .Done { id, bytes: [] })[0] else { assert false; return }
+        assert bytes == (if stream { [] } else { [1u8, 2] })
+    }
+}
+
 test "an answer to what nobody asked is dropped" {
     let d = Desk.new()
     assert told(says(mut d, done(1))) == ""

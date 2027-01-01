@@ -4,6 +4,10 @@ namespace keeper
 @derive(Copy, Eq)
 enum Role { Unknown, Page, Window }
 
+/// A request under way: what for, and what it takes here.
+@derive(Copy)
+struct Asked { dest: net.Dest, weight: u64 }
+
 struct Line {
     /// Counts up and is never used twice, and every request has it in its number. So an answer to a page that has gone
     /// finds nobody, even when another took its place. 0 for a place nobody has.
@@ -15,8 +19,10 @@ struct Line {
     inbox: std.bytes.Bytes
     outbox: link.Pipe = link.Pipe.new()
     trust: Trust = Trust {}
-    /// The documents and frames it asked for that haven't begun to come.
-    asked: Map<u64, net.Dest>
+    /// What it asked for that hasn't ended.
+    asked: Map<u64, Asked>
+    /// What all that takes here, see `weight`.
+    owes: u64 = 0
     /// What the poller waits for on its socket.
     reads: bool = true
     writes: bool = false
@@ -24,6 +30,8 @@ struct Line {
     blocked: bool = false
     /// It takes less than comes for it. Until it has caught up, nothing is read for it nor from it.
     full: bool = false
+    /// There is more in the inbox than it had time for. It goes on with that before anything new is read.
+    left: bool = false
     /// Hang up when nobody is using it.
     over: bool = false
 }
@@ -42,6 +50,31 @@ const TOKEN_SIGNAL: u64 = TOKEN_LINE | (1u64 << 51)
 const FULL: u64 = 67_108_864
 /// So much goes out to one page before the next has its turn, and comes in.
 const TURN: u64 = 1_048_576
+
+/// So long one page is heard before the next has its turn. What it is at is always finished.
+const SLICE_NS: u64 = 2_000_000
+/// What comes first on a line, and what windows say, is never longer.
+const SHORT: u64 = 1_048_576
+
+/// More headers than this aren't sent for anybody: no server takes them, and each one is work here.
+const MAX_HEADERS: u64 = 1000
+const MAX_HEADER_BYTES: u64 = 262_144
+/// What a request takes here at least. Those of one page may take as much in all as one alone may bring.
+const LEAST: u64 = 65_536
+
+fn weight(req: net.Request) -> u64 { LEAST + req.url.len() + req.body.len() }
+
+/// Why a request isn't even tried.
+fn too_much(l: Line, req: net.Request) -> Option<str> {
+    let n: u64 = 0
+    for h in req.headers { n += h.name.len() + h.value.len() }
+    for h in req.byte_fields { n += h.name.len() + h.value.len() }
+    if req.headers.len() + req.byte_fields.len() > MAX_HEADERS || n > MAX_HEADER_BYTES {
+        return .Some("the request has more headers than can be sent")
+    }
+    if l.owes > 0 && l.owes + weight(req) > link.MAX_FRAME { return .Some("the page asks for too much at once") }
+    .None
+}
 
 fn line_token(serial: u64) -> std.sys.Token { std.sys.Token { raw: TOKEN_LINE | serial } }
 

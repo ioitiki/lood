@@ -1,0 +1,44 @@
+/// Where names lead. Who moves to another network is told of other name servers, and there a name may stand for another
+/// machine. A page never noticed, for it was gone by then. This program is still there.
+namespace keeper
+
+/// What the files of the system looked like when they were read. The last one is where systemd keeps the servers it
+/// asks, when it stands between: the first file never changes then.
+const TOLD: [str; 3] = ["/etc/resolv.conf", "/etc/hosts", "/run/systemd/resolve/resolv.conf"]
+
+struct Names {
+    files: Vec<Option<std.sys.Stat>>
+    looked_ns: u64 = 0
+}
+
+fn marks() -> Vec<Option<std.sys.Stat>> needs { std.sys.Fs } {
+    let out: Vec<Option<std.sys.Stat>> = []
+    // Often the name of the file is only a link to the real one.
+    for path in TOLD { out.push((try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()) }
+    out
+}
+
+fn Names.new() -> Names needs { std.sys.Fs } { Names { files: marks() } }
+
+/// See whether names may lead elsewhere now. Then nothing that was learned before is believed any more, and nobody gets
+/// a connection that began in the old network: most of them are dead, and only silence would tell.
+fn Names.look(mut n: Names, mut io: net.Io)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if n.looked_ns == io.now { return }
+    n.looked_ns = io.now
+    // Looked at before they are read: what changes in between is seen the next time.
+    let files = marks()
+    if files == n.files { return }
+    n.files = move files
+    let some = io.random32()
+    let key: [u8; 16] = [0u8; 16]
+    for i in 0..key.len() { key[i] = some[i] }
+    io.dns = net.Dns.load(std.crypto.SipKey.from_bytes(key))
+    for c in 0..io.conns.len_linear() {
+        if !io.conns[c].live || !(io.conns[c].stage is .Ready) || io.conns[c].ws != NOBODY { continue }
+        // What is under way goes on. Where the network did change it ends soon enough.
+        if io.conns[c].job != NOBODY { io.conns[c].reuse = false }
+        else if io.conns[c].streams.is_empty() { io.conn_shut(c.to_u32(), false) }
+        else if !io.conns[c].h2.is_empty() { io.conns[c].h2[0].retire() }
+    }
+}

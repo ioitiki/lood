@@ -9,8 +9,8 @@
 # Without arguments it runs the packages in `quick`, all in about three minutes. Left out:
 #   engine/web: more than 1100 tests, most of them with a page of their own. With engine/js they took 29 minutes on
 #     a busy machine, and up to 10 GB. Name it when you changed something in there.
-#   page: one test, but the whole page program is compiled for it, which took 28 minutes on a busy machine. Name it
-#     when you changed engine/page/nav.blood.
+#   page: a few tests, but the whole page program is compiled for them, which took 28 minutes on a busy machine. Name
+#     it when you changed engine/page/nav.blood or engine/page/unpack.blood.
 #   what we take from Blood besides image: we use it as it is.
 set -euo pipefail
 cd "$(dirname "$0")/.."

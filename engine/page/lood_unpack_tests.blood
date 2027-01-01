@@ -1,0 +1,84 @@
+namespace page
+
+const ID: net.ReqId = net.ReqId { raw: 7 }
+
+/// 300 lines, packed with gzip.
+fn packed_lines() -> (str, Vec<u8>) {
+    let text = ""
+    for i in 0..300 { text.push("$i is a line\n") }
+    let packed = std.compress.gzip.compress(std.bytes.of_str(text))
+    (move text, move packed)
+}
+
+fn head_of(packed: str) -> net.Event {
+    .Head { id: ID, head: net.Head { status: 200, status_text: "OK", url: "http://a.test/", redirected: false,
+        headers: [], protocol: "h2", packed: base.own(packed) } }
+}
+
+/// What the page hears of it, shortly, and all bytes.
+fn heard(mut u: Unpacking, evs: Vec<net.Event>) -> (str, Vec<u8>) {
+    let said = ""
+    let all: Vec<u8> = []
+    for e in evs {
+        let out: Vec<net.Event> = []
+        let fine = u.hear(e.clone(), mut out)
+        for o in out {
+            match o {
+                .Head { .. } => said.push("head ")
+                .Data { bytes, .. } => { said.push("data "); all.push_bytes(bytes) }
+                .Done { bytes, .. } => {
+                    said.push(if bytes.is_empty() { "end " } else { "done " })
+                    all.push_bytes(bytes)
+                }
+                .Failed { kind, .. } => said.push("$kind ")
+                _ => said.push("other ")
+            }
+        }
+        if !fine { said.push("stop ") }
+    }
+    (move said, move all)
+}
+
+test "what isn't packed stays as it is" {
+    let u = Unpacking.new(1000)
+    let (said, all) = heard(mut u, [head_of(""), .Data { id: ID, bytes: [1, 2] }, .Done { id: ID, bytes: [3] }])
+    assert said == "head data done " && all == [1u8, 2, 3]
+    assert u.open.is_empty()
+}
+
+test "a packed body comes whole, or in pieces to who takes pieces" {
+    let (text, packed) = packed_lines()
+    let u = Unpacking.new(100_000)
+    let (said, all) = heard(mut u, [head_of("gzip"), .Done { id: ID, bytes: packed.clone() }])
+    assert said == "head done " && all == std.bytes.of_str(text)
+    let half = packed.len() / 2
+    let (said, all) = heard(mut u, [head_of("gzip"), .Data { id: ID, bytes: packed.slice(0, half) },
+        .Data { id: ID, bytes: packed.slice(half, packed.len()) }, .Done { id: ID, bytes: [] }])
+    assert said.starts_with("head data ") && said.ends_with("end ") && all == std.bytes.of_str(text)
+    assert u.open.is_empty()
+}
+
+test "what can't be unpacked fails once, and the rest is dropped" {
+    let (_, packed) = packed_lines()
+    let junk: Vec<u8> = []
+    for _ in 0..2000 { junk.push(7) }
+    let u = Unpacking.new(100_000)
+    for name in ["gzip", "deflate", "br", "zstd"] {
+        let (said, _) = heard(mut u, [head_of(name), .Done { id: ID, bytes: junk.clone() }])
+        assert said == "head ErrorKind.Protocol "
+    }
+    let small = Unpacking.new(1000)
+    let (said, _) = heard(mut small, [head_of("gzip"), .Done { id: ID, bytes: packed.clone() }])
+    assert said == "head ErrorKind.TooLarge "
+    let (said, _) = heard(mut u, [head_of("gzip"), .Data { id: ID, bytes: junk.clone() },
+        .Data { id: ID, bytes: [1] }, .Failed { id: ID, kind: .Aborted, message: "cancelled" }])
+    assert said == "head ErrorKind.Protocol stop "
+    assert u.open.is_empty() && small.open.is_empty()
+}
+
+test "what fails on the way is over" {
+    let u = Unpacking.new(1000)
+    let (said, _) = heard(mut u, [head_of("br"), .Data { id: ID, bytes: [1] },
+        .Failed { id: ID, kind: .Connect, message: "it broke" }])
+    assert said == "head ErrorKind.Connect " && u.open.is_empty()
+}

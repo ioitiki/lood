@@ -473,3 +473,28 @@
  pub enum ErrorKind {
      BadUrl, Dns, Connect, Tls, Certificate, Proxy, ProxyAuth, Protocol, Timeout, TooLarge, TooManyRedirects
      /// Refused by policy: a private address, a blocked type or host.
+@@ -186,6 +186,8 @@
+     pub cors: bool = false
+     /// The jar took cookies from this exchange, though a script's answer doesn't show them.
+     pub cookies: bool = false
++    /// The `Content-Encoding` that the bytes after this still have, with `Config.pass_bodies`. "" for none.
++    pub packed: str = ""
+ }
+ 
+ pub enum Cmd {
+@@ -349,6 +351,15 @@
+     pub max_body: u64 = 67_108_864
+     pub max_redirects: u32 = 20
+     pub max_per_host: u32 = 6
++    /// How many connections may be open.
++    pub max_open: u64 = 512
++    /// For a network that many pages share, where none may take what all need. The number of a request has its page from
++    /// this bit on, and every page has `max_per_host` for itself and no more than `max_page_open` in all. 0: one page.
++    pub page_bits: u32 = 0
++    pub max_page_open: u64 = 512
++    /// Also for such a network: every body goes on as it comes, still packed (see `Head.packed`), even if it was asked for
++    /// as a whole. Who asked puts it together and unpacks it. The cache keeps it as it came.
++    pub pass_bodies: bool = false
+     /// Accept bad certificates. Off unless the user asks.
+     pub insecure: bool = false
+     /// For runs that must repeat: initial page date in Unix milliseconds; 0 for real time.

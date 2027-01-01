@@ -48,11 +48,17 @@ linear struct Line {
     alone: bool = false
     /// The page has been told something, and not been woken for it.
     told: bool = false
+    unpacking: Unpacking
 }
 
 fn Line.tell(mut l: Line, events: std.sync.Sink<net.Event>, move e: net.Event) {
-    let _ = events.send(move e)
-    l.told = true
+    let id = net.ReqId { raw: link.event_id(e) }
+    let out: Vec<net.Event> = []
+    if !l.unpacking.hear(move e, mut out) {
+        let up = l.up()
+        let _ = l.desk.ask(.Cancel(id), up, 0, mut l.out)
+    }
+    for o in move out { let _ = events.send(move o); l.told = true }
 }
 
 fn Line.wake(mut l: Line, bell: net.Bell) {
@@ -88,7 +94,7 @@ fn Line.down(mut l: Line, mut poller: std.sys.Poller, now: u64) -> Vec<net.Event
     l.inbox.clear()
     if now >= l.up_since + SETTLED_NS { l.known = true }
     if !l.known { l.refused += 1 }
-    l.knock = now
+    // One that hangs up at once is asked again only when it is time to knock again.
     l.desk.broke(now)
 }
 
@@ -166,7 +172,7 @@ fn keep_line(path: str, cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<n
     let own = Own { tx: own_tx.share(), waker: std.mem.replace(mut told.waker, move waker) }
     give_boot(boot, move told)
     let l = Line { path: base.own(path), fd: Vec.new_linear<std.os.Fd>(), desk: link.Desk.new(), out: link.Pipe.new(),
-        inbox: std.bytes.Bytes.new(), began: std.perf.now_ns() }
+        inbox: std.bytes.Bytes.new(), began: std.perf.now_ns(), unpacking: Unpacking.new(net.Config {}.max_body) }
     l.run(own, cmds, events, mut poller, bell)
     let Line { fd, .. } = move l
     Vec.drain_with(move fd, { move f => std.os.close_quiet(move f) })

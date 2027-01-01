@@ -14,6 +14,7 @@ priv struct SayHead {
     cors: bool = false
     cookies: bool = false
     navigation_referrer: Option<str> = .None
+    packed: str = ""
     /// For a document or a frame: proof that it was delivered, to show to the `lood-net` after this one.
     ticket: str = ""
 }
@@ -54,7 +55,8 @@ pub fn put_event(mut p: Pipe, e: net.Event, id: u64, ticket: str) {
                 redirected: head.redirected, headers: move headers
                 protocol: head.protocol.clone(), opaque: head.opaque, corp_blocked: head.corp_blocked, cors: head.cors
                 cookies: head.cookies
-                navigation_referrer: head.navigation_referrer.clone(), ticket: base.own(ticket)
+                navigation_referrer: head.navigation_referrer.clone(), packed: head.packed.clone()
+                ticket: base.own(ticket)
             }))
         }
         .Data { bytes, .. } => {
@@ -106,7 +108,7 @@ pub fn event_of(kind: Kind, raw: u64, body: [u8], move before: Vec<u8>) -> Optio
                 headers: h.headers.clone()
                 protocol: h.protocol.clone(), opaque: h.opaque, corp_blocked: h.corp_blocked, cors: h.cors
                 cookies: h.cookies
-                navigation_referrer: h.navigation_referrer.clone()
+                navigation_referrer: h.navigation_referrer.clone(), packed: h.packed.clone()
             } }, h.ticket.clone()))
         }
         .Data => .Some((.Data { id, bytes: std.slice.to_vec(body) }, ""))

@@ -19,6 +19,8 @@ linear struct Journal {
     lame: bool = false
     retry_ns: u64 = 0
     said: bool = false
+    /// There is a file, or there was to be one, but nothing is kept in it. What it says stays as it is.
+    lost: bool = false
 }
 
 /// A file up to this size is never too long.
@@ -49,6 +51,7 @@ fn Journal.open(path: str) -> (Journal, std.bytes.Bytes) needs { std.os.Libc, st
 fn Journal.give_up(mut j: Journal, why: str) needs { std.sys.Stdio } {
     j.complain(why)
     j.path = ""
+    j.lost = true
 }
 
 fn Journal.complain(mut j: Journal, why: str) needs { std.sys.Stdio } {
@@ -86,9 +89,10 @@ fn Journal.overdue(j: Journal, now: u64) -> bool {
     j.path != "" && (if j.lame { now >= j.retry_ns } else { j.size > ROOM && j.size / 4 > j.need })
 }
 
-/// Write the file anew, beside and then moved over, with no more than `text`. It is on disk when this answers true.
+/// Write the file anew, beside and then moved over, with no more than `text`. It is on disk when this answers true, or
+/// nothing ever was.
 fn Journal.renew(mut j: Journal, text: [u8], now: u64) -> bool needs { std.os.Libc, std.sys.Stdio } {
-    if j.path == "" { return true }
+    if j.path == "" { return !j.lost }
     j.lines.clear()
     let path = j.path.clone()
     if (try std.os.save_atomic(path, text)) is .Err(e) { j.fail_at(now, e.message()); return false }

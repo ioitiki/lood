@@ -1,0 +1,57 @@
+/// `lood-net` passes a body on as it came, packed or not. To unpack is work, and little can become very much, so every
+/// page does that for itself. After it the page hears the same as from a network of its own.
+namespace page
+
+struct Packed {
+    how: net.Decoding
+    /// So much it has become so far.
+    size: u64 = 0
+    /// The page takes it as it comes.
+    pieces: bool = false
+    /// It can't be unpacked. The page knows, and what still comes of it is dropped.
+    broken: bool = false
+}
+
+/// The answers that are packed and still come, by request.
+struct Unpacking { open: Map<u64, Packed>, most: u64 }
+
+fn Unpacking.new(most: u64) -> Unpacking { Unpacking { open: Map.new(), most } }
+
+/// Put what the page shall hear of an event into `out`. False when nothing more of its request is of any use.
+fn Unpacking.hear(mut u: Unpacking, move e: net.Event, mut out: Vec<net.Event>) -> bool {
+    let id = net.ReqId { raw: link.event_id(e) }
+    if e is .Head { head, .. } && move net.Decoding.from_header(head.packed, u.most) is .Some(how) {
+        u.open.insert(id.raw, Packed { how: move how })
+        out.push(move e)
+        return true
+    }
+    let .Some(p) = u.open.remove(id.raw) else { out.push(move e); return true }
+    let ends = e is .Done { .. }
+    if e is .Failed { .. } {
+        if !p.broken { out.push(move e) }
+        return true
+    }
+    let bytes: Vec<u8> = match move e { .Data { bytes, .. } | .Done { bytes, .. } => move bytes, _ => [] }
+    if p.broken { if !ends { u.open.insert(id.raw, move p) }; return true }
+    let some: Vec<u8> = []
+    let wrong = p.unpack(bytes, ends, mut some)
+    p.size += some.len()
+    if wrong is .None && p.size > u.most { wrong = .Some(.TooLarge) }
+    if !ends { p.pieces = true }
+    if p.pieces && !some.is_empty() && p.size <= u.most { out.push(.Data { id, bytes: std.mem.take(mut some) }) }
+    if wrong is .Some(why) {
+        out.push(if why == .TooLarge {
+            .Failed { id, kind: .TooLarge, message: "the answer is larger than allowed" }
+        } else { .Failed { id, kind: .Protocol, message: "the answer could not be decompressed" } })
+        p.broken = true
+    } else if ends { out.push(.Done { id, bytes: move some }) }
+    let fine = !p.broken || ends
+    if !ends { u.open.insert(id.raw, move p) }
+    fine
+}
+
+fn Packed.unpack(mut p: Packed, bytes: [u8], ends: bool, mut out: Vec<u8>) -> Option<net.DecodeError> {
+    if (try p.how.feed(bytes, mut out)) is .Err(e) { return .Some(e) }
+    if !ends { p.how.flush(mut out); return .None }
+    (try p.how.finish(mut out)).err()
+}

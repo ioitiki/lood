@@ -32,7 +32,8 @@ fn forget_connections(mut io: net.Io, site: str) needs { std.sys.Net, std.sys.Po
         io.conns[c].used = false
         io.conn_fail(c.to_u32(), .Aborted, "signed out")
     }
-    if !io.roots.is_empty() { io.roots[0].reset_sessions() }
+    // The certificates that were fetched for servers stay. They are the same for everybody.
+    if !io.roots.is_empty() { io.roots[0].forget_sessions() }
     io.permissions = []
 }
 

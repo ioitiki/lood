@@ -142,9 +142,20 @@ test "what is no file is left alone" {
         j.note("a")
         j.write(6)
         assert j.next() == std.u64.MAX
+        // And nobody is told that what it may hold is gone.
+        assert !j.renew([], 7)
         j.close()
         let _ = try std.os.rmdir("$dir/f")
     }) }
+}
+
+test "where nothing is kept nothing can be left" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (j, was) = Journal.open("")
+        j.start(was, [], 5)
+        assert j.renew([], 6)
+        j.close()
+    }
 }
 
 test "what a crash left half written is swept away" {

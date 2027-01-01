@@ -12,11 +12,13 @@ priv struct Held {
     made: std.bytes.Bytes
     /// It may be sent again after it was sent once.
     replays: bool
+    /// The page takes the body of its answer only as a whole. `lood-net` doesn't gather it, so it is done here.
+    whole: bool = false
     /// It waits for a line, until this time. 0 once it was sent.
     until: u64 = 0
     /// How often it was sent.
     tries: u32 = 0
-    /// What came of a long body in parts.
+    /// What came so far of a body that is given as a whole.
     parts: Vec<u8> = []
 }
 
@@ -91,8 +93,9 @@ priv fn Desk.begin(mut d: Desk, id: u64, sort: Sort, c: net.Cmd, up: bool, now: 
     if made.len() > MAX_FRAME { return .Some(lost(id, sort, .TooLarge, "the request is larger than can be sent")) }
     if up { out.put_made(made) }
     let replays = harmless(c)
+    let whole = c is .Start { req, .. } && !req.stream
     let kept = if !up || replays { move made } else { std.bytes.Bytes.new() }
-    d.held.insert(id, Held { sort, made: move kept, replays, until: if up { 0 } else { now + PATIENCE },
+    d.held.insert(id, Held { sort, made: move kept, replays, whole, until: if up { 0 } else { now + PATIENCE },
         tries: if up { 1 } else { 0 } })
     .None
 }
@@ -116,11 +119,14 @@ priv fn Desk.goes_on(mut d: Desk, id: u64, c: net.Cmd, ends: bool, mut out: Pipe
 pub fn Desk.hear(mut d: Desk, kind: u8, id: u64, body: [u8]) -> Option<net.Event> {
     let k = Kind.of(kind) ?? return .None
     let .Some(at) = d.held.index_of_opt(id) else { return .None }
-    let sort = match d.held.get_view(id) {
-        .Some(h) => if h.until != 0 { return .None } else { h.sort }
+    let (sort, whole) = match d.held.get_view(id) {
+        .Some(h) => if h.until != 0 { return .None } else { (h.sort, h.whole) }
         .None => return .None
     }
-    if k == .Part { d.held.with_value_mut(at, { mut h => h.parts.push_bytes(body) }); return .None }
+    if k == .Part || (k == .Data && whole) {
+        d.held.with_value_mut(at, { mut h => h.parts.push_bytes(body) })
+        return .None
+    }
     let before: Vec<u8> = []
     d.held.with_value_mut(at, { mut h =>
         // It is being answered: asking once more could give something else.

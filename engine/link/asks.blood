@@ -105,6 +105,9 @@ pub fn ask_frame(c: net.Cmd) -> std.bytes.Bytes {
     }
 }
 
+/// What a page says of a request in words is never longer than this. To read more would keep everybody waiting.
+const MAX_WORDS: u64 = 4_194_304
+
 /// The command in a frame. `None` when it can't be read, or when a page has no business to send such a frame.
 pub fn ask_of(kind: Kind, raw: u64, body: [u8]) -> Option<net.Cmd> {
     let id = net.ReqId { raw }
@@ -112,10 +115,12 @@ pub fn ask_of(kind: Kind, raw: u64, body: [u8]) -> Option<net.Cmd> {
         .Start => {
             if body.len < 4 { return .None }
             let n = std.bytes.load_u32_le(body, 0).to_u64()
-            if 4 + n > body.len { return .None }
+            if 4 + n > body.len || n > MAX_WORDS { return .None }
             let .Ok(r) = move (try std.json.decode_bytes<AskRequest>(body[4..4 + n])) else { return .None }
+            // Where a request has been, and for how long, is counted here. A page only says what kind of request it is.
+            let chain = net.Chain { secure_context: r.chain.secure_context, form_submission: r.chain.form_submission }
             .Some(.Start { id, req: net.Request {
-                chain: r.chain, priority: r.priority, url: r.url.clone(), method: r.method.clone()
+                chain, priority: r.priority, url: r.url.clone(), method: r.method.clone()
                 headers: r.headers.clone()
                 byte_fields: r.byte_fields.clone(), cookies: r.cookies.clone(), body: std.slice.to_vec(body[4 + n..])
                 dest: r.dest, mode: r.mode
@@ -130,6 +135,7 @@ pub fn ask_of(kind: Kind, raw: u64, body: [u8]) -> Option<net.Cmd> {
         }
         .Cancel => .Some(.Cancel(id))
         .Cookie => {
+            if body.len > MAX_WORDS { return .None }
             let .Ok(c) = move (try std.json.decode_bytes<AskCookie>(body)) else { return .None }
             .Some(.Cookie { id, url: c.url.clone(), set: c.set.clone(), top: c.top.clone(), above: c.above.clone() })
         }
@@ -137,6 +143,7 @@ pub fn ask_of(kind: Kind, raw: u64, body: [u8]) -> Option<net.Cmd> {
             .Some(.Upload { id, bytes: std.slice.to_vec(body[1..]), last: body[0] == 1 })
         }
         .WsOpen => {
+            if body.len > MAX_WORDS { return .None }
             let .Ok(w) = move (try std.json.decode_bytes<AskSocket>(body)) else { return .None }
             .Some(.WsOpen { inspect: false, id, url: w.url.clone(), protocols: w.protocols.clone(),
                 origin: w.origin.clone() })

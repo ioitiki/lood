@@ -1,0 +1,52 @@
+namespace keeper
+
+fn a_line(owes: u64) -> Line {
+    Line { fd: Vec.new_linear<std.os.Fd>(), inbox: std.bytes.Bytes.new(), asked: Map.new(), owes }
+}
+
+fn refused(owes: u64, req: net.Request) -> bool needs { std.os.Libc } {
+    let l = a_line(owes)
+    let no = too_much(l, req) is .Some(_)
+    l.discard()
+    no
+}
+
+fn with_headers(n: u64, size: u64) -> net.Request {
+    let req = net.Request { url: "http://a.test/" }
+    let value = std.text.repeat("v", size)
+    for i in 0..n {
+        let h = net.Header { name: "x$i", value: value.clone() }
+        if i % 2 == 0 { req.headers.push(move h) } else { req.byte_fields.push(move h) }
+    }
+    req
+}
+
+test "a request says only so much" {
+    provide { std.os.Libc } {
+        assert !refused(0, with_headers(MAX_HEADERS, 100))
+        assert refused(0, with_headers(MAX_HEADERS + 1, 1))
+        assert !refused(0, with_headers(2, MAX_HEADER_BYTES / 2 - 10))
+        assert refused(0, with_headers(2, MAX_HEADER_BYTES / 2))
+    }
+}
+
+test "a page asks for only so much at once, but for anything when there is nothing else" {
+    provide { std.os.Libc } {
+        let req = net.Request { url: "http://a.test/", body: [1, 2, 3] }
+        let own = weight(req)
+        assert own > LEAST
+        assert !refused(link.MAX_FRAME - own, req)
+        assert refused(link.MAX_FRAME - own + 1, req)
+        assert !refused(0, req)
+    }
+}
+
+test "one page can have some of the connections, and all of them together not all files" {
+    provide { std.sys.Host } {
+        for files in [FEW, 1024, ENOUGH, 1_000_000] {
+            let c = settings("", files)
+            assert c.max_page_open >= 64 && c.max_page_open <= 512 && c.max_page_open < c.max_open
+            assert c.max_open <= files / 4 * 3 && c.page_bits.to_u64() == OWN_BITS && c.pass_bodies
+        }
+    }
+}

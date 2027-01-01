@@ -38,7 +38,7 @@ test "the head of an answer arrives without its cookies" {
     let evs = heard(.Head { id: ID, head: net.Head {
         status: 404, status_text: "Not here", url: "http://a.test/", redirected: true, protocol: "h2", opaque: true
         corp_blocked: true, cors: true, cookies: true
-        navigation_referrer: .Some("http://b.test/")
+        navigation_referrer: .Some("http://b.test/"), packed: "br"
         headers: [net.Header { name: "set-cookie", value: "secret=1" }, net.Header { name: "x", value: "y" },
             net.Header { name: "Set-Cookie2", value: "secret=2" }]
     } })
@@ -46,6 +46,7 @@ test "the head of an answer arrives without its cookies" {
     assert h.status == 404 && h.status_text == "Not here" && h.url == "http://a.test/" && h.redirected
         && h.protocol == "h2"
     assert h.opaque && h.corp_blocked && h.cors && h.cookies && h.navigation_referrer == .Some("http://b.test/")
+        && h.packed == "br"
     assert h.headers == [net.Header { name: "x", value: "y" }]
 }
 

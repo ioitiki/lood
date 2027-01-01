@@ -12,13 +12,17 @@ shareable extern service Limits {
 /// A Mac takes no more than this from a program, whatever it says is allowed.
 const ENOUGH: u64 = 10_240
 
+/// So many every system gives.
+const FEW: u64 = 256
+
 /// Take as many as the system lets us have without asking. What a page had for itself before is now for all of them,
-/// and a program on a Mac begins with 256.
-fn open_many() needs { Limits } {
+/// and a program on a Mac begins with 256. Answers how many there may be.
+fn open_many() -> u64 needs { Limits } {
     // RLIMIT_NOFILE
     let what: i32 = if std.os.target() is .MacOs { 8 } else { 7 }
     let l = Limit {}
-    if (try Limits.get(what, mut l)) is .Err(_) { return }
+    if (try Limits.get(what, mut l)) is .Err(_) { return FEW }
     let now = std.num.min(l.most, ENOUGH)
-    if l.now < now { let _ = try Limits.set(what, Limit { now, most: l.most }) }
+    if l.now < now && (try Limits.set(what, Limit { now, most: l.most })) is .Ok(_) { return now }
+    l.now
 }

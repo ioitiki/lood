@@ -100,7 +100,15 @@ fn ear_at(path: str) -> Option<std.os.Fd> needs { std.os.Libc, std.sys.Stdio } {
     .Some(move ear)
 }
 
-fn run(o: Options, sure: bool, ear: std.os.Fd) -> bool
+/// The network of many pages. None of them can take all its connections: a quarter of the files there may be stays for
+/// pages, for names and for the cache, and one page may have no more than another.
+fn settings(cache: str, files: u64) -> net.Config needs { std.sys.Env } {
+    net.host_paths(net.Config { cache_dir: base.own(cache), allow_file: false, page_bits: OWN_BITS.to_u32()
+        max_open: std.num.min(files - files / 4, 4096), max_page_open: std.num.min(files / 4, 512)
+        pass_bodies: true })
+}
+
+fn run(o: Options, sure: bool, files: u64, ear: std.os.Fd) -> bool
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process,
           std.sys.Signals, std.os.Libc, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     // Before there are other threads, which would get the signals otherwise.
@@ -115,7 +123,7 @@ fn run(o: Options, sure: bool, ear: std.os.Fd) -> bool
         .Err(_) => .None
     }
     let dir = if sure { o.profile.clone() } else { "" }
-    let config = net.host_paths(net.Config { cache_dir: o.cache.clone(), allow_file: false })
+    let config = settings(o.cache, files)
     let events = std.sync.Channel.unbounded<net.Event>()
     let sink = events.sink()
     let boot = std.sync.Channel.unbounded<net.Boot>()
@@ -129,6 +137,7 @@ fn run(o: Options, sure: bool, ear: std.os.Fd) -> bool
         .Ok(opened) => {
             let io = opened
             let (cookies, was) = Journal.open(if dir == "" { "" } else { std.path.join(dir, "cookies") })
+            if !sure && o.profile != "" { cookies.lost = true }
             if dir != "" { sweep(dir, "cookies") }
             recall_cookies(mut io.jar, was)
             cookies.start(was, cookie_lines(io.jar, io.unix), io.now)
@@ -140,8 +149,8 @@ fn run(o: Options, sure: bool, ear: std.os.Fd) -> bool
                     std.sys.Interest.of(.Readable))
             }
             let linger = o.linger_ms * 1_000_000
-            let k = Keeper { lines: Vec.new_linear<Line>(), cookies: move cookies, key: seal_key(dir), alone_ns: io.now,
-                patience_ns: linger * 3, linger_ns: linger }
+            let k = Keeper { lines: Vec.new_linear<Line>(), cookies: move cookies, key: seal_key(dir)
+                names: Names.new(), alone_ns: io.now, patience_ns: linger * 3, linger_ns: linger }
             let served = scope {
                 let t = fork { sync_files(syncs) }
                 let served = k.serve(mut io, events, ear, signals, syncs)
@@ -173,7 +182,7 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("usage: lood-net --socket PATH [--profile DIR] [--cache DIR] [--linger MS]")
             return 2
         }
-        open_many()
+        let files = open_many()
         let lock = Vec.new_linear<std.os.Fd>()
         let claimed = Claim.Without
         if o.profile != "" {
@@ -191,7 +200,7 @@ pub fn main() -> u8 {
             match move ear_at(o.socket) {
                 .None => code = 1
                 .Some(ear) => {
-                    code = if run(o, claimed == .Ours, ear) { 0 } else { 1 }
+                    code = if run(o, claimed == .Ours, files, ear) { 0 } else { 1 }
                     std.os.close_quiet(move ear)
                 }
             }

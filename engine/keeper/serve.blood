@@ -9,6 +9,7 @@ linear struct Keeper {
     cookies: Journal
     /// What tickets are made with.
     key: Vec<u8>
+    names: Names
     /// Connections that wait because those they are for don't read, by place and generation.
     held: Vec<(u32, u32)> = []
     /// Nobody is here since then, and so long that may be.
@@ -18,6 +19,8 @@ linear struct Keeper {
     linger_ns: u64
     /// What windows have asked for: by whom, under which number, and the site to forget.
     orders: Vec<(u64, u64, Option<str>)> = []
+    /// Somebody has just become one of those that don't read.
+    filled: bool = false
     /// Whose turn it is first.
     turn: u64 = 0
     leaving: bool = false
@@ -90,14 +93,25 @@ fn Keeper.part(mut k: Keeper, mut io: net.Io, i: u64) needs { std.os.Libc, std.s
 }
 
 /// Something came from a page or a window, or its end.
-fn Keeper.hear(mut k: Keeper, mut io: net.Io, i: u64)
+fn Keeper.hear(mut k: Keeper, mut io: net.Io, i: u64, events: std.sync.Channel<net.Event>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc,
+          std.sys.Stdio } {
+    if k.lines[i].left { return }
+    if take_in(mut k.lines[i].inbox, k.lines[i].fd) == 0 { k.lines[i].over = true }
+    k.obey_frames(mut io, i, events)
+}
+
+/// Do what a page or a window has said, one thing after the other, for as long as its turn lasts and it takes the
+/// answers.
+fn Keeper.obey_frames(mut k: Keeper, mut io: net.Io, i: u64, events: std.sync.Channel<net.Event>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc,
           std.sys.Stdio } {
     let inbox = std.mem.replace(mut k.lines[i].inbox, std.bytes.Bytes.new())
-    let n = take_in(mut inbox, k.lines[i].fd)
-    if n == 0 { k.lines[i].over = true }
     let used: u64 = 0
+    let until = std.sys.Clock.now() + SLICE_NS
+    k.lines[i].left = false
     while !k.lines[i].over {
+        if k.lines[i].full || (used > 0 && std.sys.Clock.now() > until) { k.lines[i].left = true; break }
         match link.next_frame(inbox, used) {
             .Part(_) => break
             .Bad => k.lines[i].over = true
@@ -108,6 +122,8 @@ fn Keeper.hear(mut k: Keeper, mut io: net.Io, i: u64)
                     .Page => k.ask(mut io, i, kind, id, inbox.view_range(from, to))
                     .Window => k.order(i, kind, id, inbox.view_range(from, to))
                 }
+                // What is there already is answered at once, and counts as waiting before more is asked for.
+                if std.sync.Channel.len(events) > 0 { k.deliver(mut io, events) }
             }
         }
     }
@@ -117,7 +133,7 @@ fn Keeper.hear(mut k: Keeper, mut io: net.Io, i: u64)
 
 fn Keeper.hello(mut k: Keeper, i: u64, kind: u8, body: [u8]) {
     k.lines[i].over = true
-    if kind != link.Kind.Hello.code() { return }
+    if kind != link.Kind.Hello.code() || body.len > SHORT { return }
     let h = (try std.json.decode_bytes<link.Hello>(body)).ok() ?? return
     if h.v != link.VERSION { return }
     match h.role {
@@ -136,36 +152,50 @@ fn Keeper.ask(mut k: Keeper, mut io: net.Io, i: u64, kind: u8, id: u64, body: [u
     if id > OWN { k.lines[i].over = true; return }
     match move link.ask_of(kind, (k.lines[i].serial << OWN_BITS) | id, body) {
         .Some(.Start { id: whole, req }) => {
+            if too_much(k.lines[i], req) is .Some(why) {
+                k.answer(i, .Failed { id: whole, kind: .TooLarge, message: move why }, id)
+                return
+            }
+            k.names.look(mut io)
             k.lines[i].trust.judge(mut req)
-            if req.dest is .Document | .Frame { k.lines[i].asked.insert(id, req.dest) }
+            let weight = weight(req)
+            if k.lines[i].asked.get_cloned(id) is .Some(old) { k.lines[i].owes -= old.weight }
+            k.lines[i].owes += weight
+            k.lines[i].asked.insert(id, Asked { dest: req.dest, weight })
             io.command(.Start { id: whole, req: move req })
         }
         .Some(.Cookie { id: whole, url, set, top, above }) =>
             match move k.lines[i].trust.judge_cookie(url, top, above) {
                 .Some((top, above)) => io.command(.Cookie { id: whole, url: move url, set: move set, top: move top,
                     above: move above })
-                .None => link.put_event(mut k.lines[i].outbox, .Cookies { id: whole, text: "" }, id, "")
+                .None => k.answer(i, .Cookies { id: whole, text: "" }, id)
             }
         .Some(.WsOpen { id: whole, url, protocols, origin, .. }) => {
+            k.names.look(mut io)
             let origin = k.lines[i].trust.judge_origin(origin)
             io.command(.WsOpen { inspect: false, id: whole, url: move url, protocols: move protocols,
                 origin: move origin })
         }
         .Some(c) => io.command(move c)
         .None => {
-            if kind is .Cookie {
-                link.put_event(mut k.lines[i].outbox, .Cookies { id: net.ReqId { raw: id }, text: "" }, id, "")
-            } else if kind is .Start | .WsOpen {
-                link.put_event(mut k.lines[i].outbox, .Failed { id: net.ReqId { raw: id }, kind: .Protocol,
-                    message: "lood-net could not read the request" }, id, "")
+            if kind is .Cookie { k.answer(i, .Cookies { id: net.ReqId { raw: id }, text: "" }, id) }
+            else if kind is .Start | .WsOpen {
+                k.answer(i, .Failed { id: net.ReqId { raw: id }, kind: .Protocol,
+                    message: "lood-net could not read the request" }, id)
             }
         }
     }
 }
 
+/// Put an answer behind what waits for a page.
+fn Keeper.answer(mut k: Keeper, i: u64, e: net.Event, id: u64, ticket: str = "") {
+    link.put_event(mut k.lines[i].outbox, e, id, ticket)
+    if k.lines[i].outbox.len() > FULL && !k.lines[i].full { k.lines[i].full = true; k.filled = true }
+}
+
 /// A window asks. There is one thing it can ask for, and that waits until what the network has said is in the file.
 fn Keeper.order(mut k: Keeper, i: u64, kind: u8, id: u64, body: [u8]) {
-    if kind != link.Kind.Order.code() { return }
+    if kind != link.Kind.Order.code() || body.len > SHORT { return }
     let o = (try std.json.decode_bytes<link.Order>(body)).ok() ?? link.Order {}
     k.orders.push((k.lines[i].serial, id, if o.op == "forget" { .Some(net.lower(o.site)) } else { .None }))
 }
@@ -205,11 +235,13 @@ fn Keeper.deliver(mut k: Keeper, mut io: net.Io, events: std.sync.Channel<net.Ev
         let Some(i) = k.find(whole >> OWN_BITS) else { continue }
         let id = whole & OWN
         let ticket = ""
-        if e is .Head { head, .. } && k.lines[i].asked.get_cloned(id) is .Some(dest) {
-            ticket = k.lines[i].trust.delivered(k.key, dest, head.url)
+        if e is .Head { head, .. } && k.lines[i].asked.get_cloned(id) is .Some(asked) {
+            ticket = k.lines[i].trust.delivered(k.key, asked.dest, head.url)
         }
-        if e is .Head { .. } | .Failed { .. } { let _ = k.lines[i].asked.remove(id) }
-        link.put_event(mut k.lines[i].outbox, e, id, ticket)
+        if e is .Done { .. } | .Failed { .. } && k.lines[i].asked.remove(id) is .Some(asked) {
+            k.lines[i].owes -= asked.weight
+        }
+        k.answer(i, e, id, ticket)
     }
 }
 
@@ -226,7 +258,8 @@ fn Keeper.send(mut k: Keeper, mut io: net.Io) -> bool needs { std.os.Libc, std.s
                 .All => {}
                 .Turn => more = true
                 .Blocked => k.lines[i].blocked = true
-                .Dead => { k.lines[i].over = true; continue }
+                // It may have said something before it went, a cookie for example.
+                .Dead => { if k.lines[i].left { k.lines[i].outbox.clear() } else { k.lines[i].over = true; continue } }
             }
         }
         let size = k.lines[i].outbox.len()
@@ -364,11 +397,14 @@ fn Keeper.serve(mut k: Keeper, mut io: net.Io, events: std.sync.Channel<net.Even
         k.deliver(mut io, events)
         k.obey(mut io)
         let more = k.send(mut io)
+        k.filled = false
         k.hold(mut io)
+        trim_copies(mut io)
         for i in 0..k.lines.len_linear() { if k.lines[i].over { k.part(mut io, i) } }
         io.now = std.sys.Clock.now()
         let at = std.num.min(io.next, k.next())
         if !k.held.is_empty() { at = std.num.min(at, io.now + HELD_NS) }
+        for i in 0..k.lines.len_linear() { if k.lines[i].left && !k.lines[i].full { more = true } }
         let idle = !more && io.dirty.is_empty() && std.sync.Channel.len(events) == 0
         let wait: Option<u64> = if !idle { .Some(0) } else if at == std.u64.MAX { .None } else {
             .Some(if at > io.now { at - io.now } else { 0 })
@@ -380,10 +416,21 @@ fn Keeper.serve(mut k: Keeper, mut io: net.Io, events: std.sync.Channel<net.Even
         }
         io.now = std.sys.Clock.now()
         io.unix = std.sys.Clock.wall().ns / 1_000_000_000
+        for i in 0..k.lines.len_linear() {
+            if k.lines[i].left && !k.lines[i].full { k.obey_frames(mut io, i, events) }
+        }
+        let done: u64 = 0
         for e in evs {
             let t = e.token.raw
             if t == std.u64.MAX { continue }
-            if (t & net.TOKEN_CONN) != 0 { k.served(mut io, t, e) }
+            if (t & net.TOKEN_CONN) != 0 {
+                k.served(mut io, t, e)
+                // So that it shows at once when a page has enough. A round of hundreds of connections brings a lot.
+                if std.sync.Channel.len(events) > 0 { k.deliver(mut io, events) }
+                if k.filled { k.filled = false; k.hold(mut io) }
+                done += 1
+                if done % 32 == 0 { trim_copies(mut io) }
+            }
             else if (t & net.TOKEN_DNS) != 0 { io.dns_event(t & 0xffff_ffff, ((t >> 32) & 0xff_ffff).to_u32()) }
             else if t == TOKEN_EAR { k.greet(mut io, ear) }
             else if t == TOKEN_SIGNAL {
@@ -391,7 +438,7 @@ fn Keeper.serve(mut k: Keeper, mut io: net.Io, events: std.sync.Channel<net.Even
             }
             else if (t & TOKEN_LINE) != 0 && k.find(t & SERIALS) is .Some(i) {
                 if e.writable { k.lines[i].blocked = false }
-                if e.readable { k.hear(mut io, i) } else if e.hangup || e.error { k.lines[i].over = true }
+                if e.readable { k.hear(mut io, i, events) } else if e.hangup || e.error { k.lines[i].over = true }
             }
         }
         if !k.held.is_empty() { k.hold(mut io) }

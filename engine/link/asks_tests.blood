@@ -30,9 +30,26 @@ test "a request arrives as it was asked" {
     assert r.referer_policy == "origin" && r.force_preflight && r.non_replayable && r.top == req.top
         && r.above == req.above
     assert r.cache == .Reload && r.timeout_ms == 77 && r.stream
-    assert r.chain.secure_context && r.chain.form_submission && r.chain.dropped_body && r.chain.hops == 3
-        && r.chain.rel == .Cross
-    assert r.chain.tainted && r.chain.cors && r.chain.end_ns == 9
+    assert r.chain.secure_context && r.chain.form_submission
+}
+
+test "a page doesn't say where a request has been before" {
+    let chain = net.Chain { dropped_body: true, hops: std.u32.MAX, rel: .Cross, tainted: true, cors: true, end_ns: 9 }
+    let .Some(.Start { req: r, .. }) = there_and_back(.Start { id: net.ReqId { raw: 5 },
+        req: net.Request { url: "http://a.test/", chain } }) else { assert false; return }
+    assert !r.chain.dropped_body && r.chain.hops == 0 && r.chain.rel == .Same && !r.chain.tainted && !r.chain.cors
+    assert r.chain.end_ns == 0
+}
+
+test "what would take long to read is no command" {
+    let long = std.text.repeat("x", MAX_WORDS)
+    assert there_and_back(.Start { id: net.ReqId { raw: 5 }, req: net.Request { url: long.clone() } }) is .None
+    assert there_and_back(.Cookie { id: net.ReqId { raw: 5 }, url: "http://a.test/", set: move long,
+        top: "" }) is .None
+    let body: Vec<u8> = []
+    for _ in 0..MAX_WORDS + 1 { body.push(7) }
+    assert there_and_back(.Start { id: net.ReqId { raw: 5 }, req: net.Request { url: "http://a.test/",
+        body: move body } }) is .Some(.Start { .. })
 }
 
 test "what comes without cookies of its own isn't given any" {
