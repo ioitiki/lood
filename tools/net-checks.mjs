@@ -14,9 +14,11 @@
 import http from 'node:http'
 import http2 from 'node:http2'
 import net from 'node:net'
+import dgram from 'node:dgram'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import zlib from 'node:zlib'
 import { createHash } from 'node:crypto'
 import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
@@ -74,6 +76,16 @@ onload = () => { document.title = 'loaded ' + Math.round(performance.now()) }
 <script src="/file.js?${i}"></script><img src="/file.svg?${i}" width="30" height="30">`).join('')}<p>Many files</p>`
 const drawing = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 30 30"><path d="M3 3h24v24z" fill="#28c"/></svg>'
 const block = Buffer.alloc(65536, 'lood '.repeat(13))
+// Bodies that are made once, when somebody first asks for them.
+const made = new Map()
+const once = (key, make) => { if (!made.has(key)) made.set(key, make()); return made.get(key) }
+const quick = { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } }
+const packers = { gzip: zlib.gzipSync, deflate: zlib.deflateSync, br: (b) => zlib.brotliCompressSync(b, quick),
+  ...(zlib.zstdCompressSync ? { zstd: zlib.zstdCompressSync } : {}) }
+const long = () => Array.from({ length: 20000 }, (_, i) => `${i} a line that is like the others \u00e9\n`).join('')
+// What a server can send in few bytes: 60 MB of nothing.
+const bomb = () => zlib.gzipSync(Buffer.alloc(60_000_000))
+const files = new Map()
 // Sends so many of them, as fast as they are taken.
 function pour(res, left) {
   while (left > 0) { left--; if (!res.write(block)) return res.once('drain', () => pour(res, left)) }
@@ -116,10 +128,27 @@ const server = http.createServer(async (req, res) => {
     case '/big': {
       const blocks = +url.searchParams.get('mb') * 16
       res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': blocks * block.length,
-        'cache-control': 'no-store', 'access-control-allow-origin': '*' })
+        'cache-control': url.searchParams.get('keep') ?? 'no-store', 'access-control-allow-origin': '*' })
       return pour(res, blocks)
     }
     case '/small': return answer(`small ${url.search}`)
+    case '/move': return answer('', { location: url.searchParams.get('to') }, 302)
+    case '/bomb':
+      return answer(once('bomb', bomb), { 'content-type': 'image/png', 'content-encoding': 'gzip' })
+    // Long, and whoever has it must ask each time whether it is still good. It always is.
+    case '/still':
+      if (req.headers['if-none-match'] === '"1"') return answer('', { etag: '"1"' }, 304)
+      return answer(once('still', () => Buffer.alloc(20 * 1048576, 's')), { etag: '"1"', 'cache-control': 'no-cache' })
+    // The same however it is packed: a page, a script that sets a variable, or a long text.
+    case '/packed': {
+      const { as, kind = 'plain', kept, torn } = Object.fromEntries(url.searchParams)
+      const what = { html: () => talking, javascript: () => `var said = '${as} \u00e9'`, plain: long }[kind]
+      const body = once(`${kind} ${as}`, () => packers[as](what()))
+      return answer(torn ? Buffer.concat([body.subarray(0, 10), Buffer.alloc(900, 7)]) : body, {
+        'content-type': `text/${kind};charset=utf-8`, 'content-encoding': as,
+        ...(kept ? { 'cache-control': 'max-age=1000' } : {}) })
+    }
+    case '/file': return answer(files.get(url.search) ?? '', { 'content-type': 'application/pkix-cert' })
     case '/many': return answer(many, html)
     case '/file.css': return answer(`.c${url.search.slice(1)} { color: #123456 }\n`.repeat(40),
       { 'content-type': 'text/css' })
@@ -159,10 +188,12 @@ server.on('upgrade', (req, socket) => {
     }
   })
 })
+// Answer them, and say how many there were.
 const release = async (query) => {
   const all = await until(`/slow${query} to be asked for`, () => waiting.get(query))
   waiting.delete(query)
   for (const go of all) go()
+  return all.length
 }
 
 // ---- the programs
@@ -372,6 +403,23 @@ class Raw {
   async forget(site) { return JSON.parse(await this.one(KIND.order, { op: 'forget', site })) }
   close() { this.conn.destroy() }
 }
+const httpPort = () => server.address().port
+// Where a Linux keeps the certificates it trusts. A check puts a list of its own in its place.
+const trusted = () => os.platform() === 'linux' && ['/etc/ssl/certs/ca-certificates.crt',
+  '/etc/pki/tls/certs/ca-bundle.crt', '/etc/ssl/ca-bundle.pem', '/etc/ssl/cert.pem'].find((f) => fs.existsSync(f))
+// Make `name.key` and `name.crt` in a folder, for a host or for somebody who signs.
+const certificate = (dir, name, ...more) => spawnSync('openssl', ['req', '-x509', '-nodes', '-days', '2',
+  '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-subj', `/CN=${name}`, '-keyout', path.join(dir, `${name}.key`),
+  '-out', path.join(dir, `${name}.crt`), ...more]).status === 0
+const signed = (dir, by) => ['-CA', path.join(dir, `${by}.crt`), '-CAkey', path.join(dir, `${by}.key`)]
+const host = (name) => ['-addext', `subjectAltName=DNS:${name}`, '-addext', 'basicConstraints=critical,CA:FALSE']
+const secure = async (dir, name, answer) => {
+  const [key, cert] = ['key', 'crt'].map((x) => fs.readFileSync(path.join(dir, `${name}.${x}`)))
+  const s = http2.createSecureServer({ key, cert }, answer).on('error', () => {})
+  await new Promise((r) => s.listen(0, '127.0.0.1', r))
+  return s
+}
+const soon = (what, got) => Promise.race([got, sleep(5000).then(() => ({ failed: `no answer ${what}` }))])
 const middle = (all, at = 1 / 2) => [...all].sort((a, b) => a - b)[Math.floor(all.length * at)]
 const memory = (child) => +/VmRSS:\s+(\d+)/.exec(fs.readFileSync(`/proc/${child.pid}/status`, 'latin1'))[1] / 1024
 // What a program has used of a processor, in ms.
@@ -545,6 +593,11 @@ const checks = {
     const opened = await until('the socket to open', () => asked.find((a) => a.startsWith(`WS ${p.host('b')}/ws-bad`)))
     same('a socket from nowhere', opened.split(' ').slice(2), ['null', ''])
     same('no files', (await bad.get('file:///etc/passwd')).failed?.kind, 'Blocked')
+    // How often a request was redirected is counted here, and no page can have it counted past the end.
+    for (const chain of [{ hops: 4294967295 }, { rel: 'Cross', tainted: true, cors: true, end_ns: 1 }]) {
+      const moved = await bad.get(`${mine}/move?to=/who`, { referrer: `${mine}/page`, chain })
+      same('a request that says it was redirected before', moved.failed ?? moved.text, 'own=1')
+    }
     // Lists of cookies, settings, orders of a window and words nobody knows: none of it is answered, or does anything.
     const before = bad.heard.length
     for (let kind = 8; kind < 256; kind++) bad.say(kind, 7000 + kind, { op: 'forget', site: '' })
@@ -715,30 +768,249 @@ const checks = {
     holds('it is still there', p.net.over === undefined)
   },
 
+  // What a page asked for as a whole isn't gathered for it, and what is packed isn't unpacked for it: both would cost
+  // everybody, and a server needs to send only little for it.
+  async whole(p) {
+    if (os.platform() !== 'linux') return 'skipped: not Linux'
+    await p.start()
+    const a = await p.raw(), b = await p.raw(), referrer = `${p.site()}/page`
+    for (const r of [a, b]) await r.visit(referrer)
+    const whole = { stream: false, referrer, mode: 'Cors', credentials: 'Omit' }
+    const most = async (until) => {
+      let all = 0
+      while (!await Promise.race([until.then(() => true), sleep(20)])) {
+        await b.visit(`${p.site('b')}/small`)
+        all = Math.max(all, memory(p.net))
+      }
+      return Math.round(all)
+    }
+    // Ask, don't read for a while, and then do.
+    const big = async (what, n, size, url) => {
+      const all = Array.from({ length: n }, (_, i) => a.get(url(i), whole))
+      a.conn.pause()
+      const before = await most(sleep(1500))
+      a.conn.resume()
+      const after = await most(Promise.all(all))
+      same(what, (await Promise.all(all)).map((r) => r.failed ?? r.bytes), Array(n).fill(size * 1048576))
+      holds(`${what}: it uses ${before} MB, and ${after} MB when they are read`, Math.max(before, after) < 400)
+      return `${Math.max(before, after)} MB for ${n * size} MB ${what}`
+    }
+    const notes = []
+    // From three servers, and the cache could have it all.
+    notes.push(await big('of answers', 15, 50, (i) => `${p.site(`w${i % 3}`)}/big?mb=50&keep=max-age=1000&${i}`))
+    // The same one over and over, which is there already: once as it is, and once to be asked about.
+    await a.get(`${p.site()}/big?mb=40&keep=max-age=1000`, whole)
+    notes.push(await big('of one copy', 20, 40, () => `${p.site()}/big?mb=40&keep=max-age=1000`))
+    await a.get(`${p.site()}/still`, whole)
+    notes.push(await big('of an old copy', 35, 20, () => `${p.site()}/still`))
+    // And what is long only when it is unpacked.
+    const from = used(p.net)
+    const packed = Promise.all(Array.from({ length: 30 }, (_, i) => a.get(`${p.site()}/bomb?${i}`, whole)))
+    const little = await most(packed)
+    const worked = used(p.net) - from
+    same('what is packed', (await packed).map((r) => r.failed ?? r.head.status), Array(30).fill(200))
+    holds(`what is packed costs ${little} MB and ${worked} ms`, little < 400 && worked < 500)
+    p.note = `${notes.join(', ')}, and ${worked} ms for 1800 MB that come packed`
+  },
+
+  // However an answer is packed, a page has what was meant: as it comes or whole, from the server or from the cache.
+  async packed(p) {
+    await p.start()
+    const a = await p.tab(`${p.site()}/packed?as=gzip&kind=html`), b = await p.tab(`${p.site()}/page`)
+    const size = long().length
+    for (const as of Object.keys(packers)) {
+      for (const t of [a, b]) {
+        const url = `/packed?as=${as}&kept=1`
+        const got = await t.run(`const all = await text('${url}')
+          const xhr = new XMLHttpRequest()
+          xhr.open('GET', '${url}&xhr')
+          await new Promise((r) => { xhr.onloadend = r; xhr.send() })
+          const script = document.createElement('script')
+          script.src = '${url}&kind=javascript'
+          await new Promise((r, no) => { script.onload = r; script.onerror = no; document.head.append(script) })
+          return [all.length, all.slice(-37), xhr.responseText === all, said]`)
+        same(as, got, [size, '19999 a line that is like the others \u00e9\n'.slice(-37), true, `${as} \u00e9`])
+      }
+      const count = asked.filter((x) => x.startsWith(`GET ${p.host()}/packed?as=${as}&kept=1`)).length
+      same(`how often ${as} was asked for`, count, 3)
+      const torn = await a.run(`return text('/packed?as=${as}&torn=1').catch((e) => e.name)`)
+      same(`${as} that is broken`, torn, 'TypeError')
+    }
+    same('the page goes on', await a.run("return text('/small?on')"), 'small ?on')
+  },
+
+  // No page can take all connections, neither those to one server nor those there are in all.
+  async share(p) {
+    await p.start()
+    const a = await p.raw(), b = await p.raw(), referrer = `${p.site()}/page`
+    for (const r of [a, b]) await r.visit(referrer)
+    const six = Array.from({ length: 8 }, () => a.get(`${p.site()}/slow?six`, { referrer }))
+    await until('as many as one page may have', () => waiting.get('?six')?.length === 6)
+    const beside = await soon('beside six to the same server', b.get(`${p.site()}/small`, { referrer }))
+    same('another page', beside.failed ?? beside.text, 'small ')
+    same('a page has six', waiting.get('?six').length, 6)
+    await release('?six')
+    await until('the rest', () => waiting.get('?six')?.length === 2)
+    await release('?six')
+    same('all of them', (await Promise.all(six)).map((r) => r.failed ?? r.text), Array(8).fill('slow '))
+    // And now to so many servers that it would have all there are.
+    const open = { mode: 'Cors', credentials: 'Omit', referrer }
+    const many = Array.from({ length: 600 }, (_, i) => a.get(`${p.site(`n${i % 100}`)}/slow?many`, open))
+    await until('hundreds', () => waiting.get('?many')?.length >= 500)
+    await sleep(300)
+    const most = waiting.get('?many').length
+    holds(`${most} are less than all`, most < 600)
+    const other = await soon('beside hundreds', b.visit(`${p.site('b')}/small`))
+    same('another page beside hundreds', other.failed ?? other.text, 'small ')
+    for (let n = 0; n < 600;) n += await release('?many')
+    same('none was forgotten', (await Promise.all(many)).filter((r) => r.text !== 'slow '), [])
+  },
+
+  // One request can't keep everybody waiting, however much it says, nor can many.
+  async wordy(p) {
+    await p.start()
+    const a = await p.raw(), b = await p.raw(), referrer = `${p.site()}/page`
+    for (const r of [a, b]) await r.visit(referrer)
+    const took = []
+    let over = false
+    const beside = (async () => {
+      while (!over) {
+        const t = performance.now()
+        await b.visit(`${p.site('b')}/small`)
+        took.push(performance.now() - t)
+        await sleep(5)
+      }
+    })()
+    const headers = (n) => Array.from({ length: n }, (_, i) => ({ name: `x${i}`, value: '1' }))
+    const from = os.platform() === 'linux' && used(p.net)
+    const some = await a.get(`${p.site()}/small?some`, { referrer, headers: headers(300) })
+    same('with 300 headers', some.failed ?? some.text, 'small ?some')
+    const lots = await a.get(`${p.site()}/small?lots`, { referrer, headers: headers(20000) })
+    same('with 20000', lots.failed?.kind, 'TooLarge')
+    const wide = await a.get(`${p.site()}/small?wide`,
+      { referrer, headers: [{ name: 'x', value: 'y'.repeat(300000) }] })
+    same('with a long one', wide.failed?.kind, 'TooLarge')
+    const many = await Promise.all(Array.from({ length: 3000 }, (_, i) => a.get(`${p.site()}/file.js?${i}`,
+      { referrer, cache: 'OnlyIfCached' })))
+    same('many at once', [...new Set(many.map((r) => r.failed?.kind))], ['NotFound'])
+    over = true
+    await beside
+    if (os.platform() === 'linux') {
+      const worked = used(p.net) - from
+      holds(`it worked for ${worked} ms`, worked < 1500)
+    }
+    p.note = `beside it another page had its answer after ${middle(took).toFixed(1)} ms, ${Math.max(...took).toFixed(0)} `
+      + 'ms at most'
+  },
+
+  // Who hangs up at once is asked again, but not without a pause.
+  async rude(p) {
+    await p.start()
+    const a = await p.tab(`${p.site()}/page`)
+    await p.kill()
+    fs.rmSync(p.sock, { force: true })
+    let came = 0
+    const rude = net.createServer((c) => { came++; c.on('error', () => {}).on('data', () => c.destroy()) })
+    await new Promise((r) => rude.listen(p.sock, r))
+    await sleep(2000)
+    await new Promise((r) => { rude.close(r) })
+    holds(`it came ${came} times in 2 s`, came > 2 && came < 30)
+    await p.start()
+    same('and it finds the next one', await a.run("return text('/who')"), '')
+  },
+
+  // What couldn't be read at the start can't be forgotten either, and nobody is told that it was.
+  async unread(p) {
+    if (process.getuid() === 0) return 'skipped: nothing is closed to root'
+    await p.start()
+    await (await p.raw()).visit(`${p.site()}/in`)
+    await p.stop()
+    fs.chmodSync(p.cookies, 0)
+    await p.start()
+    const w = await p.raw({ v: 1, role: 'window' })
+    same('all of it', await w.forget(''), { ok: false })
+    same('one site', await w.forget(p.host()), { ok: false })
+    await p.stop()
+    fs.chmodSync(p.cookies, 0o600)
+    await p.start()
+    same('it is as it was', (await (await p.raw()).visit(`${p.site()}/who`)).text, 'sid=secret; strict=yes; name=Ada')
+  },
+
+  // Who moves to another network is told of other name servers, and `lood-net` is still the same. It needs a network
+  // and an /etc of its own, where these checks run once more.
+  async names(p) {
+    if (!process.env.LOOD_CHECKS_ETC) {
+      if (os.platform() !== 'linux') return 'skipped: not Linux'
+      const etc = path.join(p.dir, 'etc')
+      fs.mkdirSync(etc)
+      const inside = program('unshare', ['-rmn', 'sh', '-c',
+        'ip link set lo up && mount --bind "$0" /etc && echo ready >&2 && exec "$@" >&2', etc, process.execPath,
+        fileURLToPath(import.meta.url), '--net', opt.net, '--page', opt.page, 'names'], { LOOD_CHECKS_ETC: etc })
+      const how = await inside.ended
+      if (!inside.said.startsWith('ready')) return `skipped: ${inside.said.trim()}`
+      if (how !== 0) throw new Error(inside.said.replace('ready', '').trim())
+      return
+    }
+    // It knows these names, and no other.
+    const server = (address, names) => new Promise((ok) => {
+      const s = dgram.createSocket('udp4'), heard = []
+      s.on('message', (m, from) => {
+        let at = 12
+        const name = []
+        while (m[at]) { name.push(m.toString('latin1', at + 1, at + 1 + m[at])); at += 1 + m[at] }
+        const asks = m.subarray(12, at + 5), a = m.readUInt16BE(at + 1) === 1, known = names.includes(name.join('.'))
+        heard.push(name.join('.'))
+        const head = Buffer.from([m[0], m[1], 0x81, known ? 0x80 : 0x83, 0, 1, 0, known && a ? 1 : 0, 0, 0, 0, 0])
+        const body = known && a ? [0xc0, 12, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4, 127, 0, 0, 1] : []
+        s.send(Buffer.concat([head, asks, Buffer.from(body)]), from.port, from.address)
+      }).bind(53, address, () => ok({ heard, close: () => s.close() }))
+    })
+    const write = (file, text) => {
+      fs.writeFileSync(path.join('/etc', `${file}.new`), text)
+      fs.renameSync(path.join('/etc', `${file}.new`), path.join('/etc', file))
+    }
+    write('resolv.conf', 'nameserver 127.0.0.11\n')
+    const first = await server('127.0.0.11', ['one.test'])
+    await p.start()
+    const a = await p.raw()
+    const see = async (name) => {
+      const r = await a.visit(`http://${name}:${httpPort()}/small`)
+      return r.failed?.kind ?? r.text
+    }
+    same('a name', await see('one.test'), 'small ')
+    same('one nobody knows', await see('two.test'), 'Dns')
+    const second = await server('127.0.0.22', ['one.test', 'two.test'])
+    first.close()
+    write('resolv.conf', 'nameserver 127.0.0.22\n')
+    same('what the next one knows', await see('two.test'), 'small ')
+    same('what both know', await see('one.test'), 'small ')
+    holds('is asked for again', second.heard.includes('one.test'))
+    same('one that isn\'t there', await see('three.test'), 'Dns')
+    write('hosts', '127.0.0.1 three.test\n')
+    same('one that somebody wrote down', await see('three.test'), 'small ')
+    second.close()
+  },
+
   // Over HTTP/2 all pages share one connection to a server, and that can't wait for one of them. Needs a certificate
   // that `lood-net` trusts, and so a list of its own in place of the system's.
   async together(p) {
-    const list = ['/etc/ssl/certs/ca-certificates.crt', '/etc/pki/tls/certs/ca-bundle.crt', '/etc/ssl/ca-bundle.pem',
-      '/etc/ssl/cert.pem'].find((f) => fs.existsSync(f))
-    if (os.platform() !== 'linux' || !list) return 'skipped: no list of certificates to put another in place of'
-    const [key, cert, rootKey, root] = ['key', 'cert', 'root-key', 'root'].map((f) => path.join(p.dir, f))
-    const make = (name, key, cert, ...more) => spawnSync('openssl', ['req', '-x509', '-nodes', '-days', '2',
-      '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-subj', `/CN=${name}`, '-keyout', key, '-out', cert,
-      ...more]).status === 0
-    const signed = ['-CA', root, '-CAkey', rootKey, '-addext', `subjectAltName=DNS:${p.host()}`,
-      '-addext', 'basicConstraints=critical,CA:FALSE']
-    if (!make('checks', rootKey, root) || !make(p.host(), key, cert, ...signed)) {
-      return 'skipped: openssl makes no certificates'
-    }
+    const list = trusted()
+    if (!list) return 'skipped: no list of certificates to put another in place of'
+    const mine = certificate(p.dir, 'checks')
+      && certificate(p.dir, p.host(), ...signed(p.dir, 'checks'), ...host(p.host()))
+    if (!mine) return 'skipped: openssl makes no certificates'
     let lines = 0
-    const secure = http2.createSecureServer({ key: fs.readFileSync(key), cert: fs.readFileSync(cert) }, (req, res) => {
+    const held = []
+    const there = await secure(p.dir, p.host(), (req, res) => {
       if (req.url.startsWith('/big')) pour(res, 50 * 16)
+      else if (req.url.startsWith('/hold')) held.push(res)
       else res.end('small')
-    }).on('session', () => lines++).on('error', () => {})
-    await new Promise((r) => secure.listen(0, '127.0.0.1', r))
-    const site = `https://${p.host()}:${secure.address().port}`
+    })
+    there.on('session', () => lines++)
+    const site = `https://${p.host()}:${there.address().port}`
     try {
-      const no = await p.within('mount --bind "$0" "$1" && shift', [root, fs.realpathSync(list)], p.args())
+      const no = await p.within('mount --bind "$0" "$1" && shift', [path.join(p.dir, 'checks.crt'),
+        fs.realpathSync(list)], p.args())
       if (no) return no
       const a = await p.raw(), b = await p.raw()
       const way = await b.visit(`${site}/small`)
@@ -766,7 +1038,41 @@ const checks = {
       same('it says so', p.net.said.match(/doesn't read what it asked for/g)?.length, 1)
       same('the page can go on', (await a.visit(`${site}/small`)).text, 'small')
       same('one connection', lines, 1)
-    } finally { secure.close() }
+      // Nor can one page have all that fits on the connection.
+      const hold = Array.from({ length: 150 }, () => a.get(`${site}/hold`, { dest: 'Document' }))
+      await until('a hundred', () => held.length >= 100)
+      const other = await soon('beside a hundred', b.visit(`${site}/small`))
+      same('another page beside a hundred', other.failed ?? other.text, 'small')
+      for (let n = 0; n < 150; await sleep(20)) for (const res of held.splice(0)) { n++; res.end('held') }
+      same('none was forgotten', (await Promise.all(hold)).filter((r) => r.text !== 'held'), [])
+    } finally { there.close() }
+  },
+
+  // A server that forgets a certificate between its own and the root says where it is. That it was fetched isn't
+  // forgotten with what sites know of somebody.
+  async between(p) {
+    const list = trusted()
+    if (!list) return 'skipped: no list of certificates to put another in place of'
+    const from = ['-addext', `authorityInfoAccess=caIssuers;URI:${p.site()}/file?${p.name}`]
+    const mine = certificate(p.dir, 'checks')
+      && certificate(p.dir, 'between', ...signed(p.dir, 'checks'), '-addext', 'basicConstraints=critical,CA:TRUE')
+      && certificate(p.dir, p.host(), ...signed(p.dir, 'between'), ...host(p.host()), ...from)
+    if (!mine) return 'skipped: openssl makes no certificates'
+    files.set(`?${p.name}`,
+      spawnSync('openssl', ['x509', '-in', path.join(p.dir, 'between.crt'), '-outform', 'der']).stdout)
+    const there = await secure(p.dir, p.host(), (req, res) => res.end('small'))
+    try {
+      const no = await p.within('mount --bind "$0" "$1" && shift', [path.join(p.dir, 'checks.crt'),
+        fs.realpathSync(list)], p.args())
+      if (no) return no
+      const a = await p.raw(), w = await p.raw({ v: 1, role: 'window' })
+      for (const when of ['at first', 'after all was forgotten']) {
+        const got = await a.visit(`https://${p.host()}:${there.address().port}/`)
+        same(when, got.failed ?? got.text, 'small')
+        same('forgotten', await w.forget(''), { ok: true })
+      }
+      same('fetched once', asked.filter((x) => x === `GET ${p.host()}/file?${p.name}`).length, 1)
+    } finally { there.close() }
   },
 
   // What a page asked for ends with the page, and nobody who comes after it hears of it.
