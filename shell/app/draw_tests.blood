@@ -1558,6 +1558,17 @@ test "the question whether to sign out everywhere stands in the middle of the wi
     }
 }
 
+test "the question says what is lost, on two lines at most" {
+    for word in ["sent or saved", "lost", "stored"] { assert SURE_WORDS.contains(word) }
+    for (w, h) in [(1360.0f32, 860.0f32), (640.0, 420.0)] {
+        let (_s, d) = in_doubt(w, h)
+        let text = sure_key().child("words").child("text")
+        let one = d.scene.rect_of(sure_key().child("words").child("head").child("t")) ?? ui.Rect.zero()
+        let r = d.scene.rect_of(text) ?? ui.Rect.zero()
+        assert one.h > 10.0 && r.h > 10.0 && r.h < one.h * 2.5
+    }
+}
+
 test "a click signs out everywhere, or doesn't" {
     for name in ["yes", "no", "beside", "words"] {
         let (s, d) = in_doubt(1360.0, 860.0)
