@@ -132,6 +132,7 @@ priv fn hang(mut s: St, mut sh: ui.Window, tab: u64, kind: u8, body: Vec<u8>) ne
             if keeps_middle(s.tabs[i].lines, s.tabs[i].iw.to_u64(), lines, w) is .Some(yes) { s.tabs[i].middle = yes }
             s.tabs[i].lines = move lines
             s.tabs[i].img = id
+            s.tabs[i].past = false
             s.tabs[i].iw = w.to_f32()
             s.tabs[i].ih = h.to_f32()
         }
@@ -325,7 +326,11 @@ priv fn window_loop(mut s: St, post: Shared<Mutex<Vec<Post>>>, bell: std.sys.Wak
             }
             let _ = sh.set_cursor(shape)
         })
-        for o in old { if s.now >= o.1 && s.parted is .Some(t) && t.img == o.0 { s.parted = .None } }
+        for o in old {
+            if s.now < o.1 { continue }
+            if s.parted is .Some(t) && t.img == o.0 { s.parted = .None }
+            for i in 0..s.tabs.len() { if s.tabs[i].gone == o.0 { s.tabs[i].gone = ui.ImageId.none() } }
+        }
         old.retain { o => s.now < o.1 }
         for id in s.spent { old.push((id, s.now + SPENT_NS)) }
         s.spent.clear()

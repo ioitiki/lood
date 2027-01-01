@@ -1622,3 +1622,52 @@ test "a sign-out from the start page has the keyboard too" {
     d.key(mut s, .Enter)
     assert !s.sure.open && signs_out(s)
 }
+
+test "under all tabs a picture that goes with a sign-out fades, and what stands for the page comes" {
+    let assert .Some(n) = ui.ExternalSlot.new(1)
+    let (s, d, rows) = five()
+    let i = s.find(rows[4]) ?? 0
+    s.tabs[i].began = true
+    s.tabs[i].site = "row4.com"
+    s.tabs[i].img = ui.ImageId.external(n)
+    s.tabs[i].iw = 948.0
+    s.tabs[i].ih = 784.0
+    d.tell(mut s, .Grid)
+    d.tick(mut s, 2000)
+    let at = grid_tile(rows[4])
+    let pic = at.child("page").child("body").child("pic")
+    assert d.air(pic) > 0.99
+    s.sign_out("row4.com")
+    // The next page has said what its background is.
+    s.tabs[i].bg = 0x123456
+    let (last, steps): (f32, u64) = (1.0, 0)
+    for _i in 0..60u64 {
+        d.tick(mut s, 16)
+        let a = d.air(pic)
+        // Neither gone at once nor in steps that can be seen.
+        assert last - a < 0.3 && a <= last && d.scene.rect_of(at.child("ground")) is .None
+        if a > 0.01 && a < 0.99 { steps += 1 }
+        last = a
+    }
+    assert steps > 4 && d.scene.rect_of(pic) is .None && d.air(at.child("face")) > 0.99
+}
+
+test "a preview that loses its picture fades like any other" {
+    let assert .Some(n) = ui.ExternalSlot.new(1)
+    let (s, d, rows) = five()
+    let i = s.find(rows[4]) ?? 0
+    s.tabs[i].site = "row4.com"
+    s.tabs[i].thumb = ui.ImageId.external(n)
+    s.tabs[i].thumb_w = 480.0
+    s.tabs[i].thumb_h = 300.0
+    d.tell(mut s, .Hint { id: rows[4], y: 300.0 })
+    for _i in 0..60u64 { d.tick(mut s, 16); s.look() }
+    let card = ui.key("root").child("hint").child("card")
+    assert d.air(card) > 0.99
+    let was = d.scene.rect_of(card)
+    s.sign_out("row4.com")
+    d.tick(mut s, 16)
+    assert d.air(card) > 0.3 && off_by(d.scene.rect_of(card) ?? ui.Rect.zero(), was ?? ui.Rect.zero()) < 12.0
+    for _i in 0..60u64 { d.tick(mut s, 16) }
+    assert d.scene.rect_of(card) is .None
+}

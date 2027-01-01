@@ -396,12 +396,15 @@ priv fn tile_page(s: St, mut v: ui.View<Msg>, pal: Pal, t: Tab, q: Tile, to: Hal
     let gone = smooth(0.2, 0.55, q.g)
     if under > 0.004 { tile_stand_in(mut v, pal, t, q.r.w, under, gone, there) }
     let k = q.r.w / to.w
-    if there {
-        v.rect("ground", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(paper(t)), opacity: seen }) })
+    // One that had to go fades from over what stands for the page now.
+    let pic = if !t.img.is_none() { t.img } else if seen > 0.004 { t.gone } else { ui.ImageId.none() }
+    if !t.failed() && !pic.is_none() {
+        // By then the background may be the next page's.
+        if there { v.rect("ground", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(paper(t)), opacity: seen }) }) }
         let own = t.iw / s.win.scale
         let w = mix(q.wide, own, q.g)
         k = w / own
-        shifted(mut v, "page", w, t.lean(to.w, s.win.scale) * q.g) { mut v => v.image_styled("pic", ui.Size { w, h: w * t.ih / t.iw }, t.img, v.style(ui.Style { opacity: seen })) }
+        shifted(mut v, "page", w, t.lean(to.w, s.win.scale) * q.g) { mut v => v.image_styled("pic", ui.Size { w, h: w * t.ih / t.iw }, pic, v.style(ui.Style { opacity: seen })) }
     }
     // What lies on the picture is as large as that, and only there when it is nearly a page.
     let marks = smooth(0.5, 1.0, q.g)

@@ -32,6 +32,9 @@ pub struct Tab {
     iw: f32 = 0.0
     ih: f32 = 0.0
     iscale: f32 = 1.0
+    /// That picture is of someone who has signed out since. And one that had to go, while it fades.
+    past: bool = false
+    gone: ui.ImageId = ui.ImageId.none()
     /// Some lines of it, and whether the page keeps its content in the middle when its width changes.
     lines: Vec<u8> = []
     middle: bool = false
@@ -654,10 +657,17 @@ priv fn St.keep_finds(mut s: St) {
     }
 }
 
-priv fn St.forget_pictures(mut s: St, i: u64) {
-    if !s.tabs[i].img.is_none() { s.spent.push(s.tabs[i].img) }
-    if !s.tabs[i].thumb.is_none() { s.spent.push(s.tabs[i].thumb) }
+fn St.forget_pictures(mut s: St, i: u64) {
+    s.forget_small(i)
+    s.tabs[i].past = false
+    if s.tabs[i].img.is_none() { return }
+    s.spent.push(s.tabs[i].img)
+    s.tabs[i].gone = s.tabs[i].img
     s.tabs[i].img = ui.ImageId.none()
+}
+
+fn St.forget_small(mut s: St, i: u64) {
+    if !s.tabs[i].thumb.is_none() { s.spent.push(s.tabs[i].thumb) }
     s.tabs[i].thumb = ui.ImageId.none()
 }
 
@@ -729,6 +739,7 @@ const DOCK_NS: u64 = 700_000_000
 fn St.follow(mut s: St) {
     // One sidebar takes the place of the other, and with it goes what the pointer holds there: not while it does.
     if s.docks && s.drag is .None && s.naming is .None && s.now >= s.dock_at + DOCK_NS { s.docks = false }
+    for i in 0..s.tabs.len() { if s.tabs[i].past && !s.on_show(s.tabs[i].id) { s.forget_pictures(i) } }
     s.bring_into_view()
     s.keep_grid()
     s.unsee_asks()

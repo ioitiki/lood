@@ -21,8 +21,10 @@ fn St.sign_out(mut s: St, site: str) {
 priv fn St.end_pages(mut s: St, site: str) {
     for i in 0..s.tabs.len() {
         let t: view Tab = s.tabs[i]
-        if !t.live || t.held || t.url == "" { continue }
-        if site == "" || t.site == site { s.renew(i) }
+        if t.held || t.url == "" { continue }
+        // One that ended by itself has left its pictures, and nothing else.
+        if !t.live { if site == "" || t.site == site { s.forget_pictures(i) } }
+        else if site == "" || t.site == site { s.renew(i) }
         // What someone does elsewhere by now isn't to be lost for it. There is time for that when the tab comes back.
         else if t.has_been(site) && !t.stale.contains(site) { s.tabs[i].stale.push(site.clone()) }
     }
@@ -31,6 +33,9 @@ priv fn St.end_pages(mut s: St, site: str) {
 /// The page of a tab ends, whatever it has to say to that, and another is to start at the same address.
 fn St.renew(mut s: St, i: u64) {
     s.orders.push(.Close { tab: s.tabs[i].id })
+    // Nobody is to see any more who was signed in, neither among all tabs nor on coming back. Only the page on show keeps
+    // its picture until the next one is there, or it would flash.
+    if s.on_show(s.tabs[i].id) && s.tabs[i].error == "" { s.forget_small(i); s.tabs[i].past = true } else { s.forget_pictures(i) }
     s.rest(i)
     s.tabs[i].held = true
     s.tabs[i].loading = true

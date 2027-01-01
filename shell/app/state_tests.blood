@@ -2789,6 +2789,59 @@ test "when nothing is kept the pages start anew all the same, and when it didn't
     }
 }
 
+/// Every tab has a large and a small picture of its own.
+priv fn pictured(mut s: St) {
+    for i in 0..s.tabs.len() {
+        s.tabs[i].img = large_of(s.tabs[i].id)
+        s.tabs[i].thumb = small_of(s.tabs[i].id)
+        s.tabs[i].thumb_w = 480.0
+        s.tabs[i].thumb_h = 300.0
+    }
+}
+
+priv fn large_of(id: u64) -> ui.ImageId { ui.ImageId { raw: 100 + id.to_u32() } }
+priv fn small_of(id: u64) -> ui.ImageId { ui.ImageId { raw: 200 + id.to_u32() } }
+
+/// Which pictures a tab has: L the large one, S the small one.
+priv fn pictures_of(s: St, id: u64) -> str {
+    let t = s.tabs[s.find(id) ?? 0]
+    "${if t.img.is_none() { "" } else { "L" }}${if t.thumb.is_none() { "" } else { "S" }}"
+}
+
+test "once signed out, nothing shows what was there, and the page on show doesn't flash" {
+    let (s, ids) = signed_in()
+    pictured(mut s)
+    s.sign_out("site0.com")
+    // Of the one behind both go, and the one on show keeps what it shows until its next picture comes.
+    assert pictures_of(s, ids[0]) == "" && pictures_of(s, ids[2]) == "L" && pictures_of(s, ids[1]) == "LS"
+    for x in [large_of(ids[0]), small_of(ids[0]), small_of(ids[2])] { assert s.spent.contains(x) }
+    assert s.spent.len() == 3 && !s.has_look(ids[0])
+    // Nobody waits for that one any longer, so it isn't there when someone comes back.
+    send(mut s, .Pick { id: ids[1] })
+    assert pictures_of(s, ids[2]) == "" && s.spent.contains(large_of(ids[2]))
+    // What came since is of the page that is there now.
+    let _ = answers(mut s, "site0.com", .Failed)
+    pictured(mut s)
+    for id in [ids[0], ids[2], ids[1]] { send(mut s, .Pick { id }) }
+    for id in ids { assert pictures_of(s, id) == "LS" }
+}
+
+test "nor does a page that crashed or didn't load" {
+    for k in 0..2u64 {
+        let (s, ids) = signed_in()
+        pictured(mut s)
+        for id in ids {
+            let i = s.find(id) ?? 0
+            s.tabs[i].live = k == 1
+            s.tabs[i].error = "no"
+        }
+        s.sign_out("")
+        // Loaded again it would come from under the sign that it failed.
+        for id in ids { assert pictures_of(s, id) == "" }
+        assert done_to(s).len() == (if k == 1 { 4 } else { 1 })
+    }
+}
+
 test "a sign-out that is done after all ends the pages that had come back" {
     let (s, ids) = signed_in()
     s.sign_out("site1.co.uk")
