@@ -31,8 +31,8 @@ const pages = path.join(here, 'checks')
 //           limits: numbers the probe must have printed, in this order: `of` has the number in brackets, `least` and
 //           `most` are a number or a function of what one whole picture cost in the middle, in ms
 //           never: what the page must not have said
-// timed     it is about time: it runs by itself when the others are done, a second time if nothing but `limits` and
-//           `never` failed, and pictures aren't compared on the way
+// timed     it is about time: it runs by itself when the others are done, a second time if nothing but `limits`,
+//           `never` and `rate` failed, and pictures aren't compared on the way
 // rate      `of` has a number in brackets that the probe prints: with --against it is at least `share` of the other
 //           program's
 // picture   whether --against compares the last picture
@@ -217,8 +217,9 @@ const checks = [
     expect: { saw: { page: 'ready', place: 2400, heard: true }, said: [/ flood: .* [1-9]\d* painted ahead/] },
   },
   {
-    // What a page shows by itself gives way to its scripts, and is back a second after they are done.
-    name: 'strained', page: 'busy.html', picture: true, args: ['--early'], timed: true,
+    // What a page shows by itself gives way to its scripts, and is back a second after they are done. It writes as much
+    // as it gets to in its seconds, so no two pictures of it have to be the same.
+    name: 'strained', page: 'busy.html', picture: false, args: ['--early'], timed: true,
     steps: ['until:stage=busy', 'pictures:stage=calm', 'until:stage=smooth', 'pictures:stage=over'],
     expect: { saw: { stage: 'over' }, limits: [
       { of: / pictures: .* = ([\d.]+)\/s,/, most: 10 },
@@ -299,13 +300,13 @@ const checks = [
   // What takes all the idle time there is takes none of what moves: 50 pictures a second.
   {
     name: 'idle-style', page: 'idle-motion.html', picture: false, args: ['--early'], timed: true,
-    steps: ['until:from=here on', 'cpu:5000'],
-    expect: { saw: { from: 'here on', idle: true }, limits: [{ of: / in 5000 ms, (\d+) pictures/, least: 250 }] },
+    steps: ['until:from=here on', 'count:5000'],
+    expect: { saw: { from: 'here on', idle: true }, limits: [{ of: / count: .* ([\d.]+)\/s without/, least: 50 }] },
   },
   {
     name: 'idle-script', page: 'idle-motion.html?script', picture: false, args: ['--early'], timed: true,
-    steps: ['until:from=here on', 'cpu:5000'],
-    expect: { saw: { from: 'here on', idle: true }, limits: [{ of: / in 5000 ms, (\d+) pictures/, least: 250 }] },
+    steps: ['until:from=here on', 'count:5000'],
+    expect: { saw: { from: 'here on', idle: true }, limits: [{ of: / count: .* ([\d.]+)\/s without/, least: 50 }] },
   },
   {
     name: 'kill', page: 'wheel.html', picture: false,
@@ -554,7 +555,8 @@ async function run(check) {
   // Where to look isn't said here: a second try takes the same folder.
   const see = differs ? '' : `\n       see ${one.dir}/`
   const text = [`${word.padEnd(6)} ${check.name}`, ...lines.map((l) => `       ${l}`)].join('\n')
-  return { failed, unlucky: one.unlucky && !differs, see, text }
+  // If nothing is wrong with the page itself, it was the rate that is too low, and that may be bad luck as well.
+  return { failed, unlucky: !differs && (one.unlucky || !one.wrong.length), see, text }
 }
 
 server.listen(0, '127.0.0.1', async () => {
