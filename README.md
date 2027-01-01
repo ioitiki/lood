@@ -147,7 +147,9 @@ space to change it. Some pages have a right-click menu of their own; with <kbd>S
 
 ## What it can't do yet
 
-- **Heavy pages are slow.** Scripts are interpreted, not compiled, so web apps and some shop fronts take their time.
+- **Some heavy pages are slow.** Scripts are interpreted, not compiled. Of ten well-known sites we measured on an M1 Pro,
+  all showed their first content within about 1.5 seconds, and eight had settled within 6. A newspaper's front page took 9,
+  a shop's 21.
 - **No sound, no video, no WebGL.**
 - **No downloads**, and the buttons that open a file, date or color picker do nothing.
 - **Signing in on one tab doesn't sign in the next.** Every tab has its own cookies, gone when it closes.
@@ -185,8 +187,9 @@ both folders anew, so save what you changed in there before you pull.
 three minutes, or the ones you name. What fails because of our patches is listed in `engine/tests.known`.
 
 `node tools/page-checks.mjs` opens the pages in `tools/checks/` in the page program you built and sees that forms, history,
-styles, images and the rest still do what they should, in about a minute and a half. With `--against PATH` it also compares the
-pictures with those of another build.
+styles, images, timers and the rest still do what they should, in about three minutes. With `--against PATH` it also
+compares the pictures with those of another build. Some checks count pictures a second; on a machine that is busy with
+other things, name one that fails and run it again by itself.
 
 <details>
 <summary><b>Variables and files</b></summary>
