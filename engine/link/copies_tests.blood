@@ -52,7 +52,9 @@ test "copies: what is asked and written goes out, and again over the next line u
     c.again(mut p)
     assert sent_all(mut p) == "Ask:0:ame Ask:0:bme Wrote:3:a x=2 Wrote:5:a z=5 "
     // Any word tells what is there.
+    assert !c.is_done()
     c.hear(wire(.Whole, 5), mut p)
+    assert c.is_done()
     c.again(mut p)
     assert sent_all(mut p) == "Ask:0:ame Ask:0:bme "
 }
@@ -66,6 +68,17 @@ test "copies: what is for somebody else isn't asked for again" {
     let _ = sent_all(mut p)
     c.again(mut p)
     assert sent_all(mut p) == ""
+}
+
+test "copies: what was asked for again is there, though the first answer was no" {
+    let c = Copies.new("me")
+    let p = Pipe {}
+    for _ in 0..2 { let _ = c.say(wire(.Ask), true, mut p) }
+    c.hear(wire(.Refused), mut p)
+    c.hear(wire(.Whole), mut p)
+    let _ = sent_all(mut p)
+    let _ = c.say(wire(.Wrote, 1, A, [sets("x", "1")]), true, mut p)
+    assert sent_all(mut p) == "Wrote:1:a x=1 "
 }
 
 test "copies: alone for good, a page hears it at once" {

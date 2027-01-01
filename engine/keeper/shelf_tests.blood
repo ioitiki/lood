@@ -52,14 +52,44 @@ test "what doesn't fit is given back as it is here" {
         let _ = s.write([sets("x", std.text.repeat("x", 2_000_000)), sets("y", "y")], true)
         let big = std.text.repeat("z", 700_000)
         let did = s.write([sets("z", big), sets("y", big), sets("q", "1"), sets("y", "2")], true)
-        assert did.back.len() == 2 && did.back[0] == drops("z") && did.back[1] == sets("y", "2")
-        assert brief(did.told) == "q:->1 y:y>2 "
+        assert did.back == [drops("z")]
+        assert brief(did.told) == "y:y>2 q:->1 "
         // Less always fits.
         assert brief(s.write([drops("y"), sets("x", "1")], true).told).starts_with("y:2>- x:")
         // Nobody may have more when there is no room at all.
-        did = s.write([sets("x", "12"), sets("q", ""), drops("x")], false)
-        assert brief(did.told) == "q:1> x:1>- " && did.back == [drops("x")]
+        did = s.write([sets("q", "12"), sets("n", "1"), drops("x"), sets("q", "3")], false)
+        assert brief(did.told) == "x:1>- q:1>3 " && did.back == [drops("n")]
         assert count_space(s) == (s.bytes, s.weight)
+        s.discard()
+    }
+}
+
+test "what makes room comes first when it is said too late" {
+    provide { std.os.Libc } {
+        let (half, most) = (std.text.repeat("h", 1_300_000), std.text.repeat("m", 2_000_000))
+        for many in [false, true] {
+            for last in [drops("b"), sets("b", ""), sets("b", "2")] {
+                let s = shelf("https://a.test")
+                let _ = s.write([sets("z", "1"), sets("b", half)], true)
+                let ops: Vec<net.StorageOp> = [sets("n", "1"), sets("a", most), sets("c", "1"), last.clone()
+                    sets("z", "22")]
+                if many { for i in 0..SINGLE { ops.push(drops("gone$i")) } }
+                let did = s.write(ops, true)
+                assert did.back.is_empty() && did.told.len() == 5
+                // What is new stands in the order it was written.
+                let keys: Vec<str> = ["z", "b", "n", "a", "c"]
+                if last.value.is_none() { let _ = try keys.remove(1) }
+                assert s.items.keys() == keys
+                assert s.items.lookup("b") == last.value && s.items.lookup("z") == .Some("22")
+                assert count_space(s) == (s.bytes, s.weight)
+                s.discard()
+            }
+        }
+        // One that goes and comes back is a new one.
+        let s = shelf("https://a.test")
+        let _ = s.write([sets("b", half), sets("y", "1")], true)
+        assert s.write([sets("a", most), drops("b"), sets("b", "2")], true).back.is_empty()
+        assert s.items.keys() == ["y", "a", "b"]
         s.discard()
     }
 }

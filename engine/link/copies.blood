@@ -85,6 +85,8 @@ pub fn Copies.hear(mut c: Copies, bytes: [u8], mut out: Pipe) {
     let .Some((s, _)) = net.read_storage_head(bytes) else { return }
     let refused = s.word == .Refused
     if refused { c.origins.retain { o => o != s.origin } }
+    // One that was refused may have been asked for again before that was heard.
+    if s.word == .Whole && !c.origins.contains(s.origin) { c.origins.push(s.origin.clone()) }
     c.wrote.retain { w => w.origin != s.origin || (!refused && w.n > s.n) }
     c.count()
     if c.away < AWAY { c.push(mut out) }
@@ -96,6 +98,9 @@ priv fn Copies.count(mut c: Copies) {
     c.waits = 0
     for w in c.wrote { if w.sent { c.away += w.made.len() } else { c.here += w.made.len(); c.waits += 1 } }
 }
+
+/// Nothing waits to be confirmed.
+pub fn Copies.is_done(c: Copies) -> bool { c.wrote.is_empty() }
 
 /// There is a line again.
 pub fn Copies.again(mut c: Copies, mut out: Pipe) {
@@ -142,7 +147,8 @@ priv fn Copies.squeeze(mut c: Copies) {
 
 /// What is left of changes when only how it ends matters: each key once, where it first came, from what was there
 /// before to what is there after. One that was removed and came again stands behind the others, so it is there twice.
-pub fn last_ops(ops: Vec<net.StorageOp>) -> Vec<net.StorageOp> {
+/// A long value may stand before the removal that made room for it, so nobody may look at the room before all is done.
+pub fn last_ops(ops: [net.StorageOp]) -> Vec<net.StorageOp> {
     let out: Vec<net.StorageOp> = []
     let at: Map<str, u64> = Map.new()
     let back: Set<str> = Set.new()

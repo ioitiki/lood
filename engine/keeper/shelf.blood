@@ -182,22 +182,38 @@ struct Outcome { told: Vec<net.StorageOp> = [], back: Vec<net.StorageOp> = [] }
 /// `grows` is false when there is no room for anybody.
 fn Shelf.write(mut s: Shelf, ops: Vec<net.StorageOp>, grows: bool) -> Outcome {
     let out = Outcome {}
-    let full: Set<str> = Set.new()
-    let all = if ops.len() > SINGLE { link.last_ops(ops) } else { ops.clone() }
-    if all.len() > SINGLE { all = s.take_away(all, mut out.told) }
-    for o in all {
-        if !grows && o.value is .Some(v) && v.len() > (s.items.lookup(o.key ?? "") ?? "").len() {
-            if o.key is .Some(k) { let _ = full.insert(k.clone()) }
-            continue
-        }
-        match s.change(o.key, o.value) {
-            .Same => {}
-            .Done(old) => out.told.push(net.StorageOp { key: o.key.clone(), old, value: o.value.clone() })
-            .Full => if o.key is .Some(k) { let _ = full.insert(k.clone()) }
-        }
+    let at: u64 = 0
+    if ops.len() <= SINGLE { while at < ops.len() && s.takes(ops[at], grows, mut out.told) { at += 1 } }
+    if at == ops.len() { return out }
+    // There are very many, or one found no room. A page that puts together what it wrote may say something before what
+    // made the room for it. It never had more than it may at the end, so for the rest only the end counts: first goes
+    // what makes room, and then comes what takes it.
+    let more: Vec<net.StorageOp> = []
+    for o in s.take_away(link.last_ops(ops[at..]), mut out.told) {
+        if !s.shortens(o) || !s.takes(o, grows, mut out.told) { more.push(o.clone()) }
     }
-    for k in full.items() { out.back.push(net.StorageOp { key: .Some(k.clone()), value: s.items.lookup(k) }) }
+    for o in more {
+        if s.takes(o, grows, mut out.told) { continue }
+        if o.key is .Some(k) { out.back.push(net.StorageOp { key: .Some(k.clone()), value: s.items.lookup(k) }) }
+    }
     out
+}
+
+/// Do one thing, and say what it was before. False when there is no room for it.
+priv fn Shelf.takes(mut s: Shelf, o: net.StorageOp, grows: bool, mut told: Vec<net.StorageOp>) -> bool {
+    if !grows && o.value is .Some(v) && v.len() > (s.items.lookup(o.key ?? "") ?? "").len() { return false }
+    match s.change(o.key, o.value) {
+        .Same => {}
+        .Done(old) => told.push(net.StorageOp { key: o.key.clone(), old, value: o.value.clone() })
+        .Full => return false
+    }
+    true
+}
+
+/// Whether something that is here takes no more room after this.
+priv fn Shelf.shortens(s: Shelf, o: net.StorageOp) -> bool {
+    let .Some(old) = s.items.lookup(o.key ?? "") else { return false }
+    o.key.is_some() && o.value is .Some(v) && net.storage_space(v) <= net.storage_space(old)
 }
 
 /// Remove what is removed of many changes, all in one go: each by itself takes longer the more there is. Answers the
