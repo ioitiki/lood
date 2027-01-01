@@ -108,7 +108,7 @@ const server = http.createServer(async (req, res) => {
   switch (url.pathname) {
     case '/page': return answer(talking, html)
     // A page for a frame, which runs what it is told and says what came of it.
-    case '/told': return answer(`<script>onmessage = (e) => { let out
+    case '/obeys': return answer(`<script>onmessage = (e) => { let out
       try { out = (0, eval)(e.data) } catch (x) { out = 'ERROR ' + x }
       e.source.postMessage(out, '*') }</script>`, html)
     case '/frames': {
@@ -906,7 +906,7 @@ const checks = {
     await p.start()
     const a = await p.tab(`${p.site()}/page`)
     await a.run("localStorage.of = 'a'; await text('/small')")
-    const in_b = `${p.site('b')}/frames?src=${encodeURIComponent(`${p.site()}/told`)}`
+    const in_b = `${p.site('b')}/frames?src=${encodeURIComponent(`${p.site()}/obeys`)}`
     const b = await p.tab(in_b)
     const ask = (code) => `return new Promise((r) => { onmessage = (e) => r(e.data)
       document.querySelector('iframe').contentWindow.postMessage(${JSON.stringify(code)}, '*') })`
@@ -934,7 +934,7 @@ const checks = {
     await p.start()
     const a = await p.tab(`${p.site()}/page`), w = await p.raw({ v: 1, role: 'window' })
     await a.run("localStorage.of = 'a'; await text('/small')")
-    const b = await p.tab(`${p.site('b')}/frames?src=${encodeURIComponent(`${p.site()}/told`)}`)
+    const b = await p.tab(`${p.site('b')}/frames?src=${encodeURIComponent(`${p.site()}/obeys`)}`)
     await b.run("localStorage.of = 'b'; await text('/small')")
     const ask = (code) => `return Promise.race([new Promise((r) => setTimeout(r, 1000, 0)), new Promise((r) => {
       onmessage = (e) => r(e.data)
