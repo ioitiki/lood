@@ -95,8 +95,8 @@ pub enum Order {
     Open { tab: u64, url: str, whence: Whence, w: f32, h: f32, scale: f32, dark: bool }
     Say { tab: u64, cmd: Cmd }
     Close { tab: u64 }
-    /// Forget the sign-ins of `site` and what it has stored; of all when it is empty.
-    Forget { site: str }
+    /// Forget the sign-ins of `site` and what it has stored; of all when it is empty. `again`: as another window did.
+    Forget { site: str, again: bool }
 }
 
 /// What became of that. `Nothing`: there is nothing to forget. `Missing`: there is, and no program to do it.
@@ -111,6 +111,8 @@ pub enum Mail {
     /// The page's process ended without being asked to.
     Gone { tab: u64, why: str }
     Forgot { site: str, how: Forgotten }
+    /// Another window has signed out of `site`, or of all.
+    Signed { site: str }
     /// Sign-ins can't be kept any more.
     Unkept
 }

@@ -308,6 +308,7 @@ priv fn window_loop(mut s: St, post: Shared<Mutex<Vec<Post>>>, bell: std.sys.Wak
                     }
                 }
                 .Forgot { site, how } => s.signed_out(site, how)
+                .Signed { site } => s.sign_out(site, true)
                 .Unkept => s.hear_unkept()
             }
         }

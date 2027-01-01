@@ -180,7 +180,7 @@ priv fn hub_order(mut h: Hub, mut fds: Vec<std.os.Fd>, mut poller: std.sys.Polle
                 if h.conns[i].broken { hub_lose(mut h, mut fds, mut poller, i, STOPPED) }
             }
         }
-        .Forget { site } => if !h.net.wish(site, std.perf.now_ns()) {
+        .Forget { site, again } => if !h.net.wish(site, again, std.perf.now_ns()) {
             h.news.push(.Forgot { site, how: if still_kept(h.net.plan.profile) { .Missing } else { .Nothing } })
         }
         .Close { tab } => if hub_find(h, tab) is .Some(i) { hub_drop(mut h, mut fds, mut poller, i) }

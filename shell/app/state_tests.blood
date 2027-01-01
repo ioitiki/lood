@@ -2699,7 +2699,7 @@ priv fn offers(mut s: St, text: str) -> Vec<str> {
 
 priv fn forgotten(s: St) -> Vec<str> {
     let v: Vec<str> = []
-    for o in s.orders { if o is .Forget { site } { v.push(site.clone()) } }
+    for o in s.orders { if o is .Forget { site, .. } { v.push(site.clone()) } }
     v
 }
 
@@ -2736,7 +2736,7 @@ priv fn done_to(s: St) -> Vec<str> {
         match o {
             .Close { tab } => v.push("close $tab")
             .Open { tab, url, .. } => v.push("open $tab $url")
-            .Forget { site } => v.push("forget $site")
+            .Forget { site, again } => v.push("forget $site${if again { " again" } else { "" }}")
             .Say { .. } => {}
         }
     }
@@ -2848,6 +2848,27 @@ test "a sign-out that is done after all ends the pages that had come back" {
     let _ = answers(mut s, "site1.co.uk", .Failed)
     assert answers(mut s, "site1.co.uk", .Done) == ["close ${ids[1]}", "open ${ids[1]} https://site1.co.uk/"]
     assert s.word == "Signed out of site1.co.uk"
+}
+
+test "a sign-out in another window is one here as well, and goes no further" {
+    let (s, ids) = signed_in()
+    s.sign_out("site0.com", true)
+    assert done_to(s) == ["close ${ids[0]}", "close ${ids[2]}", "forget site0.com again"]
+    assert answers(mut s, "site0.com", .Done) == ["open ${ids[0]} https://shop.site0.com/", "open ${ids[2]} https://www.site0.com/a"]
+    assert s.word == "Signed out of site0.com"
+    // Both had the same idea at the same moment.
+    s.orders.clear()
+    s.sign_out("")
+    s.sign_out("", true)
+    assert done_to(s) == ["close ${ids[0]}", "close ${ids[1]}", "close ${ids[2]}", "forget ", "forget  again"]
+    assert answers(mut s, "", .Done).is_empty() && answers(mut s, "", .Done).len() == 3
+    assert s.word == "Signed out everywhere"
+}
+
+test "what lood-net says of another window is believed only when it is whole" {
+    assert signed_out_of("{\"site\":\"a.org\"}") == .Some("a.org") && signed_out_of("{\"site\":\"\"}") == .Some("")
+    // Without a name it isn't all of them.
+    for text in ["{}", "", "{\"site\":", "[]"] { assert signed_out_of(text) is .None }
 }
 
 test "a page that waits for two sign-outs starts after both" {
@@ -3032,20 +3053,20 @@ test "nor is a lood-net waited for that never falls and never answers" {
 
 priv fn wished() -> Net {
     let n = Net.new(NetPlan { program: "lood-net", path: "/x" }, 0)
-    assert n.wish("a.org", NET_SECOND)
+    assert n.wish("a.org", false, NET_SECOND)
     n
 }
 
 test "a wish to forget waits for lood-net only so long, and then it is off" {
     // Without the program nothing is kept that could be forgotten.
     let none = Net.new(NetPlan {}, 0)
-    assert !none.wish("", 0) && !none.owes()
+    assert !none.wish("", false, 0) && !none.owes()
     let n = wished()
     assert n.owes() && !n.waits() && n.alarm() == .Some(NET_SECOND)
     n.due = 20 * NET_SECOND
     n.wait = 5 * NET_SECOND
     // Someone looks on: it is tried at once, and soon again.
-    assert n.wish("b.org", 2 * NET_SECOND) && n.due == 2 * NET_SECOND && n.next_wait() == NET_SECOND / 10
+    assert n.wish("b.org", false, 2 * NET_SECOND) && n.due == 2 * NET_SECOND && n.next_wait() == NET_SECOND / 10
     assert n.overdue(5 * NET_SECOND).is_empty()
     assert n.overdue(6 * NET_SECOND) == ["a.org"] && n.overdue(6 * NET_SECOND).is_empty()
     assert n.overdue(7 * NET_SECOND) == ["b.org"] && !n.owes()
@@ -3060,16 +3081,16 @@ test "an answer that comes late is still one" {
     n.up = true
     assert n.waits()
     n.utter()
-    assert !n.waits() && n.outbox == net_frame(64, 1, "{\"op\":\"forget\",\"site\":\"a.org\"}")
+    assert !n.waits() && n.outbox == net_frame(64, 1, "{\"op\":\"forget\",\"site\":\"a.org\",\"again\":false}")
     assert n.overdue(6 * NET_SECOND) == ["a.org"] && !n.owes()
     assert n.answered(1, true) is .Some(x) && x.0 == "a.org" && x.1 == .Done
     assert n.answered(1, true) is .None
     // That it still didn't work is no news.
-    assert n.wish("b.org", 0)
+    assert n.wish("b.org", false, 0)
     n.utter()
     let _ = n.overdue(6 * NET_SECOND)
     assert n.answered(2, false) is .None && n.wishes.is_empty()
-    assert n.wish("c.org", 0)
+    assert n.wish("c.org", false, 0)
     n.utter()
     assert n.answered(3, false) is .Some(x) && x.1 == .Failed
 }
@@ -3079,12 +3100,12 @@ test "a wish is told again to the next lood-net, unless it is off" {
     n.up = true
     n.utter()
     let _ = n.overdue(6 * NET_SECOND)
-    assert n.wish("b.org", 6 * NET_SECOND)
+    assert n.wish("b.org", true, 6 * NET_SECOND)
     n.utter()
     n.up = false
     n.lost()
     assert n.owes() && n.outbox.is_empty()
     n.up = true
     n.utter()
-    assert n.outbox == net_frame(64, 2, "{\"op\":\"forget\",\"site\":\"b.org\"}")
+    assert n.outbox == net_frame(64, 2, "{\"op\":\"forget\",\"site\":\"b.org\",\"again\":true}")
 }

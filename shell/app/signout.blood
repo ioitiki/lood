@@ -12,10 +12,12 @@ fn St.site_here(s: St) -> str {
 
 /// Of `site`, or of all when it is empty. A page that went on could put back what signs it in, and it has more that
 /// nobody else can forget: what the site stored, the pages kept for the way back, and when `lood-net` wasn't there, cookies.
-fn St.sign_out(mut s: St, site: str) {
+/// That goes for the pages of every window. `again`: another one has signed out and this one follows, so that `lood-net`
+/// forgets what the pages here have put back since, and tells nobody of it.
+fn St.sign_out(mut s: St, site: str, again: bool = false) {
     s.outs.push(site.clone())
     s.end_pages(site)
-    s.orders.push(.Forget { site: site.clone() })
+    s.orders.push(.Forget { site: site.clone(), again })
 }
 
 priv fn St.end_pages(mut s: St, site: str) {

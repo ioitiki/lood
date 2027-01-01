@@ -1544,7 +1544,7 @@ priv fn in_doubt(w: f32, h: f32) -> (St, Desk) {
     (s, d)
 }
 
-priv fn signs_out(s: St) -> bool { s.orders.find_index({ o => o is .Forget { site } && site == "" }) is .Some(_) }
+priv fn signs_out(s: St) -> bool { s.orders.find_index({ o => o is .Forget { site, .. } && site == "" }) is .Some(_) }
 
 test "the question whether to sign out everywhere stands in the middle of the window, whole" {
     for (w, h) in [(1360.0f32, 860.0f32), (640.0, 420.0)] {
