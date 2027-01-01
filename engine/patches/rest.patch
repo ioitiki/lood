@@ -427,3 +427,13 @@
  }
  
  pub struct Proxy {
+@@ -371,6 +375,9 @@
+     pub cache_bytes: u64 = 67_108_864
+     /// Also keep cacheable responses in this directory. "" for memory only.
+     pub cache_dir: str = ""
++    /// How much may lie in there, in bytes and in files. The longest unused goes first. 0 for no limit.
++    pub disk_bytes: u64 = 0
++    pub disk_files: u64 = 0
+     /// Host paths captured before fork (the environment service is not shareable).
+     pub profile_dir: str = ""
+     pub font_dirs: Vec<str> = []

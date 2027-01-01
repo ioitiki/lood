@@ -438,6 +438,408 @@
      p.host.enter(back)
      0
  }
+--- a/netio/cache.blood
++++ b/netio/cache.blood
+@@ -1,7 +1,8 @@
+ namespace net
+ 
+-/// Complete responses and exact single-range variants. No credential-bearing entries
+-/// cross runs. Variants are selected against the headers actually sent.
++/// Complete responses and exact single-range variants. What was asked for with cookies
++/// crosses runs only where `may_lie_around` allows it, and never with the cookies
++/// themselves. Variants are selected against the headers actually sent.
+ @derive(std.Json)
+ priv struct Metadata {
+     url: str
+@@ -16,7 +17,8 @@
+     until: i64
+     disk: bool
+ }
+-priv struct CacheKeep { meta: Metadata, bytes: Vec<u8> = [] }
++/// `touched` is the time of its file, in Unix seconds.
++priv struct CacheKeep { meta: Metadata, bytes: Vec<u8> = [], touched: i64 = 0 }
+ priv struct CacheSlot {
+     keep: Option<CacheKeep> = .None
+     has_nvs: bool = false
+@@ -37,6 +39,7 @@
+     seq: u64 = 0
+     by_url: Map<str, Vec<u32>> = Map.new()
+     nvs_slots: Vec<u32> = []
++    tidy: Tidy = Tidy {}
+ }
+ 
+ pub fn Cache.new(n: u64, dir: str) -> Cache { Cache { limit: n, dir: net.own(dir) } }
+@@ -121,12 +124,34 @@
+ 
+ priv fn matches_vary(meta: Metadata, h: Vec<Header>) -> bool {
+     for key in meta.absent { if has_header(h,key) { return false } }
+-    for v in meta.vary { if header_all(h, v.name) != v.value { return false } }
++    for v in meta.vary {
++        let now = header_all(h, v.name)
++        if (if v.name == "cookie" { sealed(now) } else { now }) != v.value { return false }
++    }
+     true
+ }
+ 
+-priv fn cache_path(dir: str, url: str) -> str {
+-    std.path.join(dir, "${std.enc.hex_32(std.hash.blake3(url))}.response")
++/// What an answer remembers of the cookies it was asked for with. It is enough to tell them from others, and who reads
++/// the file can't sign in with it.
++priv fn sealed(cookie: str) -> str { if cookie.is_empty() { "" } else { "blake3 ${std.enc.hex_32(std.hash.blake3(cookie))}" } }
++
++/// Whether an answer that depends on who asks may be read from a file later. It has to say that it may: it is for all, or
++/// it lasts for a while and nothing says that it is private. What people read never is: pages and what is in frames.
++priv fn may_lie_around(dest: Dest, headers: Vec<Header>, now: i64) -> bool {
++    let cc = net.lower(header_all(headers, "cache-control"))
++    if dest is .Document | .Frame || header_has(header_all(headers, "vary"), "cookie") { return false }
++    for part in cc.split(",") { if part.trim().starts_with("private") || part.trim() == "no-store" { return false } }
++    if header_has(cc, "public") { return true }
++    if cache_seconds(cc, "max-age") is .Some(n) { return n > 0 }
++    if cache_seconds(cc, "s-maxage") is .Some(n) { return n > 0 }
++    http.parse_date(header_all(headers, "expires")) is .Some(t) && t.ns / 1_000_000_000 > response_date(headers, now)
++}
++
++/// Whether it is the same whoever asks: what a page is made of, when it says that it is for all or never changes. Cookies
++/// that count what one looks at change with every page, and would keep it from ever being used again. What scripts ask
++/// for stays with the cookies it was asked for with.
++priv fn same_for_all(dest: Dest, cc: str) -> bool {
++    dest is .Script | .Style | .Image | .Font | .Media && !header_has(cc, "private") && (header_has(cc, "public") || header_has(cc, "immutable"))
+ }
+ 
+ priv fn cache_load(dir: str, url: str, limit: u64) -> Option<CacheKeep> needs { std.sys.Fs } {
+@@ -139,7 +164,7 @@
+     if n >= raw.len() || n > 524288 || raw.len() - n - 1 > limit { return .None }
+     let .Some(meta) = (try std.json.decode<Metadata>(std.bytes.to_str(raw.view_of()[0..n]) ?? "")).ok() else { return .None }
+     if meta.url != url || !meta.disk { return .None }
+-    .Some(CacheKeep { meta: move meta, bytes: raw.slice(n + 1, raw.len()) })
++    .Some(CacheKeep { meta: move meta, bytes: raw.slice(n + 1, raw.len()), touched: s.modified.ns / 1_000_000_000 })
+ }
+ 
+ priv fn charge(k: CacheKeep) -> u64 {
+@@ -149,7 +174,7 @@
+     n
+ }
+ 
+-priv fn Cache.unlink_slot(mut cache: Cache, s: u32) -> Option<CacheKeep> {
++pub fn Cache.unlink_slot(mut cache: Cache, s: u32) -> Option<CacheKeep> {
+     let si = s.to_u64()
+     let prev = cache.slots[si].prev
+     let next = cache.slots[si].next
+@@ -186,15 +211,12 @@
+     if cache.head != NONE { let _ = cache.unlink_slot(cache.head) }
+ }
+ 
+-priv fn Cache.save(mut cache: Cache, move k: CacheKeep, write: bool) needs { std.sys.Fs } {
++pub fn Cache.save(mut cache: Cache, move k: CacheKeep, write: bool) needs { std.sys.Fs } {
+     let n = charge(k)
+     if n > cache.limit { return }
+     if write && k.meta.disk && !cache.dir.is_empty() {
+-        let data = std.bytes.of_str(std.json.encode(k.meta))
+-        data.push_byte('\n')
+-        data.push_bytes(k.bytes)
+-        let _ = try std.sys.Fs.make_dir_all(cache.dir)
+-        let _ = try std.sys.Fs.write_atomic(cache_path(cache.dir, k.meta.url), data)
++        k.touched = k.meta.stored
++        cache.write_down(k)
+     }
+     let dup: Vec<u32> = []
+     if cache.by_url.get_view(k.meta.url) is .Some(list) {
+@@ -234,7 +256,7 @@
+ }
+ 
+ priv fn disk_ok(io: Io, h: Vec<Header>) -> bool {
+-    !io.config.insecure && io.config.allow_private && !has_header(h, "authorization") && !has_header(h, "cookie")
++    !io.config.insecure && io.config.allow_private && !has_header(h, "authorization")
+ }
+ 
+ priv fn cache_redirect(status:u16,headers:Vec<Header>) -> bool {
+@@ -367,6 +389,7 @@
+         io.job_fail(j, .Cors, why)
+         return
+     }
++    if !write { io.cache.touch(mut k, io.unix) }
+     io.jobs[ji].hollow = false
+     if !io.check_opaque(j,k.meta.status,k.meta.headers) {
+         io.cache.save(move k,false)
+@@ -422,7 +445,9 @@
+         if replaced.insert(h.name.clone()) { k.meta.headers.retain({ old => old.name != h.name }) }
+         k.meta.headers.push(h.clone())
+     }
+-    if header_has(header_all(headers, "cache-control"), "private") || has_header(headers, "set-cookie") {
++    let known = has_header(io.jobs[j.to_u64()].sent, "cookie")
++    if header_has(header_all(headers, "cache-control"), "private") || has_header(headers, "set-cookie") ||
++        known && k.meta.disk && !may_lie_around(io.jobs[j.to_u64()].req.dest, k.meta.headers, io.unix) {
+         k.meta.disk = false
+         io.cache.invalidate(k.meta.url)
+     }
+@@ -478,16 +503,19 @@
+     let until = lifetime(headers,status,io.unix)
+     if until <= io.unix && cache_seconds(net.lower(cc),"max-age").is_none() && !has_header(headers, "expires") && !has_header(headers, "etag") && !has_header(headers, "last-modified") { return }
+     let sent = std.mem.take(mut io.jobs[ji].sent)
+-    let disk = disk_ok(io, sent) && !header_has(cc, "private") && !has_header(headers, "set-cookie")
++    let disk = disk_ok(io, sent) && !header_has(cc, "private") && !has_header(headers, "set-cookie") &&
++        (!has_header(sent, "cookie") || may_lie_around(io.jobs[ji].req.dest, headers, io.unix))
+     let vary: Vec<Header> = []
+     let absent: Vec<str> = []
+     let range_key = if status == 206 { ",range" } else { "" }
+-    for key in "$names,cookie,authorization$range_key".split(",") {
++    let asker = if same_for_all(io.jobs[ji].req.dest, cc) { "" } else { ",cookie" }
++    for key in "$names$asker,authorization$range_key".split(",") {
+         let name = key.trim()
+         if name.is_empty() { continue }
+         if vary.len() > 64 || name == "priority" { return }
+         if !has_header(sent,name) { absent.push(name.clone()) }
+-        vary.push(Header { name: name.clone(), value: header_all(sent, name) })
++        let value = header_all(sent, name)
++        vary.push(Header { name: name.clone(), value: if name == "cookie" { sealed(value) } else { value } })
+     }
+     let h = headers.clone()
+     h.retain({ field => field.name != "set-cookie" })
+@@ -504,6 +532,7 @@
+ 
+ pub fn Io.cache_end(mut io: Io, j: u64) needs { std.sys.Fs } {
+     if move (try io.jobs[j].keep.pop()) is .Ok(k) { io.cache.save(move k, true) }
++    if io.cache.wants_look(io.config) { io.soon(io.now) }
+ }
+ 
+ /// Restore without writing to disk or bypassing eviction.
+--- a/netio/disk_cache.blood
++++ b/netio/disk_cache.blood
+@@ -0,0 +1,234 @@
++/// The part of the HTTP cache that outlives the program: one file for each address, readable only by its owner. Its time
++/// is when it was last of use, to the day. The files lie in 256 folders, by the first two digits of their names, so that
++/// reading one folder never takes long.
++///
++/// With `Config.disk_bytes` or `disk_files` there is an end to it. Now and then all files are looked at and the longest
++/// unused ones go, in steps with pauses between them: the same thread does the networking.
++namespace net
++
++/// rw------- and rwx------.
++priv const OWNER_FILE: u32 = 384
++priv const OWNER_FOLDER: u32 = 448
++/// The first look waits until the program has done what it was started for.
++priv const FIRST_LOOK: u64 = 3_000_000_000
++priv const LOOK_STEP: u64 = 2_000_000
++priv const LOOK_PAUSE: u64 = 10_000_000
++/// How much is written until the next look. Less when the limit is small.
++priv const LOOK_BYTES: u64 = 33_554_432
++
++priv struct CacheFile { path: str, used: i64 = 0, bytes: u64 = 0 }
++
++@derive(Copy, Eq)
++priv enum TidyStage { Idle, Look, Remove }
++
++priv struct Tidy {
++    /// Written since the last look.
++    bytes: u64 = 0
++    count: u64 = 0
++    /// When the next step may be; 0 before the first look.
++    due: u64 = 0
++    stage: TidyStage = .Idle
++    /// Names in the cache's folder still to be read, the files found so far, and how many of these were looked at.
++    names: Vec<str> = []
++    files: Vec<CacheFile> = []
++    seen: u64 = 0
++    /// Which of the files go, the first one at the end.
++    gone: Vec<u64> = []
++}
++
++priv fn cache_folder(dir: str, key: str) -> str { std.path.join(dir, net.own(key[0..2])) }
++
++priv fn cache_path(dir: str, url: str) -> str {
++    let key = std.enc.hex_32(std.hash.blake3(url))
++    std.path.join(cache_folder(dir, key), "$key.response")
++}
++
++priv fn all_hex(s: str) -> bool {
++    for i in 0..s.len() { let c = s.byte(i); if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false } }
++    true
++}
++
++/// A file with an answer. Whatever else lies in the folder isn't ours.
++priv fn is_answer(name: str) -> bool { name.len() == 73 && name.ends_with(".response") && all_hex(name[0..64]) }
++
++/// What a program that was ended while it wrote left behind.
++priv fn is_leftover(name: str) -> bool { name.len() > 84 && name.byte(0) == '.' && is_answer(name[1..74]) && name[74..].starts_with(".blood-tmp-") }
++
++priv fn write_for_owner(path: str, data: [u8]) -> bool needs { std.sys.Fs } {
++    let .Ok(f) = move (try std.sys.AtomicFile.create(path, OWNER_FILE)) else { return false }
++    if (try f.write_all(data)) is .Err(_) { f.abort(); return false }
++    (try f.commit()) is .Ok(_)
++}
++
++/// Writes an answer down. A disk that is full or can't be written to is no error: then there is only the memory.
++pub fn Cache.write_down(mut cache: Cache, k: CacheKeep) needs { std.sys.Fs } {
++    let data = std.bytes.of_str(std.json.encode(k.meta))
++    data.push_byte('\n')
++    data.push_bytes(k.bytes)
++    let path = cache_path(cache.dir, k.meta.url)
++    if !write_for_owner(path, data) {
++        if !(std.sys.Fs.exists(cache.dir) ?? false) {
++            if std.path.parent_view(cache.dir) is .Some(above) { let _ = try std.sys.Fs.make_dir_all(above) }
++            let _ = try std.sys.Fs.create_dir_mode(cache.dir, OWNER_FOLDER)
++        }
++        if std.path.parent_view(path) is .Some(folder) { let _ = try std.sys.Fs.create_dir_mode(folder, OWNER_FOLDER) }
++        if !write_for_owner(path, data) { return }
++    }
++    cache.tidy.bytes += data.len()
++    cache.tidy.count += 1
++}
++
++/// An answer from the disk was of use again. Once a day is enough to tell old files from others.
++pub fn Cache.touch(cache: Cache, mut k: CacheKeep, now: i64) needs { std.sys.Fs } {
++    if !k.meta.disk || cache.dir.is_empty() || now - k.touched < 86_400 { return }
++    k.touched = now
++    let _ = try std.sys.Fs.set_times(cache_path(cache.dir, k.meta.url), .Omit, .At { value: std.time.Timestamp { ns: now * 1_000_000_000 } })
++}
++
++priv fn Cache.limited(cache: Cache, config: Config) -> bool { !cache.dir.is_empty() && (config.disk_bytes > 0 || config.disk_files > 0) }
++
++/// Whether enough was written for another look.
++pub fn Cache.wants_look(cache: Cache, config: Config) -> bool {
++    if !cache.limited(config) || cache.tidy.stage != .Idle || cache.tidy.due == 0 { return false }
++    config.disk_bytes > 0 && cache.tidy.bytes >= std.num.min(LOOK_BYTES, config.disk_bytes / 16) ||
++        config.disk_files > 0 && cache.tidy.count > config.disk_files / 16
++}
++
++/// Keeps the files within the limits: a step of it, if it is time for one. Answers when to come again. `now` is the time
++/// of the loop, `unix` that of the files.
++pub fn Cache.keep_tidy(mut cache: Cache, config: Config, now: u64, unix: i64) -> u64 needs { std.sys.Fs } {
++    if !cache.limited(config) { return std.u64.MAX }
++    if cache.tidy.due == 0 { cache.tidy.due = now + FIRST_LOOK }
++    else if cache.wants_look(config) { cache.tidy.due = now }
++    if now < cache.tidy.due { return cache.tidy.due }
++    if cache.tidy.stage == .Idle {
++        cache.tidy.bytes = 0
++        cache.tidy.count = 0
++        cache.tidy.names = (std.sys.Fs.list(cache.dir) ?? []).map { e => e.name.clone() }
++        cache.tidy.seen = 0
++        cache.tidy.stage = .Look
++    } else {
++        let stop = std.perf.now_ns() + LOOK_STEP
++        while cache.tidy_one(config, unix) && std.perf.now_ns() < stop {}
++    }
++    cache.tidy.due = if cache.tidy.stage == .Idle { std.u64.MAX } else { now + LOOK_PAUSE }
++    cache.tidy.due
++}
++
++/// One folder to be read, or one file to be looked at or removed: each may have to wait for the disk. `false` when there
++/// is no more of it.
++priv fn Cache.tidy_one(mut cache: Cache, config: Config, unix: i64) -> bool needs { std.sys.Fs } {
++    if cache.tidy.stage == .Look {
++        if cache.tidy.seen < cache.tidy.files.len() { cache.look_at(cache.tidy.seen, unix); return true }
++        let .Ok(name) = move (try cache.tidy.names.pop()) else { cache.choose_gone(config); return false }
++        let path = std.path.join(cache.dir, name)
++        if name.len() == 2 && all_hex(name) {
++            for e in std.sys.Fs.list(path) ?? [] {
++                if is_answer(e.name) || is_leftover(e.name) { cache.tidy.files.push(CacheFile { path: std.path.join(path, e.name) }) }
++            }
++        } else if is_leftover(name) { cache.tidy.files.push(CacheFile { path: move path }) }
++        else if is_answer(name) {
++            // From before there were folders.
++            let folder = cache_folder(cache.dir, name)
++            let _ = try std.sys.Fs.create_dir_mode(folder, OWNER_FOLDER)
++            let to = std.path.join(folder, name)
++            if (try std.sys.Fs.rename(path, to)) is .Ok(_) { cache.tidy.files.push(CacheFile { path: move to }) }
++        }
++        return true
++    }
++    let .Ok(i) = try cache.tidy.gone.pop() else {
++        cache.tidy.files = []
++        cache.tidy.stage = .Idle
++        return false
++    }
++    // It may have been of use or written again since.
++    let path = cache.tidy.files[i].path.clone()
++    if (try std.sys.Fs.stat(path)) is .Ok(s) && s.modified.ns == cache.tidy.files[i].used { let _ = try std.sys.Fs.remove(path) }
++    true
++}
++
++priv fn Cache.look_at(mut cache: Cache, i: u64, unix: i64) needs { std.sys.Fs } {
++    let path = cache.tidy.files[i].path.clone()
++    if (try std.sys.Fs.stat(path)) is .Ok(s) && s.kind is .File {
++        if path.ends_with(".response") {
++            cache.tidy.files[i].used = s.modified.ns
++            cache.tidy.files[i].bytes = s.len
++            cache.tidy.seen += 1
++            return
++        }
++        // What is being written just now looks the same as what was left behind.
++        if s.modified.ns / 1_000_000_000 < unix - 3600 { let _ = try std.sys.Fs.remove(path) }
++    }
++    let _ = try cache.tidy.files.swap_remove(i)
++}
++
++/// The longest unused ones, until there is room again for what may come before the next look.
++priv fn Cache.choose_gone(mut cache: Cache, config: Config) {
++    let bytes: u64 = 0
++    let order: Vec<(i64, u64)> = []
++    for i in 0..cache.tidy.files.len() {
++        bytes += cache.tidy.files[i].bytes
++        order.push((cache.tidy.files[i].used, i))
++    }
++    let count = order.len()
++    let most_bytes = if config.disk_bytes == 0 { std.u64.MAX } else { config.disk_bytes - config.disk_bytes / 16 }
++    let most_files = if config.disk_files == 0 { std.u64.MAX } else { config.disk_files - config.disk_files / 16 }
++    cache.tidy.gone = []
++    cache.tidy.stage = .Remove
++    if bytes <= most_bytes && count <= most_files { return }
++    order.sort_by({ a, b => a.0.cmp(b.0) })
++    for x in order {
++        if bytes <= most_bytes && count <= most_files { break }
++        bytes -= cache.tidy.files[x.1].bytes
++        count -= 1
++        cache.tidy.gone.push(x.1)
++    }
++    cache.tidy.gone.reverse()
++}
++
++/// Whether an answer came from the site with this registrable domain, or was asked for by one of its pages.
++priv fn of_site(meta: Metadata, site: str) -> bool {
++    for from in "${meta.url} ${meta.partition}".split(" ") {
++        if (try std.url.parse(from)) is .Ok(u) && in_site(u.host, site) { return true }
++    }
++    false
++}
++
++priv fn file_of_site(path: str, site: str) -> bool needs { std.sys.Fs } {
++    let .Ok(fd) = move (try std.sys.Fs.open(path, .Read)) else { return false }
++    let raw = std.bytes.Bytes.new()
++    let end: u64 = 0
++    while true {
++        let at = raw.len()
++        let got = std.sys.Fs.read_at(fd, at, 16_384, mut raw) ?? 0
++        end = std.bytes.find_byte(raw, at, raw.len(), '\n')
++        if got == 0 || end < raw.len() || raw.len() > 524_288 { break }
++    }
++    std.sys.Fs.close_quiet(move fd)
++    let head = std.bytes.to_str(raw.view_range(0, end)) ?? ""
++    // Few have anything to do with the site, and its name would be in there.
++    if !head.contains(site) { return false }
++    if (try std.json.decode<Metadata>(head)) is .Ok(meta) { of_site(meta, site) } else { true }
++}
++
++/// Forgets what a site has sent and what its pages have asked for, in memory and on disk. `site` is a registrable domain, or
++/// "" for everything. It looks into every file before it returns.
++pub fn Cache.forget(mut cache: Cache, site: str) needs { std.sys.Fs } {
++    let drop: Vec<u32> = []
++    for s in 0..cache.slots.len() {
++        if cache.slots[s].keep is .Some(k) && (site == "" || of_site(k.meta, site)) { drop.push(s.to_u32()) }
++    }
++    for s in drop { let _ = cache.unlink_slot(s) }
++    if cache.dir.is_empty() { return }
++    for e in std.sys.Fs.list(cache.dir) ?? [] {
++        let path = std.path.join(cache.dir, e.name)
++        if e.name.len() == 2 && all_hex(e.name) {
++            for f in std.sys.Fs.list(path) ?? [] { forget_file(std.path.join(path, f.name), f.name, site) }
++        } else { forget_file(path, e.name, site) }
++    }
++}
++
++priv fn forget_file(path: str, name: str, site: str) needs { std.sys.Fs } {
++    if !is_answer(name) && !is_leftover(name) { return }
++    if site == "" || file_of_site(path, site) { let _ = try std.sys.Fs.remove(path) }
++}
 --- a/netio/exchange.blood
 +++ b/netio/exchange.blood
 @@ -75,6 +75,8 @@
@@ -826,7 +1228,16 @@
          rng: move rng, now: std.sys.Clock.now(), unix: std.sys.Clock.wall().ns / 1_000_000_000, next: 0
          net_in: std.bytes.Bytes.with_capacity(65_536), quit: false
      }
-@@ -514,7 +515,7 @@
+@@ -402,6 +403,8 @@
+         io.soon(io.jobs[i].end_ns)
+         io.soon(io.jobs[i].idle_ns)
+     }
++    let tidy = io.cache.keep_tidy(io.config, io.now, io.unix)
++    io.soon(tidy)
+     for i in 0..io.conns.len_linear() { io.conn_tick(i.to_u32()) }
+     for i in 0..io.lookups.len_linear() { io.dns_tick(i) }
+ }
+@@ -514,7 +517,7 @@
              let hit = !watch.is_empty() && unchanged(watch) && unchanged(files)
              io.emit(.Fonts { id, files: move files, watch: move watch, hit })
          }
@@ -1015,6 +1426,292 @@
 +    let raw = raw_bytes(text)
 +    if raw.len() == text.len() { text } else { header_text(raw) }
  }
+--- a/netio/lood_cache_tests.blood
++++ b/netio/lood_cache_tests.blood
+@@ -0,0 +1,283 @@
++/// The HTTP cache on disk: what may lie there, for whom, and how much of it.
++namespace net
++
++priv const AT: i64 = 1_800_000_000
++priv const DAY_NS: i64 = 86_400_000_000_000
++
++priv fn header_of(text: str) -> Vec<Header> {
++    let list: Vec<Header> = []
++    for line in text.split("\n") {
++        let at = line.find(": ") ?? continue
++        list.push(Header { name: net.own(line[0..at]), value: net.own(line[at + 2..]) })
++    }
++    list
++}
++
++/// As if a server had answered `req` with `headers` and `body`.
++priv fn answered(mut io: Io, req: Request, headers: str, body: str, status: u16 = 200)
++    needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.Malformed } {
++    let j = io.job_place(placed(io, req)?)
++    let _ = io.cache_try(j)
++    let ji = j.to_u64()
++    if io.jobs[ji].phase is .Free { return }
++    io.jobs[ji].sent = io.job_headers(ji, false)
++    if io.job_head(j, status, "OK", header_of(headers), "http/1.1") {
++        io.job_body(j, std.bytes.of_str(body))
++        io.job_end(j)
++    }
++}
++
++priv fn placed(io: Io, req: Request) -> Job fails { std.Malformed } {
++    let page: Option<std.url.Url> = if req.referrer.is_empty() { .None } else { (try std.url.parse(req.referrer)).ok() }
++    let url = std.url.parse(req.url)?
++    let rel: SiteRel = if page is .Some(p) { site_rel(p, url) } else { .Same }
++    Job { id: ReqId { raw: 3 }, method: "GET", req: req.clone(), url: move url, page: move page, rel, phase: .Sent, end_ns: io.now, idle_ns: io.now }
++}
++
++/// What the cache has for this request, "" for nothing.
++priv fn kept(mut io: Io, events: std.sync.Channel<Event>, req: Request) -> str
++    needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.Malformed } {
++    let j = io.job_place(placed(io, req)?)
++    while events.try_recv() is .Ok(_) {}
++    if !io.cache_try(j) { io.job_free(j); return "" }
++    while move events.try_recv() is .Ok(e) { if e is .Done { bytes, .. } { return std.text.from_utf8(bytes) ?? "?" } }
++    "?"
++}
++
++priv fn files_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
++    let all: Vec<str> = []
++    for e in std.sys.Fs.list(dir) ?? [] {
++        let path = std.path.join(dir, e.name)
++        if e.kind is .Dir { all.append_move(files_in(path)) } else { all.push(move path) }
++    }
++    all
++}
++
++priv fn signed_in(mut io: Io, who: str) {
++    io.unix = AT
++    if (try std.url.parse("https://a.test/")) is .Ok(u) { io.jar.set_line(u, "sid=$who; Secure; HttpOnly", .Http, .Same, true, AT) }
++}
++
++test "only answers that may lie around go to disk when one is signed in" {
++    provide { std.sys.Host } {
++        for (dest, headers, alone, known) in [
++            (Dest.Script, "cache-control: public, max-age=600", true, true), (.Script, "cache-control: max-age=600", true, true)
++            (.Fetch, "cache-control: max-age=600", true, true), (.Fetch, "cache-control: s-maxage=600\netag: x", true, true)
++            (.Image, "expires: Wed, 01 Jan 2200 00:00:00 GMT", true, true), (.Image, "expires: Sat, 01 Jan 2000 00:00:00 GMT", true, false)
++            (.Fetch, "cache-control: public\netag: x", true, true), (.Image, "etag: x", true, false)
++            (.Image, "last-modified: Sat, 01 Jan 2000 00:00:00 GMT", true, false), (.Fetch, "cache-control: max-age=0\netag: x", true, false)
++            (.Fetch, "cache-control: no-cache\netag: x", true, false), (.Script, "cache-control: private, max-age=600", false, false)
++            (.Script, "cache-control: max-age=600, private=\"x-name\"", true, false), (.Script, "cache-control: public, no-store", false, false)
++            (.Script, "cache-control: public, max-age=600\nset-cookie: n=1", false, false)
++            (.Script, "cache-control: public, max-age=600\nvary: accept-encoding, Cookie", true, false)
++            (.Script, "cache-control: public, max-age=600\nvary: *", false, false), (.Script, "cache-control: public, max-age=600\nvary: origin", true, true)
++            (.Document, "cache-control: public, max-age=600", true, false), (.Frame, "cache-control: public, max-age=600", true, false)
++        ] {
++            for who in ["", "alice"] {
++                let dir = std.r#test.TempDir.new()?
++                defer dir.close_quiet()
++                let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
++                defer events.release()
++                let io = quiet_io(Config { cache_dir: net.own(dir.path()) }, events)?
++                defer io.close()
++                io.unix = AT
++                if who != "" { signed_in(mut io, who) }
++                answered(mut io, Request { url: "https://a.test/x", dest, referrer: "https://a.test/" }, headers, "body")?
++                let want = if who == "" { alone } else { known }
++                assert files_in(dir.path()).len() == (if want { 1u64 } else { 0u64 })
++            }
++        }
++    }
++}
++
++test "an answer for one account never comes back for another, also after a new start" {
++    provide { std.sys.Host } {
++        let dir = std.r#test.TempDir.new()?
++        defer dir.close_quiet()
++        let config = Config { cache_dir: net.own(dir.path()) }
++        let mine = Request { url: "https://a.test/me.json", dest: .Fetch, credentials: .Include, referrer: "https://a.test/" }
++        let face = Request { url: "https://a.test/face.png", dest: .Image, mode: .NoCors, credentials: .Include, referrer: "https://a.test/" }
++        let code = Request { url: "https://a.test/app.js", dest: .Script, mode: .NoCors, credentials: .Include, referrer: "https://a.test/" }
++        let count: u64 = 0
++        for who in ["alice", "bob", "", "alice"] {
++            let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
++            defer events.release()
++            let io = quiet_io(config, events)?
++            defer io.close()
++            io.unix = AT
++            if who != "" { signed_in(mut io, who) }
++            // What bob asked for took the place of what alice had, on disk as in memory.
++            assert kept(mut io, events, mine)? == "" && kept(mut io, events, face)? == ""
++            assert kept(mut io, events, code)? == (if count == 0 { "" } else { "code" })
++            answered(mut io, mine, "cache-control: max-age=600", "mail of $who")?
++            answered(mut io, face, "cache-control: max-age=600", "face of $who")?
++            answered(mut io, code, "cache-control: public, max-age=600", "code")?
++            assert kept(mut io, events, mine)? == "mail of $who" && kept(mut io, events, face)? == "face of $who"
++            count += 1
++            // The same one again, in a program that has just begun.
++            let later: std.sync.Channel<Event> = std.sync.Channel.unbounded()
++            defer later.release()
++            let next = quiet_io(config, later)?
++            defer next.close()
++            next.unix = AT
++            if who != "" { signed_in(mut next, who) }
++            assert kept(mut next, later, mine)? == "mail of $who" && kept(mut next, later, face)? == "face of $who"
++            // Signing in as another without a new start.
++            signed_in(mut next, "carol")
++            assert kept(mut next, later, mine)? == "" && kept(mut next, later, face)? == "" && kept(mut next, later, code)? == "code"
++        }
++    }
++}
++
++test "the files are for their owner, and nobody can sign in with them" {
++    provide { std.sys.Host } {
++        let dir = std.r#test.TempDir.new()?
++        defer dir.close_quiet()
++        let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
++        defer events.release()
++        let place = dir.join("lood/http")?
++        let io = quiet_io(Config { cache_dir: place.clone() }, events)?
++        defer io.close()
++        signed_in(mut io, "topsecret")
++        answered(mut io, Request { url: "https://a.test/x", dest: .Fetch }, "cache-control: max-age=600", "body")?
++        let files = files_in(place)
++        assert files.len() == 1 && !std.sys.Fs.read_text(files[0])?.contains("topsecret")
++        assert std.sys.Fs.stat(files[0])?.mode % 512 == 384 && std.sys.Fs.stat(place)?.mode % 512 == 448
++        // What the server takes back with the next answer goes at once.
++        io.unix += 700
++        answered(mut io, Request { url: "https://a.test/x", dest: .Fetch }, "cache-control: private, max-age=600", "body")?
++        assert kept(mut io, events, Request { url: "https://a.test/x", dest: .Fetch })? == "body"
++        answered(mut io, Request { url: "https://a.test/y", dest: .Fetch }, "cache-control: max-age=600\netag: x", "body")?
++        assert files_in(place).len() == 2
++        io.unix += 700
++        answered(mut io, Request { url: "https://a.test/y", dest: .Fetch }, "cache-control: private, max-age=600", "", 304)?
++        assert files_in(place).len() == 1
++    }
++}
++
++/// A file as the cache writes it, of `size` bytes for its body and last of use `age` days ago.
++priv fn put_file(dir: str, url: str, size: u64, age: i64) -> str needs { std.sys.Fs } {
++    let c = Cache.new(1_000_000, dir)
++    let meta = Metadata { url: net.own(url), reason: "OK", headers: [], vary: [], until: AT, stored: AT, disk: true, partition: "https://top.test https://top.test true" }
++    c.save(CacheKeep { meta: move meta, bytes: Vec.filled(size, 120u8) }, true)
++    let path = cache_path(dir, url)
++    let _ = try std.sys.Fs.set_times(path, .Omit, .At { value: std.time.Timestamp { ns: AT * 1_000_000_000 - age * DAY_NS } })
++    path
++}
++
++priv fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
++
++/// Goes on until there is nothing more to do, and gives how many steps it took.
++priv fn tidied(mut c: Cache, config: Config, move from: u64) -> u64 needs { std.sys.Fs } {
++    let n: u64 = 0
++    let at = c.keep_tidy(config, from, AT)
++    while at != std.u64.MAX { at = c.keep_tidy(config, at, AT); n += 1 }
++    n
++}
++
++test "the cache on disk stays within its limits, and the longest unused go first" {
++    provide { std.sys.Host } {
++        let dir = std.r#test.TempDir.new()?
++        defer dir.close_quiet()
++        let place = net.own(dir.path())
++        let files: Vec<str> = []
++        for i in 0..40 { files.push(put_file(place, "https://a.test/$i", 1000, 40 - i.to_i64())) }
++        // Not ours, whatever they look like: they stay and don't count.
++        let others = ["$place/notes.txt", "$place/ab.response", "$place/${files[0][files[0].len() - 73..]}.bak", "$place/zz/1"]
++        std.sys.Fs.make_dir_all("$place/zz")?
++        for o in others { std.sys.Fs.write_atomic(o, Vec.filled(50_000, 1u8))? }
++        let c = Cache.new(1_000_000, place)
++        assert c.keep_tidy(Config {}, 5, AT) == std.u64.MAX
++        // It doesn't begin at once, and there is room for what comes until the next time.
++        let few = Config { disk_files: 32 }
++        assert c.keep_tidy(few, 5, AT) == 5 + FIRST_LOOK && c.tidy.stage == .Idle
++        let _ = tidied(mut c, few, 5 + FIRST_LOOK)
++        for i in 0..40 { assert there(files[i]) == (i >= 10) }
++        let small = Config { disk_bytes: 16_000 }
++        let _ = tidied(mut Cache.new(1_000_000, place), small, 1)
++        let left: u64 = 0
++        for f in files { if there(f) { left += std.sys.Fs.stat(f)?.len } }
++        assert left <= 15_000 && left > 13_000 && there(files[39])
++        for o in others { assert there(o) }
++    }
++}
++
++test "the next look comes when enough was written" {
++    provide { std.sys.Host } {
++        let dir = std.r#test.TempDir.new()?
++        defer dir.close_quiet()
++        let config = Config { disk_bytes: 160_000, disk_files: 1000 }
++        let c = Cache.new(1_000_000, dir.path())
++        let _ = tidied(mut c, config, 1)
++        let meta = Metadata { url: "https://a.test/", reason: "OK", headers: [], vary: [], until: AT, stored: AT, disk: true }
++        c.save(CacheKeep { meta: Metadata { url: "https://a.test/1", ..meta.clone() }, bytes: Vec.filled(5_000, 120u8) }, true)
++        assert !c.wants_look(config) && c.keep_tidy(config, 10, AT) == std.u64.MAX
++        c.save(CacheKeep { meta: Metadata { url: "https://a.test/2", ..meta.clone() }, bytes: Vec.filled(5_000, 120u8) }, true)
++        assert c.wants_look(config) && c.keep_tidy(config, 20, AT) == 20 + LOOK_PAUSE && !c.wants_look(config)
++        let _ = tidied(mut c, config, 20 + LOOK_PAUSE)
++        for i in 0..63 { c.save(CacheKeep { meta: Metadata { url: "https://b.test/$i", ..meta.clone() }, bytes: [] }, true) }
++        assert c.wants_look(config)
++    }
++}
++
++test "files from before there were folders move into them, and what was never finished goes" {
++    provide { std.sys.Host } {
++        let dir = std.r#test.TempDir.new()?
++        defer dir.close_quiet()
++        let place = net.own(dir.path())
++        let path = put_file(place, "https://a.test/old", 10, 3)
++        let name = net.own(path[path.len() - 73..])
++        std.sys.Fs.rename(path, "$place/$name")?
++        for (at, age) in [("$place/.$name.blood-tmp-1-2", 3i64), ("$place/${name[0..2]}/.$name.blood-tmp-1-2", 3), ("$place/.$name.blood-tmp-7-7", 0)] {
++            std.sys.Fs.write_atomic(at, Vec.filled(5, 1u8))?
++            std.sys.Fs.set_times(at, .Omit, .At { value: std.time.Timestamp { ns: AT * 1_000_000_000 - age * DAY_NS } })?
++        }
++        let c = Cache.new(1_000_000, place)
++        let _ = tidied(mut c, Config { disk_files: 100 }, 1)
++        assert files_in(place) == ["$place/.$name.blood-tmp-7-7", path.clone()]
++        assert cache_load(place, "https://a.test/old", 1_000_000) is .Some(k) && k.bytes.len() == 10 && k.touched == AT - 3 * 86_400
++    }
++}
++
++test "what is of use again counts as new, and is marked once a day" {
++    provide { std.sys.Host } {
++        let dir = std.r#test.TempDir.new()?
++        defer dir.close_quiet()
++        let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
++        defer events.release()
++        let io = quiet_io(Config { cache_dir: net.own(dir.path()) }, events)?
++        defer io.close()
++        io.unix = AT
++        let req = Request { url: "https://a.test/x", dest: .Image }
++        answered(mut io, req, "cache-control: public, max-age=9999999", "body")?
++        let path = cache_path(dir.path(), "https://a.test/x")
++        for (later, seen) in [(0i64, 0i64), (86_399, 0), (86_400, 86_400), (90_000, 86_400), (200_000, 200_000)] {
++            if later == 0 { std.sys.Fs.set_times(path, .Omit, .At { value: std.time.Timestamp { ns: AT * 1_000_000_000 } })? }
++            io.unix = AT + later
++            assert kept(mut io, events, req)? == "body"
++            assert std.sys.Fs.stat(path)?.modified.ns / 1_000_000_000 == AT + seen
++        }
++    }
++}
++
++test "what a site has sent, and what its pages have asked for, can be forgotten" {
++    provide { std.sys.Host } {
++        let dir = std.r#test.TempDir.new()?
++        defer dir.close_quiet()
++        let place = net.own(dir.path())
++        let own = put_file(place, "https://www.a.test/x", 20_000, 1)
++        let near = put_file(place, "https://nota.test/a.test", 10, 1)
++        let c = Cache.new(1_000_000, place)
++        let meta = Metadata { url: "https://cdn.test/1", reason: "OK", headers: [], vary: [], until: AT, stored: AT, disk: true }
++        for (url, top) in [("https://cdn.test/1", "https://shop.a.test https://shop.a.test true"), ("https://cdn.test/2", "https://b.test https://a.test true"), ("https://cdn.test/3", "https://b.test https://b.test true")] {
++            c.save(CacheKeep { meta: Metadata { url: net.own(url), partition: net.own(top), ..meta.clone() } }, true)
++        }
++        std.sys.Fs.write_atomic("$place/mine", [1u8])?
++        assert c.count == 3
++        c.forget("a.test")
++        assert c.count == 1 && !there(own) && there(near)
++        assert !there(cache_path(place, "https://cdn.test/1")) && !there(cache_path(place, "https://cdn.test/2")) && there(cache_path(place, "https://cdn.test/3"))
++        c.forget("")
++        assert c.count == 0 && files_in(place) == ["$place/mine"]
++    }
++}
 --- a/netio/lood_hsts_tests.blood
 +++ b/netio/lood_hsts_tests.blood
 @@ -0,0 +1,165 @@
