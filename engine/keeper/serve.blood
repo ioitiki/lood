@@ -170,11 +170,11 @@ fn Keeper.ask(mut k: Keeper, mut io: net.Io, i: u64, kind: u8, id: u64, body: [u
                     above: move above })
                 .None => k.answer(i, .Cookies { id: whole, text: "" }, id)
             }
-        .Some(.WsOpen { id: whole, url, protocols, origin, .. }) => {
+        .Some(.WsOpen { id: whole, url, protocols, origin, top, above, .. }) => {
             k.names.look(mut io)
-            let origin = k.lines[i].trust.judge_origin(origin)
+            let (from, page, between) = k.lines[i].trust.judge_socket(origin, top, above)
             io.command(.WsOpen { inspect: false, id: whole, url: move url, protocols: move protocols,
-                origin: move origin })
+                origin: move from, top: move page, above: move between })
         }
         .Some(c) => io.command(move c)
         .None => {

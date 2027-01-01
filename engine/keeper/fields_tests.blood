@@ -1,0 +1,156 @@
+/// Every field of what a page asks and hears has to go over the line, and every field of a cookie into the file. Who
+/// adds one to the network's own structs doesn't think of that, and nothing else would tell: the other side would get
+/// the value it has by default. So these tests read from the source which fields there are.
+namespace keeper
+
+const SOURCE: str = "vendor/net/protocol.blood"
+
+/// The fields of what begins with `name`: a struct, or one of the cases of an enum.
+fn fields_of(source: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let inside = false
+    for line in source.lines() {
+        let l = line.trim()
+        if l.starts_with("$name {") && l.ends_with("}") {
+            // All in one line. A name is what stands before a colon.
+            let parts = l.split(":")
+            for i in 0..parts.len() - 1 { let words = parts[i].split(" "); out.push(words[words.len() - 1].clone()) }
+            return out
+        }
+        if l == "$name {" { inside = true } else if inside {
+            if l == "}" { return out }
+            if l.starts_with("pub ") { out.push(base.own(l[4..l.find(":") ?? l.len()])) }
+        }
+    }
+    out
+}
+
+/// How the value of a field begins in an object of JSON. `None` when there is no such field.
+fn start_of(json: str, field: str) -> Option<str> {
+    let key = "\"$field\":"
+    let at = json.find(key) ?? return .None
+    .Some(base.own(json[at + key.len()..std.num.min(at + key.len() + 4, json.len())]))
+}
+
+/// The fields of `name` that don't go along. `full` has a value of its own for each that does, and `bare` none.
+fn forgotten(name: str, stays: [str], full: str, bare: str) -> Vec<str> needs { std.sys.Fs } {
+    let fields = fields_of(std.sys.Fs.read_text(SOURCE) ?? "", name)
+    // Else nothing was looked at.
+    if fields.len() < 3 || stays.any({ s => !fields.contains(s) }) { return ["the fields of $name"] }
+    fields.retain({ f => !stays.any({ s => s == f })
+        && (start_of(full, f) is .None || start_of(full, f) == start_of(bare, f)) })
+    fields
+}
+
+fn said(c: net.Cmd) -> str {
+    let b = link.ask_frame(c)
+    let .Whole { from, to, .. } = link.next_frame(b, 0) else { return "" }
+    // The words of a request have their length before them.
+    base.own(std.bytes.to_str(b.view_range(if c is .Start { .. } { from + 4 } else { from }, to)) ?? "")
+}
+
+fn back(c: net.Cmd) -> Option<net.Cmd> {
+    let b = link.ask_frame(c)
+    let .Whole { kind, id, from, to } = link.next_frame(b, 0) else { return .None }
+    link.ask_of(link.Kind.of(kind) ?? return .None, id, b.view_range(from, to))
+}
+
+fn heard(e: net.Event) -> str {
+    let p = link.Pipe.new()
+    link.put_event(mut p, e, 1, "")
+    base.own(std.bytes.to_str(p.front()[link.HEAD..]) ?? "")
+}
+
+fn heard_back(e: net.Event) -> Option<net.Event> {
+    let p = link.Pipe.new()
+    link.put_event(mut p, e, 1, "")
+    let .Whole { kind, id, from, to } = link.next_frame(p.front(), 0) else { return .None }
+    let all = std.slice.to_vec(p.front())
+    match move link.event_of(link.Kind.of(kind) ?? return .None, id, all[from..to], []) {
+        .Some((ev, _)) => .Some(move ev)
+        .None => .None
+    }
+}
+
+/// As `forgotten`, and what was understood at the other end says the same.
+fn asks_whole(name: str, stays: [str], full: net.Cmd, bare: net.Cmd) needs { std.sys.Fs } {
+    assert forgotten(name, stays, said(full), said(bare)) == []
+    assert back(full) is .Some(c) && said(c) == said(full)
+}
+
+fn hears_whole(name: str, stays: [str], full: net.Event, bare: net.Event) needs { std.sys.Fs } {
+    assert forgotten(name, stays, heard(full), heard(bare)) == []
+    assert heard_back(full) is .Some(e) && heard(e) == heard(full)
+}
+
+const ID: net.ReqId = net.ReqId { raw: 1 }
+
+test "every field of a request goes to lood-net, or is named here" {
+    provide { std.sys.Host } {
+        let own = net.csp_origin("https://self.test") ?? net.CspOrigin {}
+        let policy = net.CspRedirectPolicy { own, sources: [["a"]] }
+        let full = net.Request {
+            chain: net.Chain { secure_context: true, form_submission: true }, priority: .Low, url: "u", method: "POST"
+            headers: [net.Header { name: "a", value: "b" }], byte_fields: [net.Header { name: "A", value: "b" }]
+            cookies: .Some("a=b"), dest: .Image, mode: .Cors, credentials: .Omit, redirect: .Error
+            worker_policy: .Some(policy.clone()), object_policy: .Some(policy.clone())
+            csp_redirect: .Some(policy), referrer: "r", referer_source: "s", referer_policy: "p", force_preflight: true
+            non_replayable: true, top: "t", above: ["x"], cache: .ForceCache, timeout_ms: 7, stream: true
+        }
+        let bare = net.Request { url: "" }
+        // The body goes too, but not in words. The others are for who watches the traffic in the page.
+        let stays = ["body", "chain", "inspect", "blob_upload", "disk_parts", "script_source", "from_css", "probe",
+            "probe_dest", "fragment"]
+        asks_whole("pub struct Request", stays, .Start { id: ID, req: full.clone() },
+            .Start { id: ID, req: bare.clone() })
+        // Of where a request has been before nobody is believed.
+        asks_whole("pub struct Chain", ["dropped_body", "hops", "rel", "tainted", "cors", "end_ns"],
+            .Start { id: ID, req: move full }, .Start { id: ID, req: move bare })
+    }
+}
+
+test "every field of the other things a page asks goes along, or is named here" {
+    provide { std.sys.Host } {
+        asks_whole("Cookie", ["id"], .Cookie { id: ID, url: "u", set: "s", top: "t", above: ["x"] },
+            .Cookie { id: ID, url: "", set: "", top: "" })
+        asks_whole("WsOpen", ["id", "inspect"], .WsOpen { inspect: true, id: ID, url: "u", protocols: ["p"]
+            origin: "o", top: "t", above: ["x"] },
+            .WsOpen { inspect: false, id: ID, url: "", protocols: [], origin: "" })
+        asks_whole("WsClose", ["id"], .WsClose { id: ID, code: 7, reason: "r" },
+            .WsClose { id: ID, code: 0, reason: "" })
+    }
+}
+
+test "every field of an answer goes to the page, or is named here" {
+    provide { std.sys.Host } {
+        let full = net.Head {
+            navigation_referrer: .Some("r"), status: 204, status_text: "s", url: "u", redirected: true
+            headers: [net.Header { name: "a", value: "b" }], protocol: "h2", opaque: true, corp_blocked: true
+            cors: true, cookies: true, packed: "br"
+        }
+        let bare = net.Head { status: 0, status_text: "", url: "", redirected: false, headers: [], protocol: "" }
+        // These too are for who watches the traffic.
+        hears_whole("pub struct Head", ["timing", "hop", "wire"], .Head { id: ID, head: move full },
+            .Head { id: ID, head: move bare })
+        hears_whole("Failed", ["id", "sent"], .Failed { id: ID, kind: .Dns, message: "m", cookies: true
+            blocked_url: "b" }, .Failed { id: ID, kind: .BadUrl, message: "" })
+        hears_whole("WsClosed", ["id"], .WsClosed { id: ID, code: 7, reason: "r", clean: true },
+            .WsClosed { id: ID, code: 0, reason: "", clean: false })
+    }
+}
+
+test "every field of a cookie goes into the file, and comes back from it" {
+    provide { std.sys.Host } {
+        let full = net.Cookie {
+            partition: "https://t.test", cross_site_ancestor: true, source_scheme: "Secure", name: "n", value: "v"
+            domain: "a.test", host_only: true, path: "/p", expires: .Some(900), secure: true, http_only: true
+            same_site: "Lax", created: 7, used: 8, by_script: true
+        }
+        let line = cookie_line(full, 100)
+        let bare = cookie_line(net.Cookie { name: "", value: "", domain: "" }, 100)
+        assert forgotten("pub struct Cookie", [], line, bare) == []
+        let jar = net.Jar.new()
+        recall_cookies(mut jar, std.bytes.of_str(line))
+        assert jar.all(100) == [full]
+    }
+}

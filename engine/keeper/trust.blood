@@ -85,5 +85,11 @@ fn Trust.judge_cookie(t: Trust, url: str, top: str, above: Vec<str>) -> Option<(
     .Some((NOWHERE, move more))
 }
 
-/// Where a socket says it comes from.
-fn Trust.judge_origin(t: Trust, origin: str) -> str { if t.is_open(origin) { base.own(origin) } else { "null" } }
+/// Where a socket says it comes from: its origin, the top page, and those between.
+fn Trust.judge_socket(t: Trust, origin: str, top: str, above: Vec<str>) -> (str, str, Vec<str>) {
+    let from = if t.is_open(origin) { base.own(origin) } else { "null" }
+    if t.is_top(if top == "" { origin } else { top }) { return (move from, base.own(top), above.clone()) }
+    let more = above.clone()
+    more.push(base.own(NOWHERE))
+    (move from, NOWHERE, move more)
+}

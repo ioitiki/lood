@@ -77,9 +77,11 @@ test "the other commands arrive too" {
     let .Some(.Upload { bytes, last, .. }) = there_and_back(.Upload { id, bytes: [1, 2],
         last: true }) else { assert false; return }
     assert bytes == [1u8, 2] && last
-    let .Some(.WsOpen { url: ws, protocols, origin, .. }) = there_and_back(.WsOpen { inspect: true, id,
-        url: "ws://a.test/", protocols: ["p", "q"], origin: "http://a.test" }) else { assert false; return }
+    let .Some(.WsOpen { url: ws, protocols, origin, top: page, above: between, .. }) = there_and_back(.WsOpen {
+        inspect: true, id, url: "ws://a.test/", protocols: ["p", "q"], origin: "http://a.test", top: "http://t.test/"
+        above: ["y"] }) else { assert false; return }
     assert ws == "ws://a.test/" && protocols == ["p", "q"] && origin == "http://a.test"
+    assert page == "http://t.test/" && between == ["y"]
     let .Some(.WsSend { text, bytes: said, .. }) = there_and_back(.WsSend { id, text: false,
         bytes: [7] }) else { assert false; return }
     assert !text && said == [7u8]

@@ -35,7 +35,8 @@ priv struct AskRequest {
 priv struct AskCookie { url: str = "", set: str = "", top: str = "", above: Vec<str> = [] }
 
 @derive(std.Json)
-priv struct AskSocket { url: str = "", protocols: Vec<str> = [], origin: str = "" }
+priv struct AskSocket { url: str = "", protocols: Vec<str> = [], origin: str = "", top: str = "",
+    above: Vec<str> = [] }
 
 @derive(std.Json)
 priv struct AskClose { code: u16 = 0, reason: str = "" }
@@ -95,9 +96,9 @@ pub fn ask_frame(c: net.Cmd) -> std.bytes.Bytes {
             frame(.Cookie, id.raw, std.bytes.of_str(std.json.encode(AskCookie { url: url.clone(), set: set.clone(),
                 top: top.clone(), above: above.clone() })), [])
         .Upload { id, bytes, last } => flagged(.Upload, id, last, bytes)
-        .WsOpen { id, url, protocols, origin, .. } =>
+        .WsOpen { id, url, protocols, origin, top, above, .. } =>
             frame(.WsOpen, id.raw, std.bytes.of_str(std.json.encode(AskSocket { url: url.clone(),
-                protocols: protocols.clone(), origin: origin.clone() })), [])
+                protocols: protocols.clone(), origin: origin.clone(), top: top.clone(), above: above.clone() })), [])
         .WsSend { id, text, bytes } => flagged(.WsSend, id, text, bytes)
         .WsClose { id, code, reason } => frame(.WsClose, id.raw,
             std.bytes.of_str(std.json.encode(AskClose { code, reason: reason.clone() })), [])
@@ -146,7 +147,7 @@ pub fn ask_of(kind: Kind, raw: u64, body: [u8]) -> Option<net.Cmd> {
             if body.len > MAX_WORDS { return .None }
             let .Ok(w) = move (try std.json.decode_bytes<AskSocket>(body)) else { return .None }
             .Some(.WsOpen { inspect: false, id, url: w.url.clone(), protocols: w.protocols.clone(),
-                origin: w.origin.clone() })
+                origin: w.origin.clone(), top: w.top.clone(), above: w.above.clone() })
         }
         .WsSend => if body.len == 0 { .None } else {
             .Some(.WsSend { id, text: body[0] == 1, bytes: std.slice.to_vec(body[1..]) })

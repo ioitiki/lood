@@ -74,6 +74,24 @@ test "a script sees cookies only where the page is" {
         && above.is_empty()
     assert t.judge_cookie("https://f.test/", "https://f.test/", []) is .Some((top, above)) && top == NOWHERE
         && above == [NOWHERE]
-    assert t.judge_origin("https://a.test") == "https://a.test"
-    assert t.judge_origin("https://bank.test") == "null"
+}
+
+fn socket(t: Trust, origin: str, top: str, above: str) -> str {
+    let between: Vec<str> = if above == "" { [] } else { [base.own(above)] }
+    let (from, page, all) = t.judge_socket(origin, top, between)
+    "$from $page ${std.text.join(all, " ")}"
+}
+
+test "a socket comes from where the page is" {
+    let t = Trust {}
+    let _ = t.delivered(KEY, .Document, "https://a.test/")
+    let _ = t.delivered(KEY, .Frame, "https://f.test/")
+    let (a, f, bank) = ("https://a.test", "https://f.test", "https://bank.test")
+    // The top page itself, a frame in it, and a frame in that one.
+    assert socket(t, a, "$a/x", "") == "$a $a/x " && socket(t, a, "", "") == "$a  "
+    assert socket(t, f, "$a/", "") == "$f $a/ " && socket(t, a, "$a/", "$f/") == "$a $a/ $f/"
+    // A frame that names no other top page than itself, one that isn't there, and a top page that isn't.
+    assert socket(t, f, "", "") == "$f $NOWHERE $NOWHERE"
+    assert socket(t, bank, "$a/", "") == "null $a/ " && socket(t, bank, "$bank/", "") == "null $NOWHERE $NOWHERE"
+    assert socket(t, a, "$bank/", "$f/") == "$a $NOWHERE $f/ $NOWHERE"
 }
