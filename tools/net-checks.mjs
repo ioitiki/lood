@@ -107,6 +107,8 @@ const server = http.createServer(async (req, res) => {
     case '/told':
       asked.push(`TOLD ${url.hostname}${url.search} ${req.headers['sec-fetch-site']} ${req.headers.cookie ?? ''}`)
       return answer(talking, html)
+    // What the address says, as what it says.
+    case '/say': return answer(url.searchParams.get('text'), { 'content-type': url.searchParams.get('as') })
     case '/calls': return answer("<script>new WebSocket(`ws://${location.host}/ws-framed`)</script>", html)
     case '/frames': {
       const frames = url.searchParams.getAll('src').map((s) => `<iframe src="${s}"></iframe>`)
@@ -737,6 +739,60 @@ const checks = {
     const claim = { origin: p.site(), top: `${p.site()}/page`, above: [] }
     bad.say(KIND.wsOpen, 900, { url: `${ws}/ws-bad`, protocols: [], ...claim })
     same('of a page that isn\'t there', await heard('ws-bad'), `WS ${p.host()}/ws-bad null open=1`)
+  },
+
+  // A worker has no page of its own. What it asks for counts as asked for by the page that made it, wherever its script
+  // is from, and when that page is a frame, the ones around it count too. A frame that has no address is its maker's.
+  async workers(p) {
+    await p.start()
+    const a = await p.tab(`${p.site()}/page`), at = p.site(), ws = at.replace('http', 'ws')
+    await a.run("return text('/in')")
+    await a.run("return text('/set?c=open%3D1%3B Secure%3B SameSite%3DNone%3B Path%3D/')")
+    const all = 'sid=secret; strict=yes; name=Ada; open=1', js = 'text/javascript', html = 'text/html'
+    // Pieces of code that are put into each other: as text in a script, as an address, as a script in a page.
+    const quoted = (code) => JSON.stringify(code).replaceAll('<', '\\x3c')
+    const say = (type, code) => quoted(`${at}/say?as=${type}&text=${encodeURIComponent(code)}`)
+    const blob = (type, code) => `URL.createObjectURL(new Blob([${quoted(code)}], { type: '${type}' }))`
+    const script = (code) => `<!doctype html><body><script>${code}</script>`
+    const frame = (how) => `{ const f = document.createElement('iframe'); ${how}; document.body.append(f) }`
+    const calls = (name) => `new WebSocket('${ws}/${name}')
+      fetch('${at}/told?${name}-fetch', { credentials: 'include' })
+      if (self.importScripts) try { importScripts('${at}/told?${name}-import') } catch {}`
+    const heard = async (what, name, cookies, { origin = at, imports = true } = {}) => {
+      const starts = [`WS ${p.host()}/${name} `, `TOLD ${p.host()}?${name}-fetch `]
+      if (imports) starts.push(`TOLD ${p.host()}?${name}-import `)
+      const [socket, ...told] = await until(`what ${what} asks for`, () => {
+        const found = starts.map((start) => asked.find((x) => x.startsWith(start)))
+        return found.every(Boolean) && found
+      })
+      same(`the socket of ${what}`, socket, `WS ${p.host()}/${name} ${origin} ${cookies}`)
+      for (const x of told) same(`what ${what} asks for`, x.split(' ').slice(3).join(' '), cookies)
+    }
+
+    await a.run(`new Worker(${say(js, calls('plain'))})`)
+    await heard('a worker', 'plain', all)
+    await a.run(`new Worker(${blob(js, calls('made'))})`)
+    await heard('a worker from an object URL', 'made', all)
+    await a.run(`new SharedWorker(${blob(js, calls('common'))})`)
+    await heard('a shared worker', 'common', all)
+    await a.run(`new Worker('data:${js},' + encodeURIComponent(${quoted(calls('nobody'))}))`)
+    await heard("a worker that is nobody's", 'nobody', 'open=1', { origin: 'null' })
+    await a.run(frame(`f.srcdoc = ${quoted(script(calls('inline')))}`))
+    await heard('a frame without an address', 'inline', all, { imports: false })
+    await a.run(frame(`f.sandbox = 'allow-scripts'; f.srcdoc = ${quoted(script(calls('locked')))}`))
+    await heard('a frame that is locked in', 'locked', 'open=1', { origin: 'null', imports: false })
+    await a.run(frame(`f.src = ${blob(html, script(frame(`f.srcdoc = ${quoted(script(calls('deep')))}`)))}`))
+    await heard('a frame in one from an object URL', 'deep', all, { imports: false })
+
+    // This tab has been on the site, so `lood-net` can't know better than the page.
+    const outer = `new Worker(${blob(js, calls('inner'))}); ${calls('outer')}`
+    const inside = script(`new Worker(${say(js, outer)}); new SharedWorker(${blob(js, calls('shared'))})
+      navigator.serviceWorker.register(${say(js, calls('service'))})`)
+    await a.open(`${p.site('b')}/frames?src=${encodeURIComponent(JSON.parse(say(html, inside)))}`)
+    await heard('a worker of a frame in another site', 'outer', 'open=1')
+    await heard('a worker of that worker', 'inner', 'open=1')
+    await heard('a shared worker of that frame', 'shared', 'open=1')
+    await heard('a service worker of that frame', 'service', 'open=1')
   },
 
   // Being signed in doesn't switch the cache off, neither the one in memory nor the one on the disk. But nobody gets
