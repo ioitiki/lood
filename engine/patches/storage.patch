@@ -1,6 +1,6 @@
 --- a/engine/web/lood_storage_tests.blood
 +++ b/engine/web/lood_storage_tests.blood
-@@ -0,0 +1,280 @@
+@@ -0,0 +1,290 @@
 +/// `localStorage` that somebody outside keeps. Here that is the test itself: it reads what the page says, and answers.
 +namespace web
 +
@@ -16,7 +16,9 @@
 +
 +priv fn shared(frame: bool = false) -> Shared needs { std.sys.Poll } fails { std.sys.IoError } {
 +    let poller = std.sys.Poll.open()?
-+    let waker = poller.waker(std.sys.Token { raw: 1 }) catch { e => { let _ = try std.sys.Poll.close(mut poller); fail e } }
++    let waker = poller.waker(std.sys.Token { raw: 1 }) catch {
++        e => { let _ = try std.sys.Poll.close(mut poller); fail e }
++    }
 +    let asked = std.sync.Channel.unbounded<net.Cmd>()
 +    let events = std.sync.Channel.unbounded<net.Event>()
 +    let says = events.sink()
@@ -95,7 +97,8 @@
 +    provide { std.sys.Host } {
 +        let s = shared()?
 +        s.tell(news(.Whole, 0, []))
-+        let _ = s.run("localStorage.a='1';localStorage.a='2';localStorage.removeItem('a');localStorage.b='3';fetch('/x');localStorage.c='4';document.title=document.cookie.length")
++        let first = "localStorage.a='1';localStorage.a='2';localStorage.removeItem('a');localStorage.b='3'"
++        let _ = s.run("$first;fetch('/x');localStorage.c='4';document.title=document.cookie.length")
 +        let order = ""
 +        while move s.asked.try_recv() is .Ok(c) {
 +            match c {
@@ -125,7 +128,8 @@
 +        s.p.host.publish_storage()
 +        s.tell(news(.Whole, 0, [op("mine", "0"), op("other", "x")]))
 +        s.settle()
-+        assert s.run("localStorage.mine+localStorage.other+JSON.stringify(heard)") == "1x[[\"other\",null,\"x\",\"https://a.test/\"]]"
++        assert s.run("localStorage.mine+localStorage.other+JSON.stringify(heard)")
++            == "1x[[\"other\",null,\"x\",\"https://a.test/\"]]"
 +        s.close()
 +    }
 +}
@@ -134,11 +138,15 @@
 +    provide { std.sys.Host } {
 +        let s = shared(true)?
 +        s.tell(news(.Whole, 0, [op("k", "was")]))
-+        let _ = s.run("$HEAR;var inner=[];frames[0].addEventListener('storage',e=>inner.push(e.newValue));localStorage.length")
-+        s.tell(news(.Changed, 0, [op("k", "is", .Some("was")), net.StorageOp { key: .Some("k"), old: .Some("is") }, net.StorageOp {}]))
++        let _ = s.run("$HEAR;var inner=[];frames[0].addEventListener('storage',e=>inner.push(e.newValue))")
++        let _ = s.run("localStorage.length")
++        let gone = net.StorageOp { key: .Some("k"), old: .Some("is") }
++        s.tell(news(.Changed, 0, [op("k", "is", .Some("was")), gone, net.StorageOp {}]))
 +        s.settle()
-+        assert s.run("JSON.stringify([heard,inner,localStorage.length])")
-+            == "[[[\"k\",\"was\",\"is\",\"https://a.test/other\"],[\"k\",\"is\",null,\"https://a.test/other\"],[null,null,null,\"https://a.test/other\"]],[\"is\",null,null],0]"
++        assert s.run("JSON.stringify(heard.map(e=>e.slice(0,3)))")
++            == "[[\"k\",\"was\",\"is\"],[\"k\",\"is\",null],[null,null,null]]"
++        assert s.run("String(heard.every(e=>e[3]==='https://a.test/other'))") == "true"
++        assert s.run("JSON.stringify([inner,localStorage.length])") == "[[\"is\",null,null],0]"
 +        // And what is said to be kept is nothing new.
 +        let _ = s.run("heard=[];localStorage.k='mine'")
 +        s.p.host.publish_storage()
@@ -195,8 +203,9 @@
 +        s.p.host.publish_storage()
 +        s.tell(news(.Whole, 0, [op("same", "1"), op("old", "2"), op("new", "3")]))
 +        s.settle()
-+        assert s.run("JSON.stringify([heard.map(e=>e.slice(0,3)),Object.entries(localStorage).sort()])")
-+            == "[[[\"gone\",\"1\",null],[\"new\",null,\"3\"]],[[\"mine\",\"1\"],[\"new\",\"3\"],[\"old\",\"mine\"],[\"same\",\"1\"]]]"
++        assert s.run("JSON.stringify(heard.map(e=>e.slice(0,3)))") == "[[\"gone\",\"1\",null],[\"new\",null,\"3\"]]"
++        assert s.run("JSON.stringify(Object.entries(localStorage).sort())")
++            == "[[\"mine\",\"1\"],[\"new\",\"3\"],[\"old\",\"mine\"],[\"same\",\"1\"]]"
 +        s.close()
 +    }
 +}
@@ -262,7 +271,8 @@
 +    let t = Host.new(net.Handle.offline()?, PageOptions {})
 +    for i in 0..STORAGE_MINE {
 +        let key: Option<str> = if i == 100 { .None } else { .Some("k${i % 1000}") }
-+        t.tools.storage_mine.push(StorageMutation { sequence: i, origin: if i % 2 == 0 { HERE } else { "https://b.test" }, url: "", key, value: .None })
++        let origin = if i % 2 == 0 { HERE } else { "https://b.test" }
++        t.tools.storage_mine.push(StorageMutation { sequence: i, origin, url: "", key, value: .None })
 +    }
 +    tidy_storage(mut t.tools)
 +    assert t.tools.storage_mine.len() == 1001
@@ -519,7 +529,7 @@
 +}
 --- a/net/lood_storage_news_tests.blood
 +++ b/net/lood_storage_news_tests.blood
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,55 @@
 +namespace net
 +
 +priv fn full() -> StorageNews {
@@ -572,7 +582,8 @@
 +    assert storage_space("😀") == 4
 +    // Three units in base64.
 +    assert storage_space("\x00u16:AAAAAAAA") == 6
-+    assert storage_space("\x00u16:ANg=") == 2 && storage_space("\x00u16:AAAAAA==") == 4 && storage_space("\x00u16:") == 0
++    assert storage_space("\x00u16:ANg=") == 2 && storage_space("\x00u16:AAAAAA==") == 4
++    assert storage_space("\x00u16:") == 0
 +}
 --- a/net/storage_news.blood
 +++ b/net/storage_news.blood

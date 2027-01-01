@@ -1525,7 +1525,8 @@ async function stores(n) {
     }
     for (const [k, part] of ['the loop', 'until the next task'].entries()) {
       const [a, b] = got.map((all) => middle(all.map((x) => x[k])))
-      console.log(`${what}, ${part}: ${a.toFixed(2)} ms, ${b.toFixed(2)} ms before (${((a / b - 1) * 100).toFixed(0)}%)`)
+      const more = ((a / b - 1) * 100).toFixed(0)
+      console.log(`${what}, ${part}: ${a.toFixed(2)} ms, ${b.toFixed(2)} ms before (${more}%)`)
     }
   }
   // How long the first look takes, with a little in it and with a lot.
