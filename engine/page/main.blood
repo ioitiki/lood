@@ -60,7 +60,7 @@ fn lend(bells: std.sync.Channel<net.Bell>, bell: net.Bell) {
 }
 
 fn run(o: Options, settings: net.Config, zone: str, trace: bool, check: bool, fd: std.os.Fd)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks, std.os.Libc, std.sys.Stdio } {
     let poller = std.sys.Poll.open() ?? return
     let bell = match move (try poller.waker(std.sys.Token { raw: 1 })) {
         .Ok(w) => net.Bell.new(move w)

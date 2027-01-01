@@ -209,14 +209,15 @@ fn Keeper.send(mut k: Keeper, mut io: net.Io) -> bool needs { std.os.Libc, std.s
     more
 }
 
-/// Wait for what matters on a line: for more from a page only when it takes what it asked for.
+/// Wait for what matters on a line: for more from a page only when it takes what it asked for. Something always has to
+/// be waited for, and a page that is behind has more coming.
 fn Keeper.listen(mut k: Keeper, mut io: net.Io, i: u64) needs { std.sys.Poll } {
     let reads = !k.lines[i].full
-    let writes = k.lines[i].blocked
+    let writes = k.lines[i].blocked || !reads
     if reads == k.lines[i].reads && writes == k.lines[i].writes { return }
     k.lines[i].reads = reads
     k.lines[i].writes = writes
-    let want = if reads { std.sys.Interest.of(.Readable) } else { std.sys.Interest.empty() }
+    let want = std.sys.Interest.of(if reads { .Readable } else { .Writable })
     if writes { want = want.with(.Writable) }
     if !watch(mut io.poller, k.lines[i].fd, line_token(k.lines[i].serial), want) { k.lines[i].over = true }
 }
@@ -264,9 +265,10 @@ fn Keeper.hold(mut k: Keeper, mut io: net.Io) needs { std.sys.Net, std.sys.Poll,
     }
 }
 
-/// Stop reading from a connection to a server, or go on.
+/// Stop reading from a connection to a server, or go on. The poller has to wait for something: that the socket takes
+/// more is told only once this way, and it is also what the network itself may be waiting for.
 fn rest(mut io: net.Io, c: u64, wait: bool) needs { std.sys.Poll } {
-    let want = if wait { std.sys.Interest.empty() } else { std.sys.Interest.of(.Readable) }
+    let want = if wait { std.sys.Interest.of(.Writable).with(.Edge) } else { std.sys.Interest.of(.Readable) }
     if io.conns[c].writing { want = want.with(.Writable) }
     let _ = watch(mut io.poller, io.conns[c].fd, net.conn_token(c.to_u32(), io.conns[c].gen, net.MAIN_ATTEMPT), want)
 }
