@@ -60,9 +60,9 @@ fn St.rest(mut s: St, i: u64) {
 /// So long the others of a site wait for the first one. Nobody knows when a slow one comes.
 const AHEAD_NS: u64 = 3_000_000_000
 
-/// Sooner they would only come back signed in. Of each site one comes first, the one that someone looks at, and the others
-/// once it is there: a site gives whoever comes without a cookie a session of its own, and of several at once only the last
-/// one's counts. Whoever then signed in on another page would be refused.
+/// Sooner they would only come back signed in. Of each site one comes first, the one that someone looks at, and the
+/// others once it is there: a site gives whoever comes without a cookie a session of its own, and of several at once
+/// only the last one's counts. Whoever then signed in on another page would be refused.
 fn St.start_held(mut s: St) {
     for rank in 0..3u64 {
         for i in 0..s.tabs.len() {

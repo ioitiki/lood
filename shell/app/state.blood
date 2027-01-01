@@ -34,8 +34,8 @@ pub struct Tab {
     iw: f32 = 0.0
     ih: f32 = 0.0
     iscale: f32 = 1.0
-    /// That picture is of someone who has signed out since. It goes by then if no other has come, 0 while one is awaited.
-    /// And one that had to go, while it fades.
+    /// That picture is of someone who has signed out since. It goes by then if no other has come, 0 while one is
+    /// awaited. And one that had to go, while it fades.
     past: bool = false
     past_by: u64 = 0
     gone: ui.ImageId = ui.ImageId.none()

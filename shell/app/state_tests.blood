@@ -2778,8 +2778,8 @@ test "of each site the page on show starts first, and the others once it is ther
         s.wake(more)
         hear(mut s, more, Note { op: "state", url: "https://site1.co.uk/b", site: "site1.co.uk" })
         s.sign_out("")
-        // Each comes without a cookie and gets a session of its own. Of several at once only the last one's would count, and
-        // whoever signed in on another page would be refused.
+        // Each comes without a cookie and gets a session of its own. Of several at once only the last one's would count,
+        // and whoever signed in on another page would be refused.
         assert answers(mut s, "", .Done) == ["open ${ids[2]} https://www.site0.com/a", "open ${ids[1]} https://site1.co.uk/"]
         s.orders.clear()
         hear(mut s, ids[2], Note { op: "state", url: "https://www.site0.com/a", site: "site0.com", loading: true, progress: 0.3 })

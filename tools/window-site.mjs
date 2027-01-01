@@ -1,12 +1,12 @@
 // The sites of tools/window-checks.sh, which starts it. Every name ending in `.localhost` is a site of its own, and one
-// signs in to it as to most: with a form, a cookie that scripts can't see, and a redirect. The form is only good for who
-// has got it: a visitor gets a number in a cookie and in the form, and they have to be the same.
+// signs in to it as to most: with a form, a cookie that scripts can't see, and a redirect. The form is only good for
+// who has got it: a visitor gets a number in a cookie and in the form, and they have to be the same.
 //
 //   node tools/window-site.mjs PORTFILE LOG
 //
 // PORTFILE   gets the port once it listens
-// LOG        gets a line for each answer, `post GET /mail 200 as Ada`, one for what a page tells, `post says typed`, and
-//            one for a visitor who had no number yet, `post has a visitor`
+// LOG        gets a line for each answer, `post GET /mail 200 as Ada`, one for what a page tells, `post says typed`,
+//            and one for a visitor who had no number yet, `post has a visitor`
 import http from 'node:http'
 import fs from 'node:fs'
 import { randomBytes } from 'node:crypto'
