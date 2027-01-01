@@ -142,12 +142,13 @@ only for a `pick` of something else than was chosen.
 
 ## lood-net
 
-    lood-net --socket PATH [--profile DIR] [--cache DIR]
+    lood-net --socket PATH [--profile DIR] [--cache DIR] [--linger MS]
 
-It has the cookies, the list of sites that want `https`, the cache and the connections. In DIR it keeps what has to
-last, and without `--profile` nothing does. It takes the lock `DIR/lock`, and ends with 3 and without a word when
-another one has that. It ends when there has been no connection for 10 s (30 s after its start if there never was one)
-and on SIGTERM, after everything is on disk.
+It has the cookies, the list of sites that want `https`, what sites keep in `localStorage`, the cache and the
+connections. In DIR it keeps what has to last, and without `--profile` nothing does. It takes the lock `DIR/lock`, and
+ends with 3 and without a word when another one has that. Only when that one doesn't listen any more, because it is
+leaving, it waits for the lock, for 3 s at most. It ends when there has been no connection for 10 s (30 s after its start
+if there never was one; `--linger` sets the 10 s, for tests) and on SIGTERM, after everything is on disk.
 
 The window starts it and never ends it: the next window, or a second one, finds it at the same place. `LOOD_NET` names
 another program, and without the one beside `lood` pages do as they did before there was one.
@@ -169,18 +170,36 @@ their addresses. When there is none for 5 s they come back all the same, the win
 `lood-net` hasn't heard by then it won't hear later. A tab that has been on the site and is elsewhere keeps its page,
 and starts anew when it comes back there.
 
+In DIR, all for its owner only:
+
+| | |
+|---|---|
+| `lock` | held by the one that runs |
+| `cookies` | one JSON object to a line: a cookie, or that it is gone. The last line for a cookie counts, and one that can't be read is skipped. Written before the page hears of the cookie |
+| `hsts` | the sites that want `https`, in the same way |
+| `storage/` | what sites keep in `localStorage`, a file for each origin |
+| `key` | 32 random bytes to make tickets with, see below |
+
 Frames, both ways: `[u32 LE length of body][u8 kind][u64 LE request][body]`, 1 GB at most. The first one says who calls,
 and within 5 s: kind 0, `{"v":1,"role":"page"}` or `{"v":1,"role":"window"}`. With another `v` the connection is closed.
+A page adds its tickets, in `documents` and `frames`.
 
 | kind | way | body |
 |---|---|---|
 | 0 | to `lood-net` | the greeting |
+| 1 to 7 | page to `lood-net` | requests, `document.cookie`, uploads and WebSockets, named in `engine/link/frames.blood` |
+| 16 to 25 | back | what came of them, in pieces |
 | 64 | window to `lood-net` | `{"op":"forget","site":"example.com"}`: cookies, storage and cache of that site go, with an empty `site` those of all |
 | 65 | back | `{"ok":true}` with the same `request`, once that is on disk, or `{"ok":false}` |
 
 A page sends its requests and gets the answers, as `engine/link/` writes them. It can't ask for all cookies, for
 settings or for files, and what it says of itself is believed only as far as `lood-net` has seen it: a site whose
 documents it was never given is a stranger there. That keeps mistakes and simple attacks small. It is no wall between
-the sites of one process.
+the sites of one process. With each document and frame comes a ticket, which the page shows to the next `lood-net` when
+this one has died, so as not to be a stranger to its own sites then.
+
+A page looks for `lood-net` for 5 s when it starts, and then goes on with a network of its own. When the line breaks later
+it tries every 100 ms to get another. What it asks meanwhile waits for up to 10 s. A GET or HEAD that had no answer yet is
+asked again, unless `lood-net` has died three times with it; everything else that was under way fails.
 
 What is kept can be read by its owner only. It is not encrypted.
