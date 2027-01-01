@@ -1,6 +1,6 @@
 --- a/engine/web/lood_storage_tests.blood
 +++ b/engine/web/lood_storage_tests.blood
-@@ -0,0 +1,277 @@
+@@ -0,0 +1,280 @@
 +/// `localStorage` that somebody outside keeps. Here that is the test itself: it reads what the page says, and answers.
 +namespace web
 +
@@ -39,8 +39,11 @@
 +    let _ = try std.sys.Poll.close(mut poller)
 +}
 +
-+/// What comes of a script.
-+priv fn Shared.run(mut s: Shared, code: str) -> str { s.p.evaluate(code) catch { ScriptError { .. } => "threw" } }
++/// What comes of a script. A text comes as it is, and anything else as JSON.
++priv fn Shared.run(mut s: Shared, code: str) -> str {
++    let out = s.p.evaluate(code) catch { ScriptError { .. } => return "threw" }
++    (try std.json.decode<str>(out)) ?? out
++}
 +
 +/// What the page has said of storage since the last time.
 +priv fn Shared.said(s: Shared) -> Vec<net.StorageNews> {
@@ -97,7 +100,7 @@
 +        while move s.asked.try_recv() is .Ok(c) {
 +            match c {
 +                .WsSend { id, bytes, .. } if id == net.STORE => if net.read_storage_news(bytes) is .Some(n) {
-+                    order.push("${n.word} ")
++                    order.push("${"${n.word}".replace("StorageWord.", "")} ")
 +                    if n.word == .Wrote {
 +                        assert n.era == "one" && n.url == "$HERE/p" && n.n > 0
 +                        for o in n.ops { order.push("${o.key ?? "all"}=${o.value ?? "-"} ") }
@@ -297,9 +300,20 @@
      h.io.send(.Cookie { id, url: h.doc.url.clone(), set: base.own(line), top, above })
      let stop = std.num.min(h.deadline, now() + 2_000_000_000)
      loop {
+--- a/engine/web/storage_control.blood
++++ b/engine/web/storage_control.blood
+@@ -113,6 +113,8 @@
+     std.mem.take(mut h.platform.notices)
+ }
+ priv fn storage_notice(mut h: Host, area: u32, key: Option<str>, old: Option<str>, value: Option<str>) -> bool {
++    // Whoever keeps it for other pages too knows what was there before, and nobody reads the notices.
++    if h.tools.storage_shared { return true }
+     if !h.tools.on || h.platform.notices.len() >= 4096 { return false }
+     let a: view StorageArea = h.platform.areas[area]
+     let size = a.origin.len()+h.doc.url.len()+string_space(key)+string_space(old)+string_space(value)
 --- a/engine/web/storage_shared.blood
 +++ b/engine/web/storage_shared.blood
-@@ -0,0 +1,198 @@
+@@ -0,0 +1,203 @@
 +/// `localStorage` that all pages share, kept by somebody outside of them. Scripts read and write a copy that is here,
 +/// as they always did. What they write goes out by itself and what others wrote comes in, both as `net.StorageNews`.
 +/// Off unless `Tools.storage_shared`, and then `Tools.on` has to be too. Added by lood.
@@ -319,34 +333,39 @@
 +/// gets that can count on it that what was written before is kept.
 +pub fn Host.publish_storage(mut h: Host) {
 +    if !h.tools.storage_shared || (h.tools.storage_changes.is_empty() && h.tools.storage_overflow.is_empty()) { return }
-+    // Nobody here wants to see single changes, and they would only fill up.
-+    let _ = h.take_storage_notices()
 +    let origin = ""
 +    let url = ""
++    let era = ""
 +    let b = std.bytes.Bytes.new()
 +    let count: u64 = 0
-+    for m in h.take_storage_mutations() {
-+        let era = h.tools.storage_eras.lookup(m.origin) ?? ""
-+        if era == NOT_SHARED { continue }
-+        if count > 0 && (m.origin != origin || m.url != url || count >= STORAGE_CHANGES || b.len() > STORAGE_MESSAGE) {
++    let all = h.take_storage_mutations()
++    let private = false
++    for i in 0..all.len() {
++        let other = all[i].origin != origin
++        if count > 0 && (other || all[i].url != url || count >= STORAGE_CHANGES || b.len() > STORAGE_MESSAGE) {
 +            say_storage(h, std.mem.replace(mut b, std.bytes.Bytes.new()))
 +            count = 0
 +        }
++        if other { origin = all[i].origin.clone(); era = h.tools.storage_eras.lookup(origin) ?? "" }
++        if era == NOT_SHARED { private = true; all[i].sequence = 0; continue }
 +        if count == 0 {
 +            h.tools.storage_serial += 1
-+            origin = m.origin.clone()
-+            url = m.url.clone()
++            url = all[i].url.clone()
 +            b = net.storage_head(.Wrote, h.tools.storage_serial)
 +            net.put_storage_names(mut b, origin, era, url)
 +        }
-+        if m.remove_first { net.put_storage_op(mut b, m.key, .None, .None); count += 1 }
-+        net.put_storage_op(mut b, m.key, .None, m.value)
++        if all[i].remove_first { net.put_storage_op(mut b, all[i].key, .None, .None); count += 1 }
++        net.put_storage_op(mut b, all[i].key, .None, all[i].value)
 +        count += 1
-+        h.tools.storage_mine.push(StorageMutation { sequence: h.tools.storage_serial, origin: origin.clone(), url: ""
-+            key: m.key.clone(), value: .None })
-+        if h.tools.storage_mine.len() % STORAGE_MINE == 0 { tidy_storage(mut h.tools) }
++        // From here on only the name matters, and which message it was in.
++        all[i].value = .None
++        all[i].sequence = h.tools.storage_serial
 +    }
 +    if count > 0 { say_storage(h, move b) }
++    if private { all.retain { m => m.sequence > 0 } }
++    let was = h.tools.storage_mine.len()
++    if was == 0 { h.tools.storage_mine = move all } else { h.tools.storage_mine.append_move(move all) }
++    if h.tools.storage_mine.len() / STORAGE_MINE > was / STORAGE_MINE { tidy_storage(mut h.tools) }
 +}
 +
 +/// Nobody may say for a long time that something is kept. Until then only the last that was written under a name
