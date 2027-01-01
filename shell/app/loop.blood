@@ -20,6 +20,7 @@ fn hear(mut s: St, tab: u64, n: Note) {
             s.tabs[i].title = cut(n.title, MOST_TITLE)
         }
         if !same { s.leave_site(i) }
+        s.tabs[i].site = cut(n.site, MOST_TITLE)
         s.changed = true
         // What was looked for was in the page before.
         if n.loading && (!s.tabs[i].loading || n.url != s.tabs[i].url || n.progress < s.tabs[i].progress) { s.find_shut(i); s.hush(tab) }
@@ -37,6 +38,7 @@ fn hear(mut s: St, tab: u64, n: Note) {
         if !n.loading && n.error == "" { remember(mut s, n.url, s.tabs[i].title.clone()) }
     } else if n.op == "hover" {
         s.tabs[i].link = cut(n.url, MOST_URL)
+        s.tabs[i].link_from = whence_of(n)
         if n.url != "" { s.link_was = cut(n.url, MOST_TITLE) }
         s.tabs[i].cursor = cursor_of(n.cursor)
         if s.over == tab { s.take_tip(cut(n.text, MOST_TITLE)) }
@@ -51,6 +53,7 @@ fn hear(mut s: St, tab: u64, n: Note) {
         if !asked || !s.on_show(tab) || !(n.url.starts_with("https://") || n.url.starts_with("http://")) { return }
         s.tabs[i].touched = 0
         let id = s.add_tab(n.url, "", s.tabs[i].space, false)
+        s.tabs[s.tabs.len() - 1].whence = whence_of(n)
         if n.on { s.wake(id) } else { s.show(id); s.refocus = true }
         s.changed = true
     } else if n.op == "copied" {
@@ -218,6 +221,7 @@ priv fn alarms(s: St, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     if s.refocus || s.word != "" { sh.at("focus", now_later(s), .Tick) }
     // Or a key long after would still find the time of the last turn, in which it was too early.
     for t in s.tabs { if t.ask.open && t.ask.seen && s.now < t.ask.due { sh.at("ask-${t.id}", t.ask.due, .Tick) } }
+    if s.sure.open && s.sure.seen && s.now < s.sure.due { sh.at("sure", s.sure.due, .Tick) }
     if s.said.open { sh.at("said", s.said.at + SAY_NS, .Tick) }
     if s.tip != "" && s.now < s.tip_at + TIP_NS { sh.at("tip", s.tip_at + TIP_NS, .Tick) }
     let blink = s.blink_due()
@@ -303,6 +307,8 @@ priv fn window_loop(mut s: St, post: Shared<Mutex<Vec<Post>>>, bell: std.sys.Wak
                         s.hush(tab)
                     }
                 }
+                .Forgot { site, how } => s.signed_out(site, how)
+                .Keeps { on } => s.hear_keeps(on)
             }
         }
         s.look()
@@ -357,7 +363,7 @@ priv extern service Files { fn umask(mask: u32) -> u32 = "umask" }
 
 pub fn main() -> u8 {
     provide {
-        std.sys.Host, std.os.Libc, std.sys.ProcSys, ui.WindowHost, HostWake, Files
+        std.sys.Host, std.os.Libc, std.sys.ProcSys, std.sys.FsSys, ui.WindowHost, HostWake, Files
         std.tasks.Tasks = std.tasks.PoolTasks
     } {
         std.sys.Process.ignore_sigpipe()
@@ -368,8 +374,10 @@ pub fn main() -> u8 {
 }
 
 priv fn run() -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks, ui.WindowHost, HostWake } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.ProcSys, std.sys.FsSys, std.os.Libc, std.tasks.Tasks, ui.WindowHost, HostWake } {
     let session = session_path()
+    // All windows share what signs them in, also those that keep no tabs.
+    let profile = profile_dir(session)
     // Two windows would write over each other's tabs: the second one keeps none.
     let held = lock_session(session)
     if held is .None { session = "" }
@@ -377,6 +385,8 @@ priv fn run() -> u8
     let args = std.os.args()
     let dir = socket_dir()
     let program = page_program()
+    let net = net_plan(profile, dir)
+    s.keeps = net.program != ""
     let at = asset_dir()
     for a in args { if as_url(a) is .Some(url) { let k = s.space; s.spaces[k].at = s.add_tab(url, "", s.here(), false) } }
     let first: Vec<Post> = []
@@ -387,7 +397,7 @@ priv fn run() -> u8
         let hub = fork {
             let ours = post.share()
             let out = bells.sink()
-            hub_run(ours, out, dir, program)
+            hub_run(ours, out, dir, program, net)
             std.sync.Sink.close(out)
             std.sync.Sink.release(move out)
             Shared.release_mutex(move ours)

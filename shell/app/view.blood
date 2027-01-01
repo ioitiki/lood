@@ -42,6 +42,7 @@ fn draw(s: St, mut v: ui.View<Msg>) {
         if all.find_index({ h => h.at == s.space }) is .Some(i) { in_hand(s, mut v, pal, all[i], s.side_at(), x) }
         bar(s, mut v, pal)
         menu(s, mut v, pal)
+        sure(s, mut v, pal)
         toast(s, mut v, pal, x)
         stroke_over(s, mut v, pal)
     }

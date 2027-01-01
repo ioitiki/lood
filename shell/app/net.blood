@@ -1,0 +1,287 @@
+/// The line to `lood-net`, the program that keeps what signs people in. The hub's thread starts it or finds it, and looks
+/// after it; the window never waits. It may belong to several windows and outlives them, so none of them ever ends it.
+namespace lood
+
+const NET_SECOND: u64 = 1_000_000_000
+priv const NET_TOKEN: u64 = 1u64 << 62
+priv const NET_FIRST: u64 = NET_SECOND / 10
+priv const NET_LAST: u64 = 5 * NET_SECOND
+/// It ends with this when another one has the same profile.
+priv const NET_TAKEN: i32 = 3
+/// So many falls in so long, and nobody is told any more that it's about to come back.
+priv const NET_FALLS: u64 = 5
+priv const NET_SPAN: u64 = 60 * NET_SECOND
+/// How long a wish to forget waits for an answer.
+priv const NET_PATIENCE: u64 = 5 * NET_SECOND
+priv const NET_HEAD: u64 = 13
+/// What it says to a window is short.
+priv const NET_MOST: u64 = 65_536
+
+priv const NET_HELLO: u8 = 0
+priv const NET_FORGET: u8 = 64
+priv const NET_FORGOT: u8 = 65
+
+/// How to start it and where it listens. Without a `program` nothing is kept, and pages don't hear of any.
+pub struct NetPlan { program: str = "", path: str = "", profile: str = "", cache: str = "" }
+
+priv struct Wish { n: u64, site: str, due: u64, told: bool = false }
+
+pub struct Net {
+    plan: NetPlan
+    /// There is a line to it, and since when.
+    up: bool = false
+    since: u64 = 0
+    /// The one that was started here, while it runs.
+    pid: u32 = 0
+    /// Another one has the profile, and only has to be found.
+    taken: bool = false
+    /// When to try next, and how long to wait after that.
+    due: u64 = 0
+    wait: u64 = NET_FIRST
+    falls: Vec<u64> = []
+    hopeless: bool = false
+    inbox: Vec<u8> = []
+    outbox: Vec<u8> = []
+    blocked: bool = false
+    /// What is to be forgotten and isn't yet, as far as anyone has said.
+    wishes: Vec<Wish> = []
+    next: u64 = 1
+}
+
+fn Net.new(plan: NetPlan) -> Net { Net { plan: plan.clone() } }
+
+/// Where the sign-ins are kept, beside the session; nowhere when there is none.
+fn profile_dir(session: str) -> str needs { std.sys.FsSys } {
+    if session == "" { return "" }
+    let dir = std.path.join(std.path.parent(session) catch { _ => "." }, "profiles/main")
+    // Another window may have been started elsewhere, and has to come to the same.
+    if dir.starts_with("/") { return dir }
+    std.path.join(std.sys.cwd() catch { _ => return dir }, dir)
+}
+
+/// Where it listens: for all windows with this `profile` at the same place, without one at a place for this window alone.
+/// `run`: the user's runtime folder, and `dir` the folder for sockets, which is in there if it can be. A socket's path
+/// can't be longer than about a hundred bytes.
+fn net_path(profile: str, run: str, dir: str, pid: u32) -> str {
+    if dir == "" { return "" }
+    if profile != "" {
+        let shared = if run != "" && dir.starts_with("$run/") {
+            let name = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(profile)))
+            std.path.join(dir, "net-${name[..16]}.sock")
+        } else { std.path.join(profile, "net.sock") }
+        if shared.len() <= 100 { return shared }
+    }
+    std.path.join(dir, "net-$pid.sock")
+}
+
+/// Beside this program, unless `LOOD_NET` says otherwise. Without it pages have their own network, as they can.
+fn net_plan(profile: str, dir: str) -> NetPlan needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let program = std.sys.Env.var_non_empty("LOOD_NET") ?? beside("lood-net")
+    let path = net_path(profile, std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? "", dir, std.os.current_pid())
+    if path == "" || !(std.sys.Fs.exists(program) catch { _ => false }) { return NetPlan {} }
+    // It makes its own folder and not those above.
+    if profile != "" { let _ = try std.sys.Fs.make_dir_all(std.path.parent(profile) catch { _ => "." }) }
+    let home = std.sys.Env.var_non_empty("HOME") ?? "/tmp"
+    let cache = std.path.join(std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? std.path.join(home, ".cache"), "lood/http")
+    NetPlan { program, path, profile: profile.clone(), cache }
+}
+
+/// Whether a page is to go there. One that waits for nothing would only come late.
+fn Net.serves(n: Net) -> bool { n.plan.program != "" && (n.up || !n.hopeless) }
+
+/// Longer each time.
+fn Net.next_wait(mut n: Net) -> u64 {
+    let now = n.wait
+    n.wait = std.num.min<u64>(n.wait * 2, NET_LAST)
+    now
+}
+
+/// It ended, or couldn't be started or talked to. True when that makes one too many, for the first time.
+fn Net.fell(mut n: Net, now: u64) -> bool {
+    n.falls.push(now)
+    n.falls.retain { at => now - at < NET_SPAN }
+    let news = !n.hopeless && n.falls.len() >= NET_FALLS
+    n.hopeless = n.hopeless || news
+    news
+}
+
+/// When there is something to do even if nobody rings.
+fn Net.alarm(n: Net) -> Option<u64> {
+    let at = std.u64.MAX
+    if n.plan.program != "" && !n.up { at = n.due }
+    for w in n.wishes { if !w.told { at = std.num.min<u64>(at, w.due) } }
+    if at == std.u64.MAX { .None } else { .Some(at) }
+}
+
+fn net_frame(kind: u8, n: u64, text: str) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity(text.len() + NET_HEAD)
+    b.push_u32_le(text.len().to_u32())
+    b.push_byte(kind)
+    b.push_u64_le(n)
+    b.push_str(text)
+    b
+}
+
+@derive(std.Json)
+priv struct NetWish { op: str, site: str }
+@derive(std.Json)
+priv struct NetWord { ok: bool = false }
+
+/// Forget `site`, and say when that is done. It stays to be done if nobody can do it yet: whoever wanted to be signed out
+/// must not find himself signed in again.
+priv fn net_forget(mut h: Hub, line: Vec<std.os.Fd>, mut poller: std.sys.Poller, site: str, now: u64) needs { std.os.Libc, std.sys.Poll } {
+    if h.net.plan.program == "" { h.news.push(.Forgot { site: site.clone(), how: .Nothing }); return }
+    let w = Wish { n: h.net.next, site: site.clone(), due: if h.net.serves() { now + NET_PATIENCE } else { now } }
+    h.net.next += 1
+    if h.net.up {
+        h.net.outbox.push_bytes(w.frame())
+        net_write(mut h, line, mut poller)
+    }
+    h.net.wishes.push(w)
+}
+
+priv fn Wish.frame(w: Wish) -> Vec<u8> { net_frame(NET_FORGET, w.n, std.json.encode(NetWish { op: "forget", site: w.site.clone() })) }
+
+/// What is due: another try to reach it, and an answer for those who have waited long enough.
+priv fn net_turn(mut h: Hub, mut line: Vec<std.os.Fd>, mut poller: std.sys.Poller) needs { std.os.Libc, std.sys.Poll, std.sys.Process, std.sys.ProcSys } {
+    if h.net.plan.program == "" { return }
+    let now = std.perf.now_ns()
+    net_reap(mut h, now)
+    if !h.net.up && now >= h.net.due { net_try(mut h, mut line, mut poller, now) }
+    for i in 0..h.net.wishes.len() {
+        if h.net.wishes[i].told || now < h.net.wishes[i].due { continue }
+        h.net.wishes[i].told = true
+        h.news.push(.Forgot { site: h.net.wishes[i].site.clone(), how: if h.net.up { .Failed } else { .Nothing } })
+    }
+}
+
+priv fn net_reap(mut h: Hub, now: u64) needs { std.sys.ProcSys } {
+    if h.net.pid == 0 { return }
+    let status = std.sys.SpawnStatus { value: 0 }
+    let got = std.sys.ProcSys.wait(h.net.pid.to_i32(), mut status, 1) catch { _ => -1 }
+    if got == 0 { return }
+    h.net.pid = 0
+    h.net.taken = status.value & 0x7f == 0 && (status.value >> 8) & 0xff == NET_TAKEN
+    net_fell(mut h, now)
+}
+
+priv fn net_fell(mut h: Hub, now: u64) { if h.net.fell(now) { h.news.push(.Keeps { on: false }) } }
+
+/// Whoever answers at the socket is the right one. Only when nobody does, and nobody is on the way, one is started.
+priv fn net_try(mut h: Hub, mut line: Vec<std.os.Fd>, mut poller: std.sys.Poller, now: u64) needs { std.os.Libc, std.sys.Poll, std.sys.Process } {
+    match try std.os.unix_connect_nonblocking(h.net.plan.path) {
+        .Ok(fd) => {
+            let watched = try std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: NET_TOKEN }, reads())
+            if watched is .Err(_) { std.os.close_quiet(move fd) } else {
+                line.push_linear(move fd)
+                h.net.up = true
+                h.net.since = now
+                if h.net.hopeless { h.net.hopeless = false; h.news.push(.Keeps { on: true }) }
+                h.net.outbox = net_frame(NET_HELLO, 0, "{\"v\":1,\"role\":\"window\"}")
+                for w in h.net.wishes { h.net.outbox.push_bytes(w.frame()) }
+                net_write(mut h, line, mut poller)
+                return
+            }
+        }
+        .Err(_) => if h.net.pid != 0 {} else if h.net.taken { h.net.taken = false } else { net_start(mut h, now) }
+    }
+    h.net.due = now + h.net.next_wait()
+}
+
+priv fn net_start(mut h: Hub, now: u64) needs { std.os.Libc, std.sys.Process } {
+    let cmd = std.sys.command(h.net.plan.program)
+    cmd.args = ["--socket", h.net.plan.path.clone()]
+    if h.net.plan.profile != "" { cmd.args.push("--profile"); cmd.args.push(h.net.plan.profile.clone()) }
+    cmd.args.push("--cache")
+    cmd.args.push(h.net.plan.cache.clone())
+    // Ctrl+C in a terminal is for the window, and this one still has something to write down then.
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    match try std.sys.spawn_io(cmd, options) {
+        .Err(_) => net_fell(mut h, now)
+        .Ok(child) => h.net.pid = match move std.sys.IoChild.detach(move child) {
+            .Ok(p) => p
+            .Err(e) => {
+                let std.sys.IoDetachError { child: still, error: _ } = move e
+                std.sys.IoChild.abort(move still)
+                0
+            }
+        }
+    }
+}
+
+priv fn net_event(mut h: Hub, mut line: Vec<std.os.Fd>, mut poller: std.sys.Poller, e: std.sys.PollEvent) needs { std.os.Libc, std.sys.Poll } {
+    if !h.net.up { return }
+    if e.writable { net_write(mut h, line, mut poller) }
+    if h.net.up && (e.readable || e.hangup || e.error) && !net_read(mut h, line) { net_lose(mut h, mut line, mut poller) }
+}
+
+/// Take in what it says. False when it has gone, or makes no sense.
+priv fn net_read(mut h: Hub, line: Vec<std.os.Fd>) -> bool needs { std.os.Libc } {
+    loop {
+        match try h.net.inbox.read_from_fd_upto(line[0], 4096) {
+            .Ok(n) => if n == 0 { return false }
+            .Err(e) => return e.code == std.os.EAGAIN || e.code == std.os.EINTR
+        }
+        while h.net.inbox.len() >= NET_HEAD {
+            let length = std.bytes.load_u32_le(h.net.inbox, 0).to_u64()
+            if length > NET_MOST { return false }
+            if h.net.inbox.len() < NET_HEAD + length { break }
+            let (kind, n) = (h.net.inbox[4], std.bytes.load_u64_le(h.net.inbox, 5))
+            if kind == NET_FORGOT {
+                let ok = match try std.json.decode_bytes<NetWord>(h.net.inbox.view_of()[NET_HEAD..NET_HEAD + length]) { .Ok(word) => word.ok, .Err(_) => false }
+                net_answer(mut h, n, ok)
+            }
+            h.net.inbox.consume(NET_HEAD + length)
+        }
+    }
+}
+
+priv fn net_answer(mut h: Hub, n: u64, ok: bool) {
+    let .Some(i) = h.net.wishes.find_index({ w => w.n == n }) else { return }
+    let w = h.net.wishes[i]
+    if !w.told { h.news.push(.Forgot { site: w.site.clone(), how: if ok { .Done } else { .Failed } }) }
+    let _ = try h.net.wishes.remove(i)
+}
+
+priv fn net_write(mut h: Hub, line: Vec<std.os.Fd>, mut poller: std.sys.Poller) needs { std.os.Libc, std.sys.Poll } {
+    let sent: u64 = 0
+    let full = false
+    while sent < h.net.outbox.len() && !full {
+        match try std.os.send(line[0], h.net.outbox.view_of()[sent..]) {
+            .Ok(n) => sent += n
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                // That it is gone shows when it is read from.
+                if e.code != std.os.EAGAIN { h.net.outbox.clear(); return }
+                full = true
+            }
+        }
+    }
+    h.net.outbox.consume(sent)
+    if full != h.net.blocked {
+        h.net.blocked = full
+        let _ = try std.sys.Poll.modify(mut poller, line[0].borrow().raw_fd(), std.sys.Token { raw: NET_TOKEN }, if full { reads().with(.Writable) } else { reads() })
+    }
+}
+
+priv fn net_lose(mut h: Hub, mut line: Vec<std.os.Fd>, mut poller: std.sys.Poller) needs { std.os.Libc, std.sys.Poll } {
+    net_close(mut line, mut poller)
+    let now = std.perf.now_ns()
+    h.net.up = false
+    h.net.blocked = false
+    h.net.inbox = []
+    h.net.outbox = []
+    // One that had held for a while is soon back. One that falls each time it is up is not to be hurried.
+    if now - h.net.since > NET_LAST { h.net.wait = NET_FIRST }
+    // Of one that was started here the end will be heard.
+    if h.net.pid == 0 { net_fell(mut h, now) }
+    h.net.due = now + h.net.next_wait()
+}
+
+priv fn net_close(mut line: Vec<std.os.Fd>, mut poller: std.sys.Poller) needs { std.os.Libc, std.sys.Poll } {
+    if line.is_empty_linear() { return }
+    match try line.swap_remove(0) {
+        .Ok(fd) => { let _ = try std.sys.Poll.deregister(mut poller, fd.borrow().raw_fd()); std.os.close_quiet(move fd) }
+        .Err(_) => {}
+    }
+}

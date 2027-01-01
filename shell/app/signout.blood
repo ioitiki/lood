@@ -1,0 +1,105 @@
+/// Signing out, of one site or of all. Another program keeps what signs people in: it is told to forget, and once it has,
+/// the pages load again. Of all can't be undone, so the window asks first, as a page would, but in its own name.
+namespace lood
+
+/// What the tab that is meant belongs to, if someone could be signed in there.
+fn St.site_here(s: St) -> str {
+    let .Some(i) = s.find(s.meant()) else { return "" }
+    let url: view str = s.tabs[i].url
+    if url.starts_with("https://") || url.starts_with("http://") { s.tabs[i].site.clone() } else { "" }
+}
+
+fn St.sign_out_all(mut s: St) {
+    // With nothing to lose there is nothing to be sure of.
+    if !s.keeps { s.orders.push(.Forget { site: "" }); return }
+    // What Enter does can be seen from the start.
+    s.sure = Ask { kind: "confirm", open: true, due: s.now + HASTE_NS, pick: .No, moved: true }
+}
+
+fn St.be_sure(mut s: St, how: Reply) {
+    if !s.sure.open || !s.sure.seen || s.now < s.sure.due { return }
+    s.sure.open = false
+    if how == .Yes { s.orders.push(.Forget { site: "" }) }
+}
+
+/// Enter and Escape.
+fn St.sure_told(mut s: St, yes: bool) { s.be_sure(if yes { s.sure.pick } else { .No }) }
+
+/// While the window asks it has the keyboard. Its shortcuts stay its own.
+fn sure_reply(e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Key { key, repeat } => {
+            if e.mods.cmd || e.mods.ctrl || e.mods.opt || key is .F { .. } { return .Pass }
+            match key {
+                .Left => .Send(Msg.AskStep { id: 0, by: -1 })
+                .Right => .Send(Msg.AskStep { id: 0, by: 1 })
+                .Tab => .Send(Msg.AskStep { id: 0, by: if e.mods.shift { -1 } else { 1 } })
+                // A key held down since before is no answer.
+                .Enter | .Escape => if repeat { .Take } else { .Send(Msg.AskKey { id: 0, yes: key == .Enter }) }
+                _ => .Take
+            }
+        }
+        .Text { .. } | .Composing { .. } | .Down { .. } | .Up { .. } | .Wheel { .. } => .Take
+        _ => .Pass
+    }
+}
+
+const UNKEPT: str = "Sign-ins can't be kept right now"
+
+/// The one line about it. Saying it again each time would help nobody.
+fn St.hear_keeps(mut s: St, on: bool) {
+    s.keeps = on
+    if on || s.unkept { return }
+    s.unkept = true
+    s.word = UNKEPT
+}
+
+/// It is forgotten, or there was nothing to forget. What is live shows that someone was signed in, until it loads again.
+fn St.signed_out(mut s: St, site: str, how: Forgotten) {
+    if how == .Failed { s.word = "Signing out didn't work. Try again."; return }
+    for i in 0..s.tabs.len() {
+        if !s.tabs[i].live || s.tabs[i].url == "" || site != "" && s.tabs[i].site != site { continue }
+        // To its address, and not once more with the form it may be the answer to.
+        let url = s.tabs[i].url.clone()
+        s.tell(s.tabs[i].id, Cmd { op: "go", url })
+    }
+    s.word = if how == .Nothing { "Nothing is kept right now" } else if site == "" { "Signed out everywhere" } else { "Signed out of $site" }
+}
+
+fn sure_key() -> ui.Id { ui.key("root").child("sure").child("place").child("sheet") }
+
+fn sure(s: St, mut v: ui.View<Msg>, pal: Pal) {
+    let open = s.sure.open
+    let k = v.spring("sure", if open { 100.0 } else { 0.0 }, POP) / 100.0
+    if !open && k < 0.01 { return }
+    // Never quite nothing, or it couldn't have the keyboard.
+    let a = std.f32.max(ui.clamp01(k), 0.02)
+    let veil = v.style(ui.Style { overlay: true, blocks_input: open, bg: .Some(black(mix(0.16, 0.34, pal.dark) * a)) })
+    v.stack("sure", ui.Box { h: .Fill, style: veil }) { mut v =>
+        v.rect("out", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        if open { v.on_click(.SureShut) }
+        v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { left: 16.0, top: 16.0, right: 16.0, bottom: 16.0 + s.win.h * 0.14 + 10.0 * (1.0 - a) } }) { mut v =>
+            let st = v.style(ui.Style {
+                overlay: true, blocks_input: open, radius: 18.0, bg: .Some(pal.sheet), border_w: 1.0, border: .Some(pal.sheet_line), pad: ui.Insets { left: ASK_PAD - ASK_RING, top: ASK_PAD, right: ASK_PAD - ASK_RING, bottom: ASK_PAD - ASK_RING }
+                shadow_blur: 60.0, shadow_dy: 22.0, shadow_alpha: mix(0.26, 0.55, pal.dark)
+                scale: mix(0.94, 1.0, k), anchor_y: 0.3, opacity: a, group_opacity: true
+            })
+            v.col("sheet", ui.Box { w: fixed(std.f32.min(ASK_W, s.win.w - 32.0)), style: st }) { mut v =>
+                v.col("words", ui.Box { pad: ui.Insets { left: ASK_RING, top: 0.0, right: ASK_RING, bottom: 18.0 } }) { mut v =>
+                    v.row("head", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                        icon(mut v, "i", .Out, 18.0, pal.accent, 1.5)
+                        line(mut v, "t", "Sign out everywhere?", 15.0, FACE_SEMI, pal.ink)
+                    }
+                    v.spacer("above", .Fill, fixed(12.0))
+                    v.text_box("text", "You'll be signed out of every site, and what sites have stored is removed. Open pages reload.", .Fill, .Hug, v.style(ui.Style { font: font(14.0, FACE), color: .Some(pal.soft) }))
+                }
+                v.row("ways", ui.Box { h: fixed(36.0), align: .Center, gap: 8.0 }) { mut v =>
+                    v.spacer("room", .Fill, fixed(1.0))
+                    ask_button(mut v, pal, 0, "no", "Cancel", .No, s.sure)
+                    ask_button(mut v, pal, 0, "yes", "Sign out", .Yes, s.sure)
+                }
+            }
+            if open { v.on_input({ move e => sure_reply(e) }) }
+        }
+    }
+}

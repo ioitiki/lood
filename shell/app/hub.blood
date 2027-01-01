@@ -51,6 +51,7 @@ priv const MOST_UNREAD: u64 = 16_777_216
 priv struct Hub {
     dir: str
     program: str
+    net: Net
     conns: Vec<Conn> = []
     next: u64 = 1
     dead: Vec<u32> = []
@@ -61,11 +62,12 @@ priv struct Hub {
 priv fn reads() -> std.sys.Interest { std.sys.Interest.of(.Readable) }
 
 /// Where the page program is: beside this one, unless `LOOD_PAGE` says otherwise.
-fn page_program() -> str needs { std.sys.Env, std.os.Libc } {
-    if std.sys.Env.var_non_empty("LOOD_PAGE") is .Some(p) { return p.clone() }
+fn page_program() -> str needs { std.sys.Env, std.os.Libc } { std.sys.Env.var_non_empty("LOOD_PAGE") ?? beside("lood-page") }
+
+/// The program `name` in the folder that this one is in.
+fn beside(name: str) -> str needs { std.os.Libc } {
     let own = std.os.self_path() catch { _ => "" }
-    let dir = std.path.parent(own) catch { _ => "." }
-    std.path.join(dir, "lood-page")
+    std.path.join(std.path.parent(own) catch { _ => "." }, name)
 }
 
 /// A folder only this user can open, for the sockets; empty if there can't be one. The user's own
@@ -82,13 +84,15 @@ fn socket_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
 }
 
 /// Run until the window says stop. The first thing it does is hand out the bell that calls it.
-fn hub_run(post: Shared<Mutex<Vec<Post>>>, bells: std.sync.Sink<std.sys.Waker>, dir: str, program: str)
+fn hub_run(post: Shared<Mutex<Vec<Post>>>, bells: std.sync.Sink<std.sys.Waker>, dir: str, program: str, net: NetPlan)
     needs { std.os.Libc, std.sys.Poll, std.sys.Process, std.sys.ProcSys, HostWake } {
     let poller = std.sys.Poll.open() catch { _ => return }
     let bell = poller.waker(std.sys.Token { raw: BELL }) catch { _ => return }
     match move bells.send(move bell) { .Ok(_) => {}, .Err(.Full(w) | .Closed(w)) => { std.sys.Waker.release(move w); return } }
-    let h = Hub { dir: dir.clone(), program: program.clone() }
+    let h = Hub { dir: dir.clone(), program: program.clone(), net: Net.new(net) }
     let fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    // To `lood-net`, or none.
+    let line: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
     let events: Vec<std.sys.PollEvent> = []
     let going = true
     while going {
@@ -97,16 +101,23 @@ fn hub_run(post: Shared<Mutex<Vec<Post>>>, bells: std.sync.Sink<std.sys.Waker>, 
         })
         h.look = look
         if stop { going = false }
-        for o in move orders { hub_order(mut h, mut fds, mut poller, move o) }
+        // Before the first page, which waits for it.
+        net_turn(mut h, mut line, mut poller)
+        for o in move orders { hub_order(mut h, mut fds, line, mut poller, move o) }
         if !going { break }
         hub_deliver(mut h, post)
         // A process that ends rings no bell, so look again while one is on its way out or in.
         let calm = h.dead.is_empty() && h.conns.find_index({ c => !c.talking }) is .None
         let wait: Option<u64> = if calm { .None } else { .Some(SECOND / 4) }
+        if h.net.alarm() is .Some(at) {
+            let left = at.saturating_sub(std.perf.now_ns())
+            wait = .Some(std.num.min<u64>(wait ?? left, left))
+        }
         events.clear()
         let _ = std.sys.Poll.wait(mut poller, mut events, wait) catch { _ => 0 }
         for e in events {
             if e.token.raw == BELL { continue }
+            if e.token.raw == NET_TOKEN { net_event(mut h, mut line, mut poller, e); continue }
             hub_event(mut h, mut fds, mut poller, e)
         }
         hub_reap(mut h)
@@ -114,6 +125,9 @@ fn hub_run(post: Shared<Mutex<Vec<Post>>>, bells: std.sync.Sink<std.sys.Waker>, 
     }
     // The pages go when their line does.
     while !fds.is_empty_linear() { hub_drop(mut h, mut fds, mut poller, 0) }
+    // `lood-net` stays as long as it has something to do.
+    net_close(mut line, mut poller)
+    match move line.into_empty() { .Ok(_) => {}, .Err(rest) => Vec.drain_with(move rest, { move fd => std.os.close_quiet(move fd) }) }
     match move fds.into_empty() { .Ok(_) => {}, .Err(rest) => Vec.drain_with(move rest, { move fd => std.os.close_quiet(move fd) }) }
     let _ = try std.sys.Poll.close(mut poller)
 }
@@ -134,18 +148,19 @@ priv fn hub_find(h: Hub, tab: u64) -> Option<u64> {
     .None
 }
 
-priv fn hub_order(mut h: Hub, mut fds: Vec<std.os.Fd>, mut poller: std.sys.Poller, move o: Order)
+priv fn hub_order(mut h: Hub, mut fds: Vec<std.os.Fd>, line: Vec<std.os.Fd>, mut poller: std.sys.Poller, move o: Order)
     needs { std.os.Libc, std.sys.Poll, std.sys.Process, std.sys.ProcSys } {
     match move o {
-        .Open { tab, url, w, h: tall, scale, dark } => {
+        .Open { tab, url, whence, w, h: tall, scale, dark } => {
             let cmd = std.sys.command(h.program)
             let path = "${h.dir}/${std.os.current_pid()}-$tab-${h.next}.sock"
             cmd.args = ["--socket", path.clone(), "--width", "$w", "--height", "$tall", "--scale", "$scale",
                 "--dark", if dark { "1" } else { "0" }]
+            if h.net.serves() { cmd.args.push("--net"); cmd.args.push(h.net.plan.path.clone()) }
             let started = try hub_start(mut h, mut fds, mut poller, tab, move path, cmd)
             if started is .Err(_) { h.news.push(.Gone { tab, why: NOT_STARTED }); return }
             // Not among the arguments, where every user of the machine could read it.
-            if url != "" { h.conns[h.conns.len() - 1].outbox.push_bytes(cmd_frame(Cmd { op: "go", url })) }
+            if url != "" { h.conns[h.conns.len() - 1].outbox.push_bytes(cmd_frame(Cmd { op: "go", url, from: whence.from.clone(), site: whence.site.clone(), policy: whence.policy.clone() })) }
         }
         .Say { tab, cmd } => {
             if hub_find(h, tab) is .Some(i) {
@@ -155,6 +170,7 @@ priv fn hub_order(mut h: Hub, mut fds: Vec<std.os.Fd>, mut poller: std.sys.Polle
                 if h.conns[i].broken { hub_lose(mut h, mut fds, mut poller, i, STOPPED) }
             }
         }
+        .Forget { site } => net_forget(mut h, line, mut poller, site, std.perf.now_ns())
         .Close { tab } => if hub_find(h, tab) is .Some(i) { hub_drop(mut h, mut fds, mut poller, i) }
     }
 }

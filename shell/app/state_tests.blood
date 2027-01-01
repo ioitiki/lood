@@ -2601,3 +2601,280 @@ test "when the picked tab closes, the ring goes where it can be seen" {
     s.settle()
     assert s.grid.pick == s.focused() && picked_in_view(s)
 }
+
+/// What the hub was asked to open last, and for whom.
+priv fn opened(s: St) -> Option<(str, Whence)> {
+    let last: Option<(str, Whence)> = .None
+    for o in s.orders { if o is .Open { url, whence, .. } { last = .Some((url.clone(), whence.clone())) } }
+    last
+}
+
+priv fn asks_for(url: str) -> Note { Note { op: "open", url: url.clone(), from: "https://site0.com/a", site: "https://site0.com", policy: "origin" } }
+
+test "a tab that a page asks for says where it comes from, and only the first time" {
+    for aside in [false, true] {
+        let (s, ids) = with_tabs(1)
+        s.now = 10_000_000_000
+        let i = s.find(ids[0]) ?? 0
+        s.tabs[i].touched = s.now
+        hear(mut s, ids[0], Note { on: aside, ..asks_for("https://new.org/") })
+        assert opened(s) is .Some(o) && o.0 == "https://new.org/" && o.1.from == "https://site0.com/a" && o.1.site == "https://site0.com" && o.1.policy == "origin"
+        // It went to sleep, or its page ended: whoever wakes it is a person.
+        let k = s.tabs.len() - 1
+        let id = s.tabs[k].id
+        s.tabs[k].live = false
+        s.orders.clear()
+        send(mut s, .Retry { id })
+        assert opened(s) is .Some(o) && o.0 == "https://new.org/" && o.1.site == "" && o.1.from == ""
+    }
+}
+
+test "a page that doesn't say where it is, or too much, is a stranger" {
+    let (s, ids) = with_tabs(1)
+    s.now = 10_000_000_000
+    let i = s.find(ids[0]) ?? 0
+    for n in [Note { op: "open", url: "https://new.org/" }, Note { site: "x".repeat(MOST_URL + 1), from: "y".repeat(MOST_URL + 1), ..asks_for("https://new.org/") }] {
+        s.tabs[i].touched = s.now
+        hear(mut s, ids[0], n)
+        assert opened(s) is .Some(o) && o.1.site == "null" && o.1.from == ""
+        send(mut s, .Pick { id: ids[0] })
+    }
+}
+
+test "what a person opens comes from nowhere" {
+    for k in 0..6u64 {
+        let (s, ids) = with_tabs(1)
+        s.now = 10_000_000_000
+        let i = s.find(ids[0]) ?? 0
+        s.tabs[i].touched = s.now
+        hear(mut s, ids[0], asks_for("https://new.org/"))
+        let id = s.focused()
+        s.orders.clear()
+        match k {
+            0 => send(mut s, .Twin { id })
+            1 => { send(mut s, .CloseThis); send(mut s, .Reopen) }
+            2 => { send(mut s, .BarOpen { edit: false }); s.bar.hits = [Hit.Go { url: "https://b.org/" }]; send(mut s, .BarGo) }
+            3 => send(mut s, .Dial { url: "https://b.org/" })
+            4 => { let back = restored(s.kept()); s = move back; s.show(s.tabs[s.tabs.len() - 1].id) }
+            _ => { send(mut s, .Pin { id }); send(mut s, .Close { id }); send(mut s, .Pick { id }) }
+        }
+        assert opened(s) is .Some(o) && "$k ${o.1.site}${o.1.from}${o.1.policy}" == "$k "
+    }
+}
+
+test "a link that the menu opens is asked for by its page" {
+    for turned in [false, true] {
+        let (s, ids) = with_tabs(1)
+        let i = s.find(ids[0]) ?? 0
+        hear(mut s, ids[0], Note { op: "hover", url: "https://new.org/", from: "https://site0.com/a", site: "https://site0.com", policy: "origin" })
+        if turned { s.soon = .Some(Menu { x: 1.0, y: 1.0, tab: ids[0], page: true }); s.soon_at = s.now; s.now += SOON_NS; assert s.menu_due() }
+        else { send(mut s, .Page { id: ids[0], ev: ui.InputEvent { kind: .Down { button: .Right, clicks: 1 }, x: 1.0, y: 1.0, rect: ui.Rect.new(0.0, 0.0, 10.0, 10.0), mods: ui.Mods { shift: true }, time_ns: 0 } }) }
+        assert s.tabs[i].link == "https://new.org/"
+        let .Some(m) = s.menu.clone() else { assert false; return }
+        for x in items(s, m) { if x.text == "Open link in new tab" { send(mut s, x.msg.clone()) } }
+        assert opened(s) is .Some(o) && o.0 == "https://new.org/" && o.1.site == "https://site0.com" && o.1.from == "https://site0.com/a" && o.1.policy == "origin"
+    }
+}
+
+/// Tabs whose pages have said which site they belong to: two of one, and one of another.
+priv fn signed_in() -> (St, Vec<u64>) {
+    let (s, ids) = with_tabs(3)
+    s.now = 1_000_000_000
+    hear(mut s, ids[0], Note { op: "state", url: "https://shop.site0.com/", site: "site0.com" })
+    hear(mut s, ids[1], Note { op: "state", url: "https://site1.co.uk/", site: "site1.co.uk" })
+    hear(mut s, ids[2], Note { op: "state", url: "https://www.site0.com/a", site: "site0.com" })
+    s.orders.clear()
+    (s, ids)
+}
+
+/// The commands that the bar offers for what is typed, by their names.
+priv fn offers(mut s: St, text: str) -> Vec<str> {
+    send(mut s, .BarOpen { edit: false })
+    s.bar.field.set(text)
+    s.bar.hits = bar_hits(s)
+    let v: Vec<str> = []
+    for h in s.bar.hits { if h is .Act { act } { v.push(s.act_name(act)) } }
+    v
+}
+
+priv fn forgotten(s: St) -> Vec<str> {
+    let v: Vec<str> = []
+    for o in s.orders { if o is .Forget { site } { v.push(site.clone()) } }
+    v
+}
+
+test "the command bar signs out of the site on show" {
+    let (s, ids) = signed_in()
+    assert offers(mut s, "sign out") == ["Sign out of site0.com", "Sign out everywhere"]
+    assert offers(mut s, "site0 sign") == ["Sign out of site0.com"]
+    send(mut s, .BarShut)
+    send(mut s, .Pick { id: ids[1] })
+    assert offers(mut s, "sign out") == ["Sign out of site1.co.uk", "Sign out everywhere"]
+    // Nobody is signed in to a file, and a page that is only on its way hasn't said what it belongs to.
+    for url in ["file:///a", "about:blank", "https://new.org/"] {
+        let i = s.find(ids[1]) ?? 0
+        s.tabs[i].url = url.clone()
+        s.tabs[i].site = ""
+        assert offers(mut s, "sign out") == ["Sign out everywhere"]
+    }
+}
+
+test "a tab that goes to another site belongs to that" {
+    let (s, ids) = signed_in()
+    send(mut s, .BarOpen { edit: true })
+    s.bar.hits = [Hit.Go { url: "https://else.where/" }]
+    send(mut s, .BarGo)
+    assert s.tabs[s.find(ids[2]) ?? 0].site == ""
+    hear(mut s, ids[2], Note { op: "state", url: "https://else.where/", loading: true, site: "else.where" })
+    assert s.tabs[s.find(ids[2]) ?? 0].site == "else.where"
+}
+
+test "signing out of a site loads its pages again once that is done" {
+    let (s, ids) = signed_in()
+    send(mut s, .BarOpen { edit: false })
+    s.bar.hits = [Hit.Act { act: .SignOut }]
+    send(mut s, .BarGo)
+    assert forgotten(s) == ["site0.com"]
+    // Until it is done they would only come back signed in.
+    for id in ids { assert told(s, id, "go") is .None && told(s, id, "reload") is .None }
+    s.signed_out("site0.com", .Done)
+    assert told(s, ids[0], "go") is .Some(c) && c.url == "https://shop.site0.com/"
+    assert told(s, ids[2], "go") is .Some(c) && c.url == "https://www.site0.com/a"
+    assert told(s, ids[1], "go") is .None
+    assert s.word == "Signed out of site0.com"
+}
+
+test "what sleeps isn't woken to sign out" {
+    let (s, ids) = signed_in()
+    s.tabs[s.find(ids[0]) ?? 0].live = false
+    s.signed_out("", .Done)
+    assert told(s, ids[0], "go") is .None && opened(s) is .None
+    assert told(s, ids[1], "go") is .Some(_) && told(s, ids[2], "go") is .Some(_)
+    assert s.word == "Signed out everywhere"
+}
+
+test "when nothing is kept the pages only load again, and when it didn't work nothing happens" {
+    let (s, ids) = signed_in()
+    s.signed_out("site0.com", .Nothing)
+    assert told(s, ids[0], "go") is .Some(_) && told(s, ids[1], "go") is .None
+    assert s.word == "Nothing is kept right now"
+    s.orders.clear()
+    s.signed_out("", .Failed)
+    assert s.orders.is_empty() && s.word == "Signing out didn't work. Try again."
+}
+
+/// The keyboard is at the window's question. False: it is for a shortcut.
+priv fn sure_hears(mut s: St, e: ui.InputEvent) -> bool {
+    match sure_reply(e) { .Send(m) => { send(mut s, m.clone()); true }, .Take => true, .Pass => false }
+}
+
+test "signing out everywhere asks first, and Enter is no" {
+    for how in 0..6u64 {
+        let (s, _ids) = signed_in()
+        send(mut s, .BarOpen { edit: false })
+        s.bar.hits = [Hit.Act { act: .SignOutAll }]
+        send(mut s, .BarGo)
+        assert s.sure.open && !s.bar.open && s.orders.is_empty()
+        turn(mut s, 16)
+        // The Enter that picked it may still be down, or come twice.
+        let _ = sure_hears(mut s, key(.Enter))
+        send(mut s, .Answer { id: 0, how: .Yes })
+        assert s.sure.open
+        turn(mut s, 400)
+        match how {
+            0 => { let _ = sure_hears(mut s, key(.Enter)) }
+            1 => { let _ = sure_hears(mut s, key(.Escape)) }
+            2 => send(mut s, .Answer { id: 0, how: .No })
+            3 => send(mut s, .Answer { id: 0, how: .Yes })
+            4 => { let _ = sure_hears(mut s, key(.Tab)); assert s.sure.open; let _ = sure_hears(mut s, key(.Enter)) }
+            _ => { for _i in 0..2u64 { let _ = sure_hears(mut s, key(.Left)) }; let _ = sure_hears(mut s, key(.Enter)) }
+        }
+        assert !s.sure.open
+        let n = forgotten(s).len()
+        assert "$how $n" == (if how == 3 || how == 4 { "$how 1" } else { "$how 0" })
+        if n == 1 { assert forgotten(s)[0] == "" }
+        // It is asked anew each time.
+        send(mut s, .SignOutAll)
+        assert s.sure.pick == .No
+    }
+}
+
+test "a key held down is no answer, and nothing typed reaches a page" {
+    let (s, ids) = signed_in()
+    send(mut s, .SignOutAll)
+    turn(mut s, 500)
+    send(mut s, .AskStep { id: 0, by: 1 })
+    let held = ui.InputEvent { kind: .Key { key: .Enter, repeat: true }, ..key(.Enter) }
+    assert sure_hears(mut s, held) && s.sure.open
+    assert sure_hears(mut s, key(.Char { ch: 'x' })) && s.sure.open
+    // Those of the window stay its own.
+    assert !sure_hears(mut s, key(.Char { ch: 't' }, ui.Mods { cmd: true }))
+    for id in ids { assert told(s, id, "key") is .None }
+}
+
+test "whatever else is done takes the question away unanswered" {
+    for k in 0..4u64 {
+        let (s, ids) = signed_in()
+        send(mut s, .SignOutAll)
+        turn(mut s, 500)
+        send(mut s, match k { 0 => .BarOpen { edit: false }, 1 => .Pick { id: ids[1] }, 2 => .Grid, _ => .SureShut })
+        assert !s.sure.open && forgotten(s).is_empty()
+    }
+    let (s, _ids) = signed_in()
+    send(mut s, .SignOutAll)
+    send(mut s, .Win { info: ui.WindowInfo { w: 900.0, h: 700.0 } })
+    send(mut s, .ToastOver { n: 1 })
+    assert s.sure.open
+}
+
+test "with nothing kept there is nothing to ask" {
+    let (s, _ids) = signed_in()
+    s.keeps = false
+    send(mut s, .SignOutAll)
+    assert !s.sure.open && forgotten(s) == [""]
+}
+
+test "that sign-ins can't be kept is said once" {
+    let (s, _ids) = signed_in()
+    s.hear_keeps(false)
+    assert !s.keeps && s.word == "Sign-ins can't be kept right now"
+    s.word = ""
+    s.hear_keeps(true)
+    assert s.keeps && s.word == ""
+    s.hear_keeps(false)
+    assert !s.keeps && s.word == ""
+}
+
+test "every window finds the same socket for a profile" {
+    let run = "/run/user/1000"
+    let p = "/home/a/.local/state/lood/profiles/main"
+    let one = net_path(p, run, "/run/user/1000/lood", 7)
+    assert one == net_path(p, run, "/run/user/1000/lood", 8) && one != net_path("${p}2", run, "/run/user/1000/lood", 7)
+    assert one.starts_with("/run/user/1000/lood/net-") && one.ends_with(".sock") && one.len() == "/run/user/1000/lood/net-.sock".len() + 16
+    // The first digits of what `printf %s PROFILE | sha256sum` says.
+    assert net_path("/a", run, "/run/user/1000/lood", 7) == "/run/user/1000/lood/net-6a50dc8584134c7d.sock"
+    // Without a runtime folder it is in the profile, unless that is too long for a socket.
+    assert net_path(p, "", "/tmp/lood-7-1", 7) == "$p/net.sock"
+    assert net_path("/home/${"a".repeat(90)}", "", "/tmp/lood-7-1", 7) == "/tmp/lood-7-1/net-7.sock"
+    assert net_path("/home/a", "/run/${"u".repeat(90)}", "/run/${"u".repeat(90)}/lood", 7).ends_with("/net-7.sock")
+    // Nobody else is to find one that keeps nothing.
+    assert net_path("", run, "/run/user/1000/lood", 7) == "/run/user/1000/lood/net-7.sock"
+    assert net_path(p, run, "", 7) == ""
+}
+
+test "lood-net is tried again later each time, and given up after five falls in a minute" {
+    let n = Net.new(NetPlan { program: "lood-net", path: "/x" })
+    let waits: Vec<u64> = []
+    for _i in 0..8u64 { waits.push(n.next_wait() / 1_000_000) }
+    assert waits == [100, 200, 400, 800, 1600, 3200, 5000, 5000]
+    let now = 100 * NET_SECOND
+    for i in 0..4u64 { assert !n.fell(now + i * NET_SECOND) }
+    assert !n.hopeless
+    // The first two are more than a minute ago by then.
+    let late = now + 61 * NET_SECOND + NET_SECOND / 2
+    assert !n.fell(late)
+    assert !n.fell(late)
+    assert n.fell(late) && n.hopeless
+    // It is news only once.
+    assert !n.fell(late + NET_SECOND)
+}

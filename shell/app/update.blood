@@ -20,6 +20,7 @@ fn St.say(mut s: St, text: str, mut cmds: ui.Cmds<Msg>) {
 }
 
 fn to_page(s: St, mut cmds: ui.Cmds<Msg>) {
+    if s.sure.open { cmds.focus(sure_key()); return }
     let .Some(i) = s.focused_ix() else { return }
     if s.bar.open { return }
     let a: view Ask = s.tabs[i].ask
@@ -54,6 +55,8 @@ priv fn act(mut s: St, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     if !small && !(msg is .ToastOver { .. } | .Win { .. }) { s.shut_choice() }
     if !small && !(msg is .ToastOver { .. } | .Win { .. } | .NameDone { .. }) || msg is .FindOpen | .FindFocus { .. } { s.keep_name() }
     if !small && !(msg is .ToastOver { .. } | .Win { .. }) { s.soon = .None; s.drop_stroke() }
+    // The window's question is about now.
+    if !small && !(msg is .ToastOver { .. } | .Win { .. } | .Answer { .. }) { s.sure.open = false }
     let stays = msg is .Stay
     match move msg {
         .Nothing => {}
@@ -245,7 +248,10 @@ priv fn act(mut s: St, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .FindEdit { id, change } => find_edit(mut s, id, change)
         .FindStep { by } => find_step(mut s, by, mut cmds)
         .FindFocus { id } => { s.on_beside = s.spaces[s.space].beside == id; cmds.focus(find_field_key(s)) }
-        .OpenLink { url } => { s.menu = .None; s.open_url(url, false); to_page(s, mut cmds) }
+        .OpenLink { url, whence } => { s.menu = .None; s.open_url(url, false, whence); to_page(s, mut cmds) }
+        .SignOut { site } => { if site != "" { s.orders.push(.Forget { site }) }; to_page(s, mut cmds) }
+        .SignOutAll => { s.sign_out_all(); to_page(s, mut cmds) }
+        .SureShut => to_page(s, mut cmds)
         .CopyText { text, said } => {
             s.menu = .None
             to_page(s, mut cmds)
@@ -266,9 +272,9 @@ priv fn act(mut s: St, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .GridRoll { dy, how } => s.grid_roll(if how == .Wheel { dy * NOTCH } else { dy }, how)
         .Page { id, ev } => page_input(mut s, id, ev, mut cmds)
         .Choice { ev } => choice_input(mut s, ev)
-        .Answer { id, how } => { s.answer(id, how); to_page(s, mut cmds) }
-        .AskKey { id, yes } => { s.ask_key(id, yes); to_page(s, mut cmds) }
-        .AskStep { id, by } => s.ask_step(id, by)
+        .Answer { id, how } => { if id == 0 { s.be_sure(how) } else { s.answer(id, how) }; to_page(s, mut cmds) }
+        .AskKey { id, yes } => { if id == 0 { s.sure_told(yes) } else { s.ask_key(id, yes) }; to_page(s, mut cmds) }
+        .AskStep { id, by } => if id == 0 { s.sure.step(by) } else { s.ask_step(id, by) }
         .AskEdit { id, change } => if s.find(id) is .Some(i) { let _ = s.tabs[i].ask.field.apply_change(change) }
         .AskFocus { id } => {
             s.on_beside = s.spaces[s.space].beside == id
