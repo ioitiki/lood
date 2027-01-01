@@ -62,9 +62,12 @@ priv fn lost(id: u64, sort: Sort, kind: net.ErrorKind, why: str) -> net.Event {
     }
 }
 
-/// A request that can be asked again without doing something twice.
+/// What can be asked again without doing something twice: a request that only fetches, and a look at the cookies. Who
+/// gets no answer to that takes whoever is signed in for a stranger. Setting one isn't said again: it may have been
+/// done, and somebody else may have set another since.
 priv fn harmless(c: net.Cmd) -> bool {
     match c {
+        .Cookie { set, .. } => set == ""
         .Start { req, .. } => req.body.is_empty() && !req.non_replayable
             && (req.method == "" || std.text.eq_ignore_ascii_case(req.method, "get")
                 || std.text.eq_ignore_ascii_case(req.method, "head"))

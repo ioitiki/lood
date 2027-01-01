@@ -1906,6 +1906,28 @@ const checks = {
     }
   },
 
+  // When it dies while a script waits for its cookies, the next one answers.
+  async reread(p) {
+    await p.start()
+    const t = await p.tab(`${p.site()}/page`)
+    await t.run("document.cookie = 'sid=real'; await text('/small')")
+    await t.run(`window.seen = {}; window.goes = true
+      const look = () => {
+        for (let i = 0; i < 200; i++) { const c = document.cookie; seen[c] = (seen[c] ?? 0) + 1 }
+        if (goes) setTimeout(look)
+      }
+      look()`)
+    for (let i = 0; i < 5; i++) {
+      await sleep(1100)
+      await p.kill()
+      await p.start()
+    }
+    await sleep(300)
+    const seen = await t.run('goes = false; return seen')
+    same('all that the script ever saw', Object.keys(seen), ['sid=real'])
+    p.note = `${seen['sid=real']} looks`
+  },
+
   // A profile that can only be read is one all the same: who is in it stays signed in. What changes is in memory.
   async unwritable(p) {
     const signedIn = 'sid=secret; strict=yes; name=Ada'
