@@ -39,6 +39,7 @@ fn St.renew(mut s: St, i: u64) {
     // its picture until the next one is there, or it would flash.
     if s.on_show(s.tabs[i].id) && s.tabs[i].error == "" { s.forget_small(i); s.tabs[i].past = true } else { s.forget_pictures(i) }
     s.rest(i)
+    s.tabs[i].leads = 0
     s.tabs[i].held = true
     s.tabs[i].loading = true
     s.tabs[i].progress = 0.0
@@ -56,20 +57,36 @@ fn St.rest(mut s: St, i: u64) {
     s.hush(id)
 }
 
-/// Sooner they would only come back signed in.
+/// So long the others of a site wait for the first one. Nobody knows when a slow one comes.
+const AHEAD_NS: u64 = 3_000_000_000
+
+/// Sooner they would only come back signed in. Of each site one comes first, the one that someone looks at, and the others
+/// once it is there: a site gives whoever comes without a cookie a session of its own, and of several at once only the last
+/// one's counts. Whoever then signed in on another page would be refused.
 fn St.start_held(mut s: St) {
-    for i in 0..s.tabs.len() {
-        if !s.tabs[i].held { continue }
-        let site = s.tabs[i].site.clone()
-        if s.outs.find_index({ o => o == "" || o == site }) is .Some(_) { continue }
-        s.tabs[i].held = false
-        s.tabs[i].live = false
-        s.wake(s.tabs[i].id)
+    for rank in 0..3u64 {
+        for i in 0..s.tabs.len() {
+            let id = s.tabs[i].id
+            if !s.tabs[i].held || rank != (if id == s.focused() { 0 } else if s.on_show(id) { 1 } else { 2 }) { continue }
+            let site = s.tabs[i].site.clone()
+            if s.outs.find_index({ o => o == "" || o == site }) is .Some(_) || s.leading(site) { continue }
+            let first = site != "" && s.tabs.find_index({ t => t.site == site && t.leads != 0 }) is .None
+            s.tabs[i].held = false
+            s.tabs[i].live = false
+            s.wake(id)
+            if first { s.tabs[i].leads = s.now + AHEAD_NS }
+        }
     }
 }
 
+/// Whether the first page of `site` is still on its way.
+priv fn St.leading(s: St, site: str) -> bool { s.tabs.find_index({ t => t.site == site && t.loading && s.now < t.leads }) is .Some(_) }
+
 /// The first picture of the page that is there now.
-fn St.arrived(mut s: St, i: u64) { s.tabs[i].past = false }
+fn St.arrived(mut s: St, i: u64) {
+    s.tabs[i].past = false
+    s.tabs[i].leads = std.num.min<u64>(s.tabs[i].leads, s.now)
+}
 
 /// A page that has come to rest shows itself by then, if there is anything to show.
 const PAST_NS: u64 = 400_000_000

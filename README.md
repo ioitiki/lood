@@ -211,9 +211,9 @@ last, also when it is killed, that signing out forgets them, and that no page ta
 all. It needs the page program too, and takes about 15 seconds.
 
 `tools/window-checks.sh` uses the whole of lood with the keyboard, on a display that nobody sees: it signs in, opens a
-second tab, closes the window and comes back, loses `lood-net`, signs out of one site and of all, and sees each time who
-the sites take it for. Your own lood and its tabs aren't touched. It takes about 40 seconds, and needs `sway`, `wtype`
-and `grim`:
+second tab, closes the window and comes back, loses `lood-net`, signs out of one site, in again, and out of all, and sees
+each time who the sites take it for. Your own lood and its tabs aren't touched. It takes about 45 seconds, and needs
+`sway`, `wtype` and `grim`:
 
 ```sh
 nix shell nixpkgs#sway nixpkgs#wtype nixpkgs#grim --command tools/window-checks.sh

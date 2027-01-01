@@ -240,6 +240,7 @@ priv fn alarms(s: St, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     let blink = s.blink_due()
     if blink != 0 { sh.at("blink", blink, .Tick) }
     for t in s.tabs {
+        if s.now < t.leads { sh.at("lead-${t.id}", t.leads, .Tick) }
         if t.past && t.past_by != 0 { sh.at("past-${t.id}", t.past_by, .Tick) }
         if s.on_show(t.id) && t.tint != t.tint_said { sh.at("tint-${t.id}", t.tint_at + CALM_NS, .Tick) }
         if s.on_show(t.id) && t.moved_at != 0 && s.now < t.moved_at + MARK_NS { sh.at("mark-${t.id}", t.moved_at + MARK_NS, .Tick) }

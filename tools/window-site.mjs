@@ -1,10 +1,12 @@
 // The sites of tools/window-checks.sh, which starts it. Every name ending in `.localhost` is a site of its own, and one
-// signs in to it as to most: with a form, a cookie that scripts can't see, and a redirect.
+// signs in to it as to most: with a form, a cookie that scripts can't see, and a redirect. The form is only good for who
+// has got it: a visitor gets a number in a cookie and in the form, and they have to be the same.
 //
 //   node tools/window-site.mjs PORTFILE LOG
 //
 // PORTFILE   gets the port once it listens
-// LOG        gets a line for each answer, `post GET /mail 200 as Ada`, and one for what a page tells, `post says typed`
+// LOG        gets a line for each answer, `post GET /mail 200 as Ada`, one for what a page tells, `post says typed`, and
+//            one for a visitor who had no number yet, `post has a visitor`
 import http from 'node:http'
 import fs from 'node:fs'
 import { randomBytes } from 'node:crypto'
@@ -20,7 +22,8 @@ main { padding: 30px 60px }
 input, button { display: block; margin: 12px 0; width: 300px; padding: 8px; font: inherit }
 </style><script>const say = word => fetch('/say?' + word)</script>`
 // Keys go to the field that has the keyboard, so the page tells when one has it.
-const form = to => `<form method=post action="/login?to=${encodeURIComponent(to)}">Please sign in.
+const form = (to, visit) => `<form method=post action="/login?to=${encodeURIComponent(to)}">Please sign in.
+<input type=hidden name=visit value=${visit}>
 <input name=name placeholder=Name><input name=password type=password placeholder=Password>
 <button>Sign in</button></form>
 <script>const name = document.forms[0].elements.name; name.onfocus = () => say('ready'); name.focus()</script>`
@@ -32,8 +35,8 @@ addEventListener('load', () => say('ready'))</script>`
 
 const server = http.createServer((q, r) => {
   const url = new URL(q.url, 'http://site'), host = q.headers.host.split(':')[0], name = host.split('.')[0]
-  const cookie = /(?:^|; )session=(\w+)/.exec(q.headers.cookie ?? '')?.[1]
-  const who = people.get(`${host} ${cookie}`)
+  const cookie = key => new RegExp(`(?:^|; )${key}=(\\w+)`).exec(q.headers.cookie ?? '')?.[1]
+  const who = people.get(`${host} ${cookie('session')}`), visit = cookie('visit')
   const answer = (status, head, title, body = '') => {
     log(`${name} ${q.method} ${url.pathname} ${status} ${who ? `as ${who}` : 'as nobody'}`)
     r.writeHead(status, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', ...head })
@@ -48,13 +51,22 @@ const server = http.createServer((q, r) => {
     q.on('data', d => { body += d }).on('end', () => {
       const f = new URLSearchParams(body)
       if (f.get('password') !== 'open sesame') return answer(403, {}, 'No', 'That is not the password.')
+      if (f.get('visit') !== visit) return answer(403, {}, 'No', 'This form belongs to someone else.')
       const id = randomBytes(16).toString('hex')
       people.set(`${host} ${id}`, f.get('name'))
       answer(303, { location: to, 'set-cookie': `session=${id}; Path=/; HttpOnly; SameSite=Lax` }, 'Yes')
     })
     return
   }
-  if (url.pathname === '/login') return answer(200, {}, `Sign in to ${name}`, form(to))
+  if (url.pathname === '/login') {
+    const show = (id, head) => answer(200, head, `Sign in to ${name}`, form(to, id))
+    if (visit) return show(visit, {})
+    log(`${name} has a visitor`)
+    // Long enough for a second tab to come without a number as well, if it doesn't wait.
+    const id = randomBytes(16).toString('hex')
+    setTimeout(show, 400, id, { 'set-cookie': `visit=${id}; Path=/; HttpOnly; SameSite=Lax` })
+    return
+  }
   if (!who) return answer(302, { location: `/login?to=${encodeURIComponent(url.pathname)}` }, 'Sign in')
   const what = url.pathname.slice(1)
   answer(200, {}, `${what} of ${who}`, `<h1>Hello ${who}</h1><p>This is your ${what}.</p>`)

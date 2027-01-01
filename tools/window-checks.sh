@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Opens lood with its real page program and its real lood-net on a display nobody sees, and uses it with the keyboard as
-# someone would: signs in, opens a second tab, closes it all and comes back, loses lood-net, signs out. Takes about 40
+# someone would: signs in, opens a second tab, closes it all and comes back, loses lood-net, signs out. Takes about 45
 # seconds.
 #   tools/window-checks.sh [--lood PATH] [--page PATH] [--net PATH] [--keep]
 #
@@ -146,9 +146,16 @@ now; wtype -M ctrl r -m ctrl; step 'the page goes on with it' asked 'post GET /c
 same_pages() { [ "$(there page)" = "$pages" ]; }
 step 'no page was lost' same_pages
 
-# Signing out of the site on show, and of all.
-now; bar 'sign out of' 1; step 'its tab is signed out of a site' as_nobody 'post GET /calendar 302'
+# Signing out of the site on show, and in again: what its other tab gets meanwhile mustn't spoil the form.
+now; bar "$post/notes" 0; step 'a tab beside it' asked 'post GET /notes 200 as Ada'
+now; bar 'sign out of' 1; step 'its tab is signed out of a site' as_nobody 'post GET /notes 302'
 step 'and its sign-in is gone from the disk' sign_ins 1
+step 'the other tab is signed out too' as_nobody 'post GET /calendar 302'
+visitors() { [ "$(tail -n +$((mark + 1)) "$requests" | grep -Fxc "$1 has a visitor")" = "$2" ]; }
+step 'the site has seen one visitor and not two' visitors post 1
+sign_in post; step 'one can sign in again' asked 'post GET /notes 200 as Ada'
+
+# And out of all.
 now; bar "$news/tomorrow" 0; step 'the other site is still signed in' asked 'news GET /tomorrow 200 as Ada'
 now; bar 'sign out everywhere' 1; sleep 1; shot 'the question'; wtype -k Tab; sleep .3; wtype -k Return
 step 'the other site is signed out with all' as_nobody 'news GET /tomorrow 302'

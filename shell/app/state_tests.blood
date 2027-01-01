@@ -2765,10 +2765,52 @@ test "signing out of a site ends its pages first, and they start anew once it is
     send(mut s, .Reload)
     turn(mut s, 100)
     assert opened(s) is .None
-    assert answers(mut s, "site0.com", .Done) == ["open ${ids[0]} https://shop.site0.com/", "open ${ids[2]} https://www.site0.com/a"]
+    assert answers(mut s, "site0.com", .Done) == ["open ${ids[0]} https://shop.site0.com/"]
     assert s.word == "Signed out of site0.com"
     turn(mut s, 100)
-    assert done_to(s).len() == 2
+    assert done_to(s).len() == 1
+}
+
+test "of each site the page on show starts first, and the others once it is there" {
+    for k in 0..6u64 {
+        let (s, ids) = signed_in()
+        let more = s.add_tab("https://site1.co.uk/b", "", s.here(), false)
+        s.wake(more)
+        hear(mut s, more, Note { op: "state", url: "https://site1.co.uk/b", site: "site1.co.uk" })
+        s.sign_out("")
+        // Each comes without a cookie and gets a session of its own. Of several at once only the last one's would count, and
+        // whoever signed in on another page would be refused.
+        assert answers(mut s, "", .Done) == ["open ${ids[2]} https://www.site0.com/a", "open ${ids[1]} https://site1.co.uk/"]
+        s.orders.clear()
+        hear(mut s, ids[2], Note { op: "state", url: "https://www.site0.com/a", site: "site0.com", loading: true, progress: 0.3 })
+        turn(mut s, 900)
+        assert done_to(s).is_empty() && s.tabs[s.find(ids[0]) ?? 0].held
+        // What ends the wait, one way or another. That of the other site goes on.
+        match k {
+            0 => hear(mut s, ids[2], Note { op: "state", url: "https://www.site0.com/a", site: "site0.com" })
+            1 => hear(mut s, ids[2], Note { op: "state", url: "https://www.site0.com/a", site: "site0.com", error: "no" })
+            2 => s.arrived(s.find(ids[2]) ?? 0)
+            3 => s.ended(ids[2], "no")
+            4 => send(mut s, .Close { id: ids[2] })
+            // One that takes long may be a while yet.
+            _ => hear(mut s, ids[1], Note { op: "state", url: "https://site1.co.uk/", site: "site1.co.uk", loading: true })
+        }
+        let first = if k == 4 { "close ${ids[2]}; " } else { "" }
+        turn(mut s, if k == 5 { AHEAD_NS / 1_000_000 } else { 100 })
+        let other = if k == 5 { "; open $more https://site1.co.uk/b" } else { "" }
+        assert "$k ${std.text.join(done_to(s), "; ")}" == "$k ${first}open ${ids[0]} https://shop.site0.com/$other"
+        turn(mut s, AHEAD_NS / 1_000_000)
+        for t in s.tabs { assert !t.held }
+    }
+}
+
+test "pages that haven't said yet where they belong don't wait for each other" {
+    let (s, _ids) = with_tabs(2)
+    let more = s.add_tab("https://new.org/", "", s.here(), false)
+    s.wake(more)
+    s.orders.clear()
+    s.sign_out("")
+    assert answers(mut s, "", .Done).len() == 3
 }
 
 test "signing out of all starts every page anew that runs, and wakes none" {
@@ -2776,7 +2818,7 @@ test "signing out of all starts every page anew that runs, and wakes none" {
     s.tabs[s.find(ids[0]) ?? 0].live = false
     s.sign_out("")
     assert done_to(s) == ["close ${ids[1]}", "close ${ids[2]}", "forget "]
-    assert answers(mut s, "", .Done) == ["open ${ids[1]} https://site1.co.uk/", "open ${ids[2]} https://www.site0.com/a"]
+    assert answers(mut s, "", .Done) == ["open ${ids[2]} https://www.site0.com/a", "open ${ids[1]} https://site1.co.uk/"]
     assert s.word == "Signed out everywhere"
 }
 
@@ -2884,14 +2926,16 @@ test "a sign-out in another window is one here as well, and goes no further" {
     let (s, ids) = signed_in()
     s.sign_out("site0.com", true)
     assert done_to(s) == ["close ${ids[0]}", "close ${ids[2]}", "forget site0.com again"]
-    assert answers(mut s, "site0.com", .Done) == ["open ${ids[0]} https://shop.site0.com/", "open ${ids[2]} https://www.site0.com/a"]
+    assert answers(mut s, "site0.com", .Done) == ["open ${ids[2]} https://www.site0.com/a"]
     assert s.word == "Signed out of site0.com"
+    hear(mut s, ids[2], Note { op: "state", url: "https://www.site0.com/a", site: "site0.com" })
+    s.settle()
     // Both had the same idea at the same moment.
     s.orders.clear()
     s.sign_out("")
     s.sign_out("", true)
     assert done_to(s) == ["close ${ids[0]}", "close ${ids[1]}", "close ${ids[2]}", "forget ", "forget  again"]
-    assert answers(mut s, "", .Done).is_empty() && answers(mut s, "", .Done).len() == 3
+    assert answers(mut s, "", .Done).is_empty() && answers(mut s, "", .Done).len() == 2
     assert s.word == "Signed out everywhere"
 }
 
@@ -2906,7 +2950,7 @@ test "a page that waits for two sign-outs starts after both" {
     s.sign_out("site1.co.uk")
     s.sign_out("")
     assert answers(mut s, "site1.co.uk", .Done).is_empty()
-    assert answers(mut s, "", .Done).len() == 3
+    assert answers(mut s, "", .Done).len() == 2
     assert ids.len() == 3
 }
 
@@ -2920,7 +2964,7 @@ test "what a page that was ended still said is not heard, and where its tab is s
     s.tell(ids[1], Cmd { op: "go", url: "https://else.where/" })
     send(mut s, .Close { id: ids[2] })
     assert s.find(ids[2]) is .None
-    assert answers(mut s, "", .Done) == ["open ${ids[0]} https://shop.site0.com/", "open ${ids[1]} https://else.where/"]
+    assert answers(mut s, "", .Done) == ["open ${ids[1]} https://else.where/", "open ${ids[0]} https://shop.site0.com/"]
 }
 
 test "a tab that has left a site before the sign-out keeps its page, and starts anew when it comes back there" {
@@ -2929,6 +2973,7 @@ test "a tab that has left a site before the sign-out keeps its page, and starts 
     s.sign_out("site0.com")
     assert done_to(s) == ["close ${ids[2]}", "forget site0.com"]
     let _ = answers(mut s, "site0.com", .Done)
+    hear(mut s, ids[2], Note { op: "state", url: "https://www.site0.com/a", site: "site0.com" })
     s.orders.clear()
     hear(mut s, ids[0], Note { op: "state", url: "https://else.where/b", site: "else.where" })
     s.settle()
