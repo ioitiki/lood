@@ -70,7 +70,7 @@
 +}
 --- a/engine/web/html_submit.blood
 +++ b/engine/web/html_submit.blood
-@@ -239,21 +239,21 @@
+@@ -239,21 +239,23 @@
          let query = std.text.from_utf8(body.0) ?? ""
          req.url = "${action[..stop]}?$query${action[end..]}"
      }
@@ -89,6 +89,8 @@
          let size = frame_view(rt.host, frame_top(rt.host, rt.host.at)).size
 -        let context = open_top(mut rt.host, linked, "", size)
 +        let context = open_top(mut rt.host, linked, if blank { "" } else { target }, size)
++        // Whoever takes it can't ask the window who sent it there: one that isn't linked to its opener doesn't know.
++        req.referrer = request_client(rt.host, rt.host.at)
          if top_index(rt.host, context) is .Some(k) { rt.host.tops[k].submission = .Some(move req) }
          return
      }
@@ -100,7 +102,7 @@
      if nav_object(rt).is_some() {
          let form_data = if method == "post" {
              // Snapshot the submitted entries; a second construction would redispatch formdata.
-@@ -277,7 +277,7 @@
+@@ -277,7 +279,7 @@
      if doc != NO_SLOT { send_script_url(mut rt.host, doc, action) }
  }
  /// A form that a script submits before the page has loaded leaves no step in the history.
@@ -764,7 +766,18 @@
      put_journal(mut frozen, 0, move j)
 --- a/engine/web/win_popup.blood
 +++ b/engine/web/win_popup.blood
-@@ -110,7 +110,7 @@
+@@ -28,7 +28,9 @@
+ }
+ 
+ /// A page to open in a process of its own, for the embedder to do.
+-pub struct Detached { pub window: u32 = 0, pub url: str, pub referrer: str = "", pub alone: bool = false }
++/// `client`: the address whose origin the document that asked has, "about:blank" when it has one of its own. It is the
++/// initiator of the navigation even when the page may not hear of it. `policy`: for the referrer after a redirect.
++pub struct Detached { pub window: u32 = 0, pub url: str, pub referrer: str = "", pub alone: bool = false, pub client: str = "about:blank", pub policy: str = "" }
+ 
+ pub const MAX_WINDOWS: u64 = 20
+ 
+@@ -110,7 +112,7 @@
      h.o.scripts && v.scripts.realm != NO_SLOT && !v.sandbox_scripts && !v.retired && !v.blank
  }
  priv fn send_to(mut h: Host, doc: u32, url: str, referer_policy: str) {
@@ -773,7 +786,16 @@
      let source = NavigationSource { doc: h.at, url: h.doc.url.clone(), policy: base.own(referer_policy) }
      let itself = decides_itself(h, doc)
      h.view_at(doc) { v =>
-@@ -386,7 +386,7 @@
+@@ -210,7 +212,7 @@
+     let policy = if quiet { "no-referrer" } else { referer_policy }
+     if h.tools.on {
+         let referrer = document_referrer_policy(h.doc.url, url, policy)
+-        h.tools.popups.push(Detached { window: h.window_of(h.at), url: base.own(url), referrer, alone })
++        h.tools.popups.push(Detached { window: h.window_of(h.at), url: base.own(url), referrer, alone, client: request_client(h, h.at), policy: base.own(policy) })
+         return
+     }
+     if h.tops.len() >= MAX_WINDOWS { return }
+@@ -386,7 +388,7 @@
  pub fn Page.fresh_document(mut p: Page, url: str) {
      let context = p.host.window_of(p.host.at)
      let leaver = p.host.at
@@ -782,7 +804,7 @@
      farewell(mut p, leaver)
      let others = 0u32
      for t in p.host.tops { if !t.closed && t.context != context { others += 1 } }
-@@ -411,7 +411,7 @@
+@@ -411,7 +413,7 @@
  /// Start the window that shows the current document from scratch, for `url`. Any other window goes.
  priv fn restart_window(mut p: Page, url: str) {
      let leaver = p.host.at
@@ -791,7 +813,7 @@
      farewell(mut p, leaver)
      let window = p.host.window_of(p.host.at)
      let how = p.host.view.arrival
-@@ -491,6 +491,8 @@
+@@ -491,6 +493,8 @@
  }
  
  priv fn hollow(mut p: Page, d: u32) {
@@ -800,7 +822,7 @@
      // An answer still on its way names its script or sheet by a place in lists that are about to go.
      let late: Vec<u64> = []
      // Nor can a document still on its way into one of its frames be checked against it, or shown.
-@@ -513,8 +515,7 @@
+@@ -513,8 +517,7 @@
          p.host.free_heaps.push(realm)
      }
      let url = p.host.parked[d].doc.url.clone()

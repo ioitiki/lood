@@ -15,3 +15,37 @@ test "an about: page hears of where we come from what the policy allows" {
         assert p.host.view.referer_policy == policy
     }
 }
+
+test "a tab that a page asked for knows of it until it is loaded again" {
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.set_content("", "https://b.test/")
+    let t = Tab { committed: std.perf.now_ns() }
+    go(mut t, mut p, "about:blank", "https://a.test/x?q", "https://a.test", "unsafe-url")
+    assert p.host.view.referrer == "https://a.test/x?q" && p.host.view.referer_policy == "unsafe-url"
+    reload(mut t, mut p)
+    assert p.host.doc.url == "about:blank" && p.host.view.referrer == ""
+    // One whose rules let nothing be told is still a page that asks, and a person is none.
+    go(mut t, mut p, "about:blank", "", "https://a.test", "no-referrer")
+    assert p.host.view.referrer == "" && p.host.view.referer_policy == "no-referrer"
+    go(mut t, mut p, "about:blank")
+    assert p.host.view.referrer == "" && p.host.view.referer_policy == ""
+}
+
+test "who asks for a tab is told by the origin" {
+    assert site_of_client("https://a.test:8443/x?q#f") == "https://a.test:8443"
+    assert site_of_client("file:///home/me/a.html") == "file://"
+    for url in ["about:blank", "data:text/html,x", ""] { assert site_of_client(url) == "null" }
+    assert client_of("https://a.test") == "https://a.test"
+    assert client_of("file://") == "file:///"
+    // Without an address it would be a request that nobody made but the person.
+    assert client_of("null") == "about:blank" && client_of("nonsense") == "about:blank"
+    assert told_by("https://a.test", "https://a.test/x") == "https://a.test/x" && told_by("null", "https://a.test/x") == ""
+}
+
+test "an address belongs to the part of its name that someone registered" {
+    assert belongs("https://shop.example.co.uk/a.b?c") == "example.co.uk"
+    assert belongs("http://example.com:8080") == "example.com"
+    assert belongs("http://127.0.0.1:8080/x") == "127.0.0.1"
+    for url in ["about:blank", "file:///a.b", "data:text/html,a.b", "https:///", ""] { assert belongs(url) == "" }
+}
