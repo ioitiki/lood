@@ -124,6 +124,7 @@ const server = http.createServer(async (req, res) => {
       const gone = new Promise((r) => req.socket.on('close', () => r('gone')))
       const end = await Promise.race([at, gone])
       if (end === 'gone') return asked.push(`GONE ${url.hostname}${url.pathname}${url.search}`)
+      if (url.search.startsWith('?page')) return answer(talking, { ...html, 'cache-control': 'max-age=1000' })
       return answer(`slow ${req.headers.cookie ?? ''}`)
     }
     case '/hash': {
@@ -701,6 +702,21 @@ const checks = {
     same('all of it', await v.forget(''), { ok: true })
     same('the file', p.lines(), [''])
     same('signed out everywhere', await other(), '')
+  },
+
+  // What a page of the site has opened in another tab and elsewhere has nothing to do with signing out, and goes on. It
+  // is kept as what it is, and not as something of the site that asked.
+  async opened(p) {
+    await p.start()
+    const w = await p.raw({ v: 1, role: 'window' })
+    const opening = p.tab(`${p.site('b')}/slow?page`, { by: { site: p.site(), from: `${p.site()}/` } })
+    await until('the page to be asked for', () => waiting.has('?page'))
+    same('the answer', await w.forget(p.host()), { ok: true })
+    await sleep(100)
+    await release('?page')
+    await opening
+    await until('a copy', () => p.copies().length)
+    same('whose it is', p.copies().map((m) => m.partition), [`${p.site('b')} ${p.site('b')} true`])
   },
 
   // A page in a tab that a page of another site has asked for: strict cookies stay at home for it, though another page

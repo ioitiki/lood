@@ -167,7 +167,8 @@ unsaved. One that went on could put its cookies back, and has things that only e
 for the way back, and cookies of its own if it went on without `lood-net`. Once the answer is there they start anew at
 their addresses. When there is none for 5 s they come back all the same, the window says that it didn't work, and what
 `lood-net` hasn't heard by then it won't hear later. A tab that has been on the site and is elsewhere keeps its page,
-and starts anew when it comes back there.
+and starts anew when it comes back there. What pages of the site have under way ends, wherever it goes, but not a page
+that one of them has opened in a tab of its own elsewhere.
 
 Frames, both ways: `[u32 LE length of body][u8 kind][u64 LE request][body]`, 1 GB at most. The first one says who calls,
 and within 5 s: kind 0, `{"v":1,"role":"page"}` or `{"v":1,"role":"window"}`. With another `v` the connection is closed.

@@ -22,12 +22,14 @@ fn forget_connections(mut io: net.Io, site: str) needs { std.sys.Net, std.sys.Po
 }
 
 /// A request that is waiting or under way for the site would bring new cookies with its answer. One that a page of the
-/// site has made elsewhere could bring what is kept under its name, and would leave its answer in the cache.
+/// site has made elsewhere could bring what is kept under its name, and would leave its answer in the cache. A page
+/// that it has opened elsewhere does neither, and goes on.
 fn forget_requests(mut io: net.Io, site: str) needs { std.sys.Net, std.sys.Poll } {
     for j in 0..io.jobs.len() {
         if io.jobs[j].phase is .Free { continue }
         let asker = match io.jobs[j].page { .Some(p) => net.in_site(p.host, site), .None => false }
-        if site == "" || asker || net.in_site(io.jobs[j].url.host, site) || is_at(io.jobs[j].req.top, site) {
+        let part = io.jobs[j].req.dest != .Document && (asker || is_at(io.jobs[j].req.top, site))
+        if site == "" || part || net.in_site(io.jobs[j].url.host, site) {
             io.job_fail(j.to_u32(), .Aborted, "signed out")
         }
     }

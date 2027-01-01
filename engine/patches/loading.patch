@@ -474,7 +474,19 @@
  }
  
  pub fn Cache.new(n: u64, dir: str) -> Cache { Cache { limit: n, dir: net.own(dir) } }
-@@ -119,17 +126,45 @@
+@@ -100,6 +107,11 @@
+ }
+ 
+ priv fn cache_partition(io: Io, j: u64) -> str {
++    // A page that is opened belongs to its own site, whoever has asked for it. So it stays when that one is forgotten.
++    if io.jobs[j].req.dest == .Document {
++        let own = io.jobs[j].url.origin()
++        return "$own $own ${io.sends_cookies(j)}"
++    }
+     let origin = if io.jobs[j].page is .Some(p) { p.origin() } else { "" }
+     let top = if (try std.url.parse(io.jobs[j].req.top)) is .Ok(t) { t.origin() } else { origin.clone() }
+     let credentials = io.sends_cookies(j)
+@@ -119,17 +131,45 @@
      if a < b { .Some((a,b)) } else { .None }
  }
  
@@ -525,7 +537,7 @@
      let path = cache_path(dir, url)
      let .Some(s) = (try std.sys.Fs.stat(path)).ok() else { return .None }
      if !(s.kind is .File) || (s.len > limit && s.len - limit > 524288) { return .None }
-@@ -138,8 +173,8 @@
+@@ -138,8 +178,8 @@
      let n = std.bytes.find_byte(raw, 0, raw.len(), '\n')
      if n >= raw.len() || n > 524288 || raw.len() - n - 1 > limit { return .None }
      let .Some(meta) = (try std.json.decode<Metadata>(std.bytes.to_str(raw.view_of()[0..n]) ?? "")).ok() else { return .None }
@@ -536,7 +548,7 @@
  }
  
  priv fn charge(k: CacheKeep) -> u64 {
-@@ -149,7 +184,7 @@
+@@ -149,7 +189,7 @@
      n
  }
  
@@ -545,7 +557,7 @@
      let si = s.to_u64()
      let prev = cache.slots[si].prev
      let next = cache.slots[si].next
-@@ -186,15 +221,12 @@
+@@ -186,15 +226,12 @@
      if cache.head != NONE { let _ = cache.unlink_slot(cache.head) }
  }
  
@@ -564,7 +576,7 @@
      }
      let dup: Vec<u32> = []
      if cache.by_url.get_view(k.meta.url) is .Some(list) {
-@@ -234,7 +266,7 @@
+@@ -234,7 +271,7 @@
  }
  
  priv fn disk_ok(io: Io, h: Vec<Header>) -> bool {
@@ -573,7 +585,7 @@
  }
  
  priv fn cache_redirect(status:u16,headers:Vec<Header>) -> bool {
-@@ -287,7 +319,7 @@
+@@ -287,7 +324,7 @@
                      let s = bucket[i]
                      let si = s.to_u64()
                      if io.cache.slots[si].seq > best_seq && io.cache.slots[si].keep is .Some(entry) {
@@ -582,7 +594,7 @@
                              best_slot = s
                              best_seq = io.cache.slots[si].seq
                              break
-@@ -305,7 +337,7 @@
+@@ -305,7 +342,7 @@
                      if io.cache.slots[si].keep is .Some(entry) {
                          if entry.meta.partition == partition &&
                             search_match(entry.meta.url, url, entry.meta.headers) &&
@@ -591,7 +603,7 @@
                             (entry.meta.url == url || cache_reusable(entry.meta, io.jobs[ji].req, mode, io.unix)) {
                              best_slot = s
                              best_seq = io.cache.slots[si].seq
-@@ -316,8 +348,8 @@
+@@ -316,8 +353,8 @@
              }
              if best_slot != NONE { item = io.cache.unlink_slot(best_slot) }
              if item is .None && !io.cache.dir.is_empty() && disk_ok(io, sent) {
@@ -602,7 +614,7 @@
              }
              if move item is .Some(k) {
                  // The body of a followed redirect is never read. A manual
-@@ -367,6 +399,7 @@
+@@ -367,6 +404,7 @@
          io.job_fail(j, .Cors, why)
          return
      }
@@ -610,7 +622,7 @@
      io.jobs[ji].hollow = false
      if !io.check_opaque(j,k.meta.status,k.meta.headers) {
          io.cache.save(move k,false)
-@@ -384,6 +417,7 @@
+@@ -384,6 +422,7 @@
          let _ = io.job_head(j,status,reason,fields,"cache")
          return
      }
@@ -618,7 +630,7 @@
      // A validated hit has a 304 on the wire and a usable 200 for the
      // consumer. Only inspector metadata reports the validation exchange.
      let protocol = io.jobs[ji].validation_protocol.clone()
-@@ -422,7 +456,9 @@
+@@ -422,7 +461,9 @@
          if replaced.insert(h.name.clone()) { k.meta.headers.retain({ old => old.name != h.name }) }
          k.meta.headers.push(h.clone())
      }
@@ -629,7 +641,7 @@
          k.meta.disk = false
          io.cache.invalidate(k.meta.url)
      }
-@@ -478,22 +514,24 @@
+@@ -478,22 +519,24 @@
      let until = lifetime(headers,status,io.unix)
      if until <= io.unix && cache_seconds(net.lower(cc),"max-age").is_none() && !has_header(headers, "expires") && !has_header(headers, "etag") && !has_header(headers, "last-modified") { return }
      let sent = std.mem.take(mut io.jobs[ji].sent)
@@ -658,7 +670,7 @@
  }
  
  pub fn Io.cache_body(mut io: Io, j: u64, bytes: [u8]) {
-@@ -504,6 +542,7 @@
+@@ -504,6 +547,7 @@
  
  pub fn Io.cache_end(mut io: Io, j: u64) needs { std.sys.Fs } {
      if move (try io.jobs[j].keep.pop()) is .Ok(k) { io.cache.save(move k, true) }
@@ -1922,7 +1934,7 @@
  }
 --- a/netio/lood_cache_tests.blood
 +++ b/netio/lood_cache_tests.blood
-@@ -0,0 +1,407 @@
+@@ -0,0 +1,429 @@
 +/// The HTTP cache on disk: what may lie there, for whom, and how much of it.
 +namespace net
 +
@@ -2295,6 +2307,28 @@
 +        assert !there(cache_path(place, "https://cdn.test/1")) && !there(cache_path(place, "https://cdn.test/2")) && there(cache_path(place, "https://cdn.test/3"))
 +        c.forget("")
 +        assert c.count == 0 && files_in(place) == ["$place/mine"]
++    }
++}
++
++test "a page that is opened is kept as its own, whoever asked for it, and stays when that one is forgotten" {
++    provide { std.sys.Host } {
++        let dir = std.r#test.TempDir.new()?
++        defer dir.close_quiet()
++        let config = Config { cache_dir: net.own(dir.path()) }
++        let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
++        defer events.release()
++        let opened = Request { url: "https://b.test/x", dest: .Document, mode: .Navigate, referrer: "https://www.a.test/" }
++        let typed = Request { url: "https://b.test/x", dest: .Document, mode: .Navigate }
++        let framed = Request { url: "https://b.test/x", dest: .Frame, mode: .Navigate, referrer: "https://www.a.test/", top: "https://www.a.test/" }
++        let io = quiet_io(config, events)?
++        defer io.close()
++        io.unix = AT
++        answered(mut io, opened, "cache-control: max-age=600", "body")?
++        assert kept(mut io, events, typed)? == "body" && kept(mut io, events, framed)? == ""
++        io.cache.forget("a.test")
++        assert kept(mut io, events, opened)? == "body"
++        io.cache.forget("b.test")
++        assert kept(mut io, events, opened)? == "" && files_in(dir.path()).is_empty()
 +    }
 +}
 +
