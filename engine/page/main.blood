@@ -60,7 +60,8 @@ fn lend(bells: std.sync.Channel<net.Bell>, bell: net.Bell) {
 }
 
 fn run(o: Options, settings: net.Config, zone: str, trace: bool, check: bool, fd: std.os.Fd)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks, std.os.Libc, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process,
+          std.tasks.Tasks, std.os.Libc, std.sys.Stdio } {
     let poller = std.sys.Poll.open() ?? return
     let bell = match move (try poller.waker(std.sys.Token { raw: 1 })) {
         .Ok(w) => net.Bell.new(move w)
@@ -87,7 +88,10 @@ fn run(o: Options, settings: net.Config, zone: str, trace: bool, check: bool, fd
     let glass = std.sync.Mutex.new(Glass { trace })
     let nudges = std.sync.Channel.unbounded<u64>()
     scope {
-        let net_task = fork { if o.net == "" { network(settings, cmds, events_in, boot, net_bell) } else { network(settings, own, events_in, own_boot, net_bell) } }
+        let net_task = fork {
+            if o.net == "" { network(settings, cmds, events_in, boot, net_bell) }
+            else { network(settings, own, events_in, own_boot, net_bell) }
+        }
         let line = fork { if o.net != "" { keep_line(o.net, cmds, events_in, boot, own_in, own_boot, line_bell) } }
         let reader = fork { read_commands(fd, glass, nudges, todo_in, events_in, reader_bell) }
         let speaker = fork { speak(fd, glass, out, events_in) }
@@ -144,7 +148,8 @@ fn run(o: Options, settings: net.Config, zone: str, trace: bool, check: bool, fd
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let .Some(o) = options(std.os.args()) else {
-            std.sys.Stdio.eprintln("usage: lood-page --socket PATH --width W --height H --scale S --dark 0|1 [--net PATH] [URL]")
+            let size = "--width W --height H --scale S --dark 0|1"
+            std.sys.Stdio.eprintln("usage: lood-page --socket PATH $size [--net PATH] [URL]")
             return 2
         }
         let cache = std.path.join(std.sys.Env.var("XDG_CACHE_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? "/tmp", ".cache"), "lood")
