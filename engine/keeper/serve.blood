@@ -22,6 +22,8 @@ linear struct Keeper {
     linger_ns: u64
     /// What windows have asked for: by whom and under which number.
     orders: Vec<(u64, u64, link.Order)> = []
+    /// Where several windows sign out together.
+    rounds: Rounds = Rounds {}
     /// Who still waits until the files of the cache were looked into, in the order of the sites: by whom and under
     /// which number it was asked for, and whether the rest went well. By nobody when the site itself has asked.
     looking: Vec<(u64, u64, bool)> = []
@@ -243,7 +245,7 @@ fn Keeper.obey(mut k: Keeper, mut io: net.Io, events: std.sync.Channel<net.Event
           std.sys.Stdio } {
     while move gone.try_recv() is .Ok(site) {
         io.cache.end_forget(site)
-        if move (try k.looking.remove(0)) is .Ok(l) { k.obeyed(l.0, l.1, l.2) }
+        if move (try k.looking.remove(0)) is .Ok(l) { k.forgot(site, l.0, l.1, l.2) }
     }
     for site in std.mem.take(mut k.stale) {
         // Once is enough for all the answers that came meanwhile.
@@ -256,7 +258,8 @@ fn Keeper.obey(mut k: Keeper, mut io: net.Io, events: std.sync.Channel<net.Event
     for o in std.mem.take(mut k.orders) {
         if o.2.op != "forget" { k.obeyed(o.0, o.1, false); continue }
         let ok = k.forget(mut io, o.2.site)
-        if !o.2.again { k.pass_on(o.0, o.2.site) }
+        if o.2.again { k.rounds.follow(o.2.site, o.0) }
+        else if k.rounds.begin(o.2.site, o.0, k.windows(o.0), io.now) { k.pass_on(o.0, o.2.site) }
         k.sweep(mut io, o.2.site, o.0, o.1, ok, sites)
     }
 }
@@ -280,9 +283,31 @@ fn Keeper.hear_out(mut k: Keeper, mut io: net.Io, events: std.sync.Channel<net.E
 /// Have the files of the cache looked into, and then tell who has asked for it.
 fn Keeper.sweep(mut k: Keeper, mut io: net.Io, site: str, serial: u64, id: u64, ok: bool,
     sites: std.sync.Channel<str>) {
-    if io.config.cache_dir == "" { io.cache.end_forget(site); k.obeyed(serial, id, ok); return }
+    if io.config.cache_dir == "" { io.cache.end_forget(site); k.forgot(site, serial, id, ok); return }
     k.looking.push((serial, id, ok))
     let _ = sites.try_send(base.own(site))
+}
+
+/// A site is forgotten. Who has asked hears it when no other window can bring it back any more.
+fn Keeper.forgot(mut k: Keeper, site: str, serial: u64, id: u64, ok: bool) {
+    if serial != 0 && !k.rounds.hold(site, serial, id, ok) { k.obeyed(serial, id, ok) }
+}
+
+/// Tell those who have waited for other windows, when it is time.
+fn Keeper.end_rounds(mut k: Keeper, now: u64) {
+    let asked = false
+    for i in 0..k.lines.len_linear() { for a in k.lines[i].asked.values() { if a.dest == .Document { asked = true } } }
+    for a in k.rounds.step(k.windows(0), k.looking.is_empty(), asked, now) { k.obeyed(a.0, a.1, a.2) }
+}
+
+/// The windows that are there, but for one.
+fn Keeper.windows(k: Keeper, but: u64) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for i in 0..k.lines.len_linear() {
+        let l: view Line = k.lines[i]
+        if l.serial != 0 && l.serial != but && l.role == .Window && !l.over { all.push(l.serial) }
+    }
+    all
 }
 
 fn Keeper.obeyed(mut k: Keeper, serial: u64, id: u64, ok: bool) {
@@ -294,8 +319,8 @@ fn Keeper.obeyed(mut k: Keeper, serial: u64, id: u64, ok: bool) {
 /// again, which only their window can end.
 fn Keeper.pass_on(mut k: Keeper, serial: u64, site: str) {
     let word = std.json.encode(link.Signed { site: base.own(site) })
-    for i in 0..k.lines.len_linear() {
-        if k.lines[i].serial == 0 || k.lines[i].serial == serial || k.lines[i].role != .Window { continue }
+    for to in k.windows(serial) {
+        let i = k.find(to) ?? continue
         k.lines[i].outbox.put(.Signed, 0, std.bytes.of_str(word), [])
         k.weigh(i)
     }
@@ -341,9 +366,12 @@ fn Keeper.deliver(mut k: Keeper, mut io: net.Io, events: std.sync.Channel<net.Ev
         let ticket = ""
         if e is .Head { head, .. } && k.lines[i].asked.get_cloned(id) is .Some(asked) {
             ticket = k.lines[i].trust.delivered(k.key, asked.dest, head.url)
+            // A page that is sent on asks again itself.
+            if asked.dest == .Document && head.status / 100 != 3 { k.rounds.arrived() }
         }
         if e is .Done { .. } | .Failed { .. } && k.lines[i].asked.remove(id) is .Some(asked) {
             k.lines[i].owes -= asked.weight
+            if asked.dest == .Document && e is .Failed { .. } { k.rounds.arrived() }
         }
         k.answer(i, e, id, ticket)
     }
@@ -471,7 +499,7 @@ fn Keeper.next(k: Keeper) -> u64 {
         if k.lines[i].serial != 0 && k.lines[i].role == .Unknown { at = std.num.min(at, k.lines[i].born_ns + HELLO_NS) }
     }
     if k.count() == 0 { at = std.num.min(at, k.alone_ns + k.patience_ns) }
-    at
+    std.num.min(at, k.rounds.next())
 }
 
 fn Keeper.tick(mut k: Keeper, mut io: net.Io, ear: std.os.Fd, syncs: std.sync.Channel<str>)
@@ -505,11 +533,21 @@ fn Keeper.serve(mut k: Keeper, mut io: net.Io, events: std.sync.Channel<net.Even
         io.settle()
         k.deliver(mut io, events)
         k.obey(mut io, events, sites, gone)
+        if !k.rounds.open.is_empty() {
+            // First what the forgetting has ended, or that would count as a page that came after it.
+            k.deliver(mut io, events)
+            k.end_rounds(io.now)
+        }
         let more = k.send(mut io)
         k.filled = false
         k.hold(mut io)
         trim_copies(mut io)
-        for i in 0..k.lines.len_linear() { if k.lines[i].over { k.part(mut io, i) } }
+        for i in 0..k.lines.len_linear() {
+            if !k.lines[i].over { continue }
+            k.part(mut io, i)
+            // Somebody may have waited for that one only.
+            if !k.rounds.open.is_empty() { more = true }
+        }
         io.now = std.sys.Clock.now()
         let at = std.num.min(io.next, k.next())
         if !k.held.is_empty() { at = std.num.min(at, io.now + HELD_NS) }

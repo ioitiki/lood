@@ -176,7 +176,7 @@ pub struct Hello {
 @derive(std.Json)
 pub struct Order { pub op: str = "", pub site: str = "", pub again: bool = false }
 
-/// It is done, and on disk.
+/// It is done, and on disk, and no window has pages left from before, unless one hangs.
 @derive(std.Json)
 pub struct Obeyed { pub ok: bool = false }
 
