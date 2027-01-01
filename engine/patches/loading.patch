@@ -466,6 +466,44 @@
      io.soon(io.jobs[ji].idle_ns)
  }
  
+@@ -203,18 +209,18 @@
+     if req.top.is_empty() { req.referrer.clone() } else { req.top.clone() }
+ }
+ 
+-/// Compare the top site to the effective document client, not the
+-/// subresource domain. A frame navigation creates a new client.
++/// Whether the target is inside another site. As in Chrome it is the target that is compared with the page on show, the
++/// frames on the way and who asks: what a frame has set also goes along when the page around it asks for something
++/// there. A frame that loads is its own client.
+ priv fn cookie_ancestor(req: Request, u: std.url.Url) -> bool {
+     if req.dest == .Document { return false }
+-    if req.dest == .Frame {
+-        let t = std.url.parse(if req.top.is_empty() { req.referrer.clone() } else { req.top.clone() }) ?? return true
+-        return site_rel(t,u) == .Cross || strangers(u, req.above)
+-    }
+-    if req.top.is_empty() { return false }
+-    let top = std.url.parse(req.top) ?? return true
++    let top = cookie_top(req, u)
++    if top.is_empty() { return req.dest == .Frame }
++    let page = std.url.parse(top) ?? return true
++    if site_rel(page,u) == .Cross || strangers(u, req.above) { return true }
++    if req.dest == .Frame { return false }
+     let client = std.url.parse(req.referrer) ?? return true
+-    site_rel(top,client) == .Cross || strangers(client, req.above)
++    site_rel(client,u) == .Cross
+ }
+ 
+ pub fn Io.job_headers(mut io: Io, ji: u64, h2: bool) -> Vec<net.Header> {
+@@ -234,7 +240,8 @@
+     if io.sends_cookies(ji) {
+         let rel = io.cookie_rel(ji)
+         let nav = io.jobs[ji].req.dest == .Document && (io.jobs[ji].method == "GET" || io.jobs[ji].method == "HEAD")
+-        cookie = io.jar.header(io.jobs[ji].url, rel, nav, io.unix, false, cookie_top(io.jobs[ji].req,io.jobs[ji].url),cookie_ancestor(io.jobs[ji].req,io.jobs[ji].url))
++        let post = io.jobs[ji].req.dest == .Document && io.jobs[ji].method == "POST"
++        cookie = io.jar.header(io.jobs[ji].url, rel, nav, io.unix, false, cookie_top(io.jobs[ji].req,io.jobs[ji].url),cookie_ancestor(io.jobs[ji].req,io.jobs[ji].url),post)
+     }
+     if io.jobs[ji].req.cookies is .Some(own) { cookie = own.clone() }
+     request_headers(HeaderInput {
 --- a/netio/files.blood
 +++ b/netio/files.blood
 @@ -96,9 +96,23 @@
@@ -527,3 +565,681 @@
              let .Some(s) = (try std.sys.Fs.stat(path)).ok() else { watch.valid = false; continue }
              if s.kind is .Dir { dirs.push(move path); continue }
              if supported && s.kind is .File {
+--- a/netio/h1.blood
++++ b/netio/h1.blood
+@@ -39,6 +39,22 @@
+     s
+ }
+ 
++/// A cookie that isn't UTF-8 keeps its bytes above 127 as U+F780 to U+F7FF, like the encoding x-user-defined, so that
++/// `raw_bytes` can send them back as they came.
++priv fn raw_chars(b: [u8]) -> str {
++    let s = ""
++    for c in b { s.push_scalar(if c < 128 { c.to_u32() } else { 0xf700 + c.to_u32() }) }
++    s
++}
++
++pub fn raw_bytes(s: str) -> std.bytes.Bytes {
++    let out = std.bytes.Bytes.new()
++    for c in s.chars() {
++        if c >= 0xf780 && c <= 0xf7ff { out.push_byte((c - 0xf700).to_u8()) } else { let _ = out.push_scalar(c) }
++    }
++    out
++}
++
+ /// The value of header `name`, without the space around it. A redirect's target keeps bytes that aren't UTF-8 as
+ /// they are, which in a URL is percent-encoded.
+ pub fn header_value(name: str, b: [u8]) -> str {
+@@ -47,7 +63,9 @@
+     while from < to && b[from] is ' ' | '\t' { from += 1 }
+     while to > from && b[to - 1] is ' ' | '\t' { to -= 1 }
+     let v = b[from..to]
+-    if name != "location" || std.bytes.is_valid_utf8(v) { return header_text(v) }
++    if std.bytes.is_valid_utf8(v) { return header_text(v) }
++    if name == "set-cookie" { return raw_chars(v) }
++    if name != "location" { return header_text(v) }
+     let hex: [u8; 16] = b"0123456789ABCDEF"
+     let out = std.bytes.Bytes.new()
+     for c in v {
+--- a/netio/headers.blood
++++ b/netio/headers.blood
+@@ -219,7 +219,7 @@
+             if c > 255 { let _ = out.push_scalar(c) }
+             else { out.push_byte(c.to_u8()) }
+         }
+-    } else { out.push_str(h.value) }
++    } else if h.name == "cookie" { out.push_bytes(raw_bytes(h.value)) } else { out.push_str(h.value) }
+     out.push_str("\r\n")
+ }
+ 
+--- a/netio/io.blood
++++ b/netio/io.blood
+@@ -514,7 +514,7 @@
+             let hit = !watch.is_empty() && unchanged(watch) && unchanged(files)
+             io.emit(.Fonts { id, files: move files, watch: move watch, hit })
+         }
+-        .WsOpen { inspect, id, url, protocols, origin } => io.ws_open(inspect, id, url, protocols, origin)
++        .WsOpen { inspect, id, url, protocols, origin, top, above } => io.ws_open(inspect, id, url, protocols, origin, top, above)
+         .WsSend { id, text, bytes } => io.ws_send(id, text, bytes)
+         .WsClose { id, code, reason } => io.ws_close(id, code, reason)
+         .ProxyLogin { user, password } => {
+--- a/netio/jar.blood
++++ b/netio/jar.blood
+@@ -1,13 +1,24 @@
+ namespace net
+ 
+ priv const COOKIE_CHANGE_BATCH: u64 = 128
++/// What there is room for of one site and of all, and how much of it is left when it was not enough. As in Chrome a
++/// site is a registrable domain, and what it sets inside another site has room of its own.
++priv const SITE_COOKIES: u64 = 180
++priv const SITE_KEPT: u64 = 150
++priv const ALL_COOKIES: u64 = 3000
++priv const ALL_KEPT: u64 = 2700
++/// In seconds: what was used within a month is in use. What was set within two minutes may be part of a sign-in that
++/// comes back with a form. To the minute is exact enough for the last use.
++priv const MONTH: i64 = 2_592_000
++priv const YOUNG: i64 = 120
++priv const USE_STEP: i64 = 60
+ 
+ @derive(Copy, Eq)
+ pub enum CookieFrom { Http, Script }
+ 
+ /// Creation order is stable across replacement. The bounded vector also gives us ordered
+ /// export without maintaining a second index.
+-pub struct Jar { priv list: Vec<Cookie>, priv watching: bool = false, priv changes: Vec<Cookie> = [] }
++pub struct Jar { priv list: Vec<Cookie>, priv watching: bool = false, priv evictions: bool = false, priv changes: Vec<Cookie> = [] }
+ pub fn Jar.new() -> Jar { Jar { list: [] } }
+ /// Loading a context snapshot replaces the visible list. Pending local
+ /// mutations still have to reach the front, even if the snapshot arrived first.
+@@ -62,21 +73,77 @@
+     // expiry and capacity limits, since this page may have an older jar.
+     if local && jar.watching { note_cookie_change(mut jar.changes,c.clone(),now) }
+     jar.list.retain({ x => !stale(x, now) })
+-    let count: u64 = 0
+-    let first = jar.list.len()
+     for i in 0..jar.list.len() {
+-        if jar.list[i].domain != c.domain || jar.list[i].partition != c.partition || jar.list[i].cross_site_ancestor != c.cross_site_ancestor { continue }
+         if same_cookie(jar.list[i],c) {
+             if stale(c, now) { let _ = try jar.list.remove(i) } else { jar.list[i] = move c }
+             return
+         }
+-        count += 1
+-        if first > i { first = i }
+     }
+     if stale(c, now) { return }
+-    if count >= 180 { let _ = try jar.list.remove(first) }
+-    if jar.list.len() >= 3000 { let _ = try jar.list.remove(0) }
+     jar.list.push(move c)
++    jar.make_room(now)
++}
++
++/// After a new cookie, which is the last one. What has expired is gone already.
++priv fn Jar.make_room(mut jar: Jar, now: i64) {
++    if jar.list.len() <= SITE_COOKIES { return }
++    let last = jar.list.len() - 1
++    let site = site_of(jar.list[last].domain)
++    let own: Vec<u64> = []
++    for i in 0..jar.list.len() {
++        if jar.list[i].partition == jar.list[last].partition && jar.list[i].cross_site_ancestor == jar.list[last].cross_site_ancestor &&
++            matches_domain(jar.list[i].domain, site) { own.push(i) }
++    }
++    // Names below a public suffix can look like hosts of who owns the suffix. Only here it is worth a closer look.
++    if own.len() > SITE_COOKIES { own.retain({ i => in_site(jar.list[i].domain, site) }) }
++    if own.len() > SITE_COOKIES { jar.evict(own, own.len() - SITE_KEPT, now, true) }
++    if jar.list.len() > ALL_COOKIES {
++        let all: Vec<u64> = []
++        for i in 0..jar.list.len() { all.push(i) }
++        jar.evict(all, jar.list.len() - ALL_KEPT, now, false)
++    }
++}
++
++/// Takes `n` of the cookies at `from` out, the longest unused ones first. With `ranked`, those not used for a month go
++/// before the others, and among either those not `Secure` before the `Secure` ones, as in Chrome. But what scripts can
++/// see goes before all `HttpOnly` ones: a script may set as many as it likes and doesn't sign anybody out.
++priv fn Jar.evict(mut jar: Jar, from: [u64], n: u64, now: i64, ranked: bool) {
++    let order: Vec<(u64, i64, u64)> = []
++    for i in from {
++        let c = jar.list[i]
++        let used = std.num.max(c.used, c.created)
++        let rank: u64 = if used > now - MONTH { 4 } else { 0 }
++        if c.http_only { rank += 2 }
++        if c.secure { rank += 1 }
++        order.push((if ranked { rank } else { 0 }, used, i))
++    }
++    order.sort_by({ a, b => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } })
++    order.truncate(n)
++    let gone = order.map { x => x.2 }
++    jar.take_out(gone, jar.evictions)
++}
++
++/// Removes the cookies at these places, and if asked tells it to who watches.
++priv fn Jar.take_out(mut jar: Jar, gone: [u64], tell: bool) {
++    for i in gone {
++        jar.list[i].expires = .Some(0)
++        if tell && jar.watching { jar.changes.push(jar.list[i].clone()) }
++    }
++    jar.list.retain({ x => x.expires != .Some(0) })
++}
++
++/// Whether `host` belongs to the site with the registrable domain `site`.
++pub fn in_site(host: str, site: str) -> bool { host == site || matches_domain(host, site) && site_of(host) == site }
++
++/// Removes what a site has set, with what others have set inside of it. `site` is a registrable domain, or "" for all.
++/// Who watches hears of every one.
++pub fn Jar.forget(mut jar: Jar, site: str) {
++    let gone: Vec<u64> = []
++    for i in 0..jar.list.len() {
++        let top = jar.list[i].partition
++        if site == "" || top == "https://$site" || top == "http://$site" || in_site(jar.list[i].domain, site) { gone.push(i) }
++    }
++    jar.take_out(gone, true)
+ }
+ 
+ /// Replacement and deletion share the full cookie scope, including partition and ancestor bit.
+@@ -101,7 +168,9 @@
+     if jar.changes.len() < COOKIE_CHANGE_BATCH { return [] }
+     jar.take_changes()
+ }
+-pub fn Jar.watch_changes(mut jar: Jar) { jar.watching = true }
++/// With `evictions` also what had to go for want of room is told, as a removal: who keeps the cookies somewhere must
++/// not bring it back. Another jar that gets the changes finds out by itself.
++pub fn Jar.watch_changes(mut jar: Jar, evictions: bool = false) { jar.watching = true; jar.evictions = evictions }
+ pub fn Jar.take_changes(mut jar: Jar) -> Vec<Cookie> { std.mem.take(mut jar.changes) }
+ 
+ /// Apply a page's mutations to the context jar in its existing creation
+@@ -182,7 +251,7 @@
+     if parts.is_empty() { return }
+     // Without "=" it is a value without a name.
+     let (name, value) = if (try parts[0].find("=")) is .Ok(eq) { (net.own(parts[0][0..eq]).trim(), net.own(parts[0][eq + 1..]).trim()) } else { ("", parts[0].trim()) }
+-    let c = Cookie { name: move name, value: move value, domain: u.host.clone(), host_only: true }
++    let c = Cookie { name: move name, value: move value, domain: u.host.clone(), host_only: true, created: now, used: now }
+     if std.bytes.rfind_byte(u.path, '/') is .Some(last) && last > 0 { c.path = net.own(u.path[0..last]) }
+     c.source_scheme = if u.scheme is "https" | "wss" { "Secure" } else { "NonSecure" }
+     let root = false
+@@ -225,13 +294,17 @@
+     if c.secure && !secure { return }
+     for old in jar.list {
+         if old.partition != c.partition || old.cross_site_ancestor != c.cross_site_ancestor || old.name != c.name || stale(old, now) { continue }
++        // As in Chrome: with the same value it is the same cookie, whatever else is said of it, and another value is new.
++        if old.value == c.value && same_cookie(old, c) { c.created = old.created }
+         if src == .Script && old.http_only && c.domain == old.domain && c.path == old.path { return }
+         if !secure && old.secure && (matches_domain(c.domain, old.domain) || matches_domain(old.domain, c.domain)) && matches_path(c.path, old.path) { return }
+     }
+     jar.put(move c, now, true)
+ }
+ 
+-pub fn Jar.header(jar: Jar, u: std.url.Url, rel: SiteRel, nav: bool, now: i64, script: bool = false, top: str = "", ancestor: bool = false) -> str {
++/// `post` is for a page that a form of another site asks for. Who signs in somewhere often comes back with one, so as in
++/// Chrome it takes along what was set just before and says nothing of `SameSite`.
++pub fn Jar.header(mut jar: Jar, u: std.url.Url, rel: SiteRel, nav: bool, now: i64, script: bool = false, top: str = "", ancestor: bool = false, post: bool = false) -> str {
+     let site: Option<str> = .None
+     let keys: Vec<u64> = []
+     for i in 0..jar.list.len() {
+@@ -241,7 +314,8 @@
+             if c.cross_site_ancestor != ancestor || !(site is .Some(key) && c.partition == key) { continue }
+         }
+         if stale(c, now) || (script && c.http_only) || (c.secure && !is_trustworthy(u)) { continue }
+-        if rel == .Cross && c.same_site != "None" && (!nav || c.same_site == "Strict") { continue }
++        let young = post && c.same_site == "" && c.created > 0 && now - c.created <= YOUNG
++        if rel == .Cross && c.same_site != "None" && !young && (!nav || c.same_site == "Strict") { continue }
+         if u.host != c.domain && (c.host_only || !matches_domain(u.host, c.domain)) { continue }
+         if matches_path(u.path, c.path) { keys.push(i) }
+     }
+@@ -252,6 +326,7 @@
+     })
+     let out = ""
+     for i in keys {
++        if now - jar.list[i].used >= USE_STEP { jar.list[i].used = now }
+         if !out.is_empty() { out.push("; ") }
+         if !jar.list[i].name.is_empty() {
+             out.push(jar.list[i].name)
+@@ -286,5 +361,8 @@
+     // In a frame below another site only `SameSite=None` cookies are there, for scripts too.
+     let rel: SiteRel = if ancestor { .Cross } else { .Same }
+     if !set.is_empty() { io.set_cookie(u, set, .Script, rel, false, io.unix,top,ancestor) }
+-    io.jar.header(u, rel, false, io.unix, true,top,ancestor)
++    let text = io.jar.header(u, rel, false, io.unix, true,top,ancestor)
++    // One character for each byte that is not UTF-8, as in other headers.
++    let raw = raw_bytes(text)
++    if raw.len() == text.len() { text } else { header_text(raw) }
+ }
+--- a/netio/lood_jar_tests.blood
++++ b/netio/lood_jar_tests.blood
+@@ -0,0 +1,216 @@
++/// The cookie rules where the jar used to differ from Chrome.
++namespace net
++
++priv const DAY: i64 = 86_400
++
++priv fn names(jar: Jar, now: i64) -> Vec<str> { jar.all(now).map { c => c.name.clone() } }
++
++test "a cookie knows when it was made and last sent" {
++    let jar = Jar.new()
++    jar.watch_changes()
++    let u = std.url.parse("https://site.test/")?
++    jar.set_line(u, "key=one", .Http, .Same, true, 1000)
++    assert jar.all(1000)[0].created == 1000 && jar.all(1000)[0].used == 1000
++    let _ = jar.take_changes()
++    // To the minute is enough, and nobody has to write it down.
++    assert jar.header(u, .Same, false, 1059) == "key=one"
++    assert jar.all(1059)[0].used == 1000
++    assert jar.header(u, .Same, false, 1060, true) == "key=one"
++    assert jar.all(1060)[0].used == 1060
++    assert jar.take_changes().is_empty()
++    // Only what was really sent counts.
++    let other = std.url.parse("https://other.test/")?
++    assert jar.header(other, .Same, false, 2000) == "" && jar.all(2000)[0].used == 1060
++}
++
++test "a cookie set again keeps its age only with the same value" {
++    let jar = Jar.new()
++    jar.watch_changes()
++    let u = std.url.parse("https://site.test/")?
++    jar.set_line(u, "key=one", .Http, .Same, true, 1000)
++    jar.set_line(u, "key=one; Max-Age=500", .Http, .Same, true, 2000)
++    let same = jar.take_changes()
++    assert same.len() == 1 && same[0].created == 1000 && same[0].used == 2000 && same[0].expires == .Some(2500)
++    assert jar.all(2000)[0] == same[0]
++    jar.set_line(u, "key=two", .Http, .Same, true, 2100)
++    assert jar.all(2100)[0].created == 2100
++    // The one before has ended, so this is another.
++    jar.set_line(u, "key=two; Max-Age=10", .Http, .Same, true, 2200)
++    jar.set_line(u, "key=two", .Http, .Same, true, 2300)
++    assert jar.all(2300)[0].created == 2300
++    // What is not known stays so, and what comes from elsewhere keeps its times.
++    jar.put(Cookie { name: "old", value: "1", domain: "site.test" }, 2300)
++    jar.set_line(u, "old=1; Domain=site.test; Path=/", .Http, .Same, true, 2400)
++    assert jar.all(2400)[1].name == "old" && jar.all(2400)[1].created == 0
++    jar.put(Cookie { name: "old", value: "1", domain: "site.test", created: 7, used: 9 }, 2500)
++    assert jar.all(2500)[1].created == 7 && jar.all(2500)[1].used == 9
++}
++
++test "cookies written down before they had times can still be read" {
++    let c = std.json.decode<Cookie>("{\"name\":\"a\",\"value\":\"1\",\"domain\":\"site.test\"}")?
++    assert c.created == 0 && c.used == 0
++    let timed = Cookie { created: 5, used: 6, ..c.clone() }
++    assert std.json.decode<Cookie>(std.json.encode(timed))? == timed
++}
++
++test "a form sent from another site takes young cookies that say nothing of SameSite along" {
++    let jar = Jar.new()
++    let u = std.url.parse("https://site.test/")?
++    for line in ["plain=1", "lax=1; SameSite=Lax", "strict=1; SameSite=Strict", "none=1; SameSite=None; Secure"] { jar.set_line(u, line, .Http, .Same, true, 1000) }
++    assert jar.header(u, .Cross, false, 1120, false, "", false, true) == "plain=1; none=1"
++    assert jar.header(u, .Cross, false, 1121, false, "", false, true) == "none=1"
++    assert jar.header(u, .Cross, false, 1001) == "none=1"
++    assert jar.header(u, .Cross, true, 1121) == "plain=1; lax=1; none=1"
++    // Made at a time nobody knows is not made just now.
++    jar.clear()
++    jar.put(Cookie { name: "plain", value: "1", domain: "site.test" }, 60)
++    assert jar.header(u, .Cross, false, 60, false, "", false, true) == ""
++}
++
++/// A jar with `n` cookies `k0`, `k1`... for `u`, each made a second after the one before, with `more` behind each.
++priv fn crowd(u: std.url.Url, n: u64, from: i64, more: str) -> Jar {
++    let jar = Jar.new()
++    for i in 0..n { jar.set_line(u, "k$i=1$more", .Http, .Same, true, from + i.to_i64()) }
++    jar
++}
++
++test "one cookie too many for a site takes the longest unused ones with it" {
++    let u = std.url.parse("https://site.test/")?
++    let jar = crowd(u, 180, 1000, "")
++    assert jar.all(2000).len() == 180
++    jar.set_line(u, "last=1", .Http, .Same, true, 2000)
++    let left = names(jar, 2000)
++    assert left.len() == 150 && left[0] == "k31" && left[149] == "last"
++    // One that was sent since is in use.
++    let busy = crowd(u, 180, 1000, "; Path=/shop")
++    busy.set_line(u, "k0=1; Path=/", .Http, .Same, true, 1000)
++    busy.clear()
++    for i in 0..180 { busy.set_line(u, "k$i=1; Path=/${if i < 5 { "shop" } else { "" }}", .Http, .Same, true, 1000) }
++    let _ = busy.header(std.url.parse("https://site.test/shop")?, .Same, false, 5000)
++    let _ = busy.header(u, .Same, false, 9000)
++    for i in 5..180 { assert busy.all(9000)[i].used == 9000 }
++    busy.set_line(u, "last=1", .Http, .Same, true, 9001)
++    let after = names(busy, 9001)
++    assert after.len() == 150 && !after.contains("k0") && !after.contains("k4") && after.contains("k179") && after.contains("last")
++}
++
++test "hosts of a site share its room for cookies, and another site has its own" {
++    let jar = Jar.new()
++    for i in 0..180 {
++        let u = std.url.parse("https://h$i.example.co.uk/")?
++        jar.set_line(u, if i % 2 == 0 { "a=1" } else { "a=1; Domain=example.co.uk; Path=/$i" }, .Http, .Same, true, 1000 + i.to_i64())
++    }
++    // Neighbours under the same public suffix, and under a name that only ends alike.
++    jar.set_line(std.url.parse("https://other.co.uk/")?, "b=1", .Http, .Same, true, 10)
++    jar.set_line(std.url.parse("https://badexample.co.uk/")?, "b=1", .Http, .Same, true, 10)
++    assert jar.all(2000).len() == 182
++    jar.set_line(std.url.parse("https://example.co.uk/")?, "a=1", .Http, .Same, true, 2000)
++    let left = jar.all(2000)
++    assert left.len() == 152 && left[150].domain == "badexample.co.uk" && left[149].domain == "other.co.uk"
++}
++
++test "a partitioned cookie takes no room from those of the site itself" {
++    let u = std.url.parse("https://site.test/")?
++    let jar = crowd(u, 180, 1000, "")
++    for i in 0..3 { jar.set_line(u, "p$i=1; Secure; SameSite=None; Partitioned", .Http, .Cross, false, 2000, "https://top.test/", true) }
++    assert jar.all(2000).len() == 183
++}
++
++test "what is old, readable by scripts or not secure goes first" {
++    let u = std.url.parse("https://site.test/")?
++    let now = 100 * DAY
++    let jar = Jar.new()
++    for i in 0..20 { jar.set_line(u, "stale$i=1; Secure; HttpOnly", .Http, .Same, true, now - 40 * DAY) }
++    for i in 0..60 { jar.set_line(u, "plain$i=1", .Http, .Same, true, now - 1000) }
++    for i in 0..60 { jar.set_line(u, "secure$i=1; Secure", .Http, .Same, true, now - 2000) }
++    for i in 0..40 { jar.set_line(u, "hidden$i=1; HttpOnly", .Http, .Same, true, now - 3000) }
++    assert jar.all(now).len() == 180
++    jar.set_line(u, "last=1", .Http, .Same, true, now)
++    let left = names(jar, now)
++    assert left.len() == 150 && left[0] == "plain11" && left.contains("secure0") && left.contains("hidden0") && left.contains("last")
++}
++
++test "a sign-in survives a script that sets cookies without end" {
++    let u = std.url.parse("https://site.test/")?
++    for more in ["", "; Secure", "; Secure; SameSite=None"] {
++        let jar = Jar.new()
++        jar.set_line(u, "sid=secret; Secure; HttpOnly; Path=/", .Http, .Same, true, 1000)
++        for i in 0..1000 { jar.set_line(u, "junk$i=1$more", .Script, .Same, false, 2000) }
++        assert jar.header(u, .Same, false, 2000).contains("sid=secret")
++        assert jar.all(2000).len() <= 180
++    }
++}
++
++priv fn put_used(mut jar: Jar, i: u64, at: i64, now: i64) {
++    jar.put(Cookie { name: "k", value: "1", domain: "s$i.test", created: at, used: at }, now)
++}
++
++test "too many cookies in all leave those of the last month alone as long as there are others" {
++    let now = 100 * DAY
++    let jar = Jar.new()
++    for i in 0..2000 { put_used(mut jar, i, now - 1000, now) }
++    for i in 2000..2400 { put_used(mut jar, i, now - 50 * DAY, now) }
++    for i in 2400..3000 { put_used(mut jar, i, now - 500, now) }
++    assert jar.all(now).len() == 3000
++    put_used(mut jar, 3000, now - 2000, now)
++    let left = jar.all(now)
++    assert left.len() == 2700 && left[1999].domain == "s1999.test" && left[2000].domain == "s2301.test" && left[2699].domain == "s3000.test"
++    for i in 3001..3302 { put_used(mut jar, i, now, now) }
++    // First the rest of the old ones, then the one that was used before all others, then the first made.
++    let fewer = jar.all(now)
++    assert fewer.len() == 2700 && fewer[0].domain == "s201.test" && fewer[1798].domain == "s1999.test" && fewer[1799].domain == "s2400.test"
++}
++
++test "who keeps the cookies can hear of those that had to go" {
++    let u = std.url.parse("https://site.test/")?
++    let jar = crowd(u, 180, 1000, "")
++    let quiet = crowd(u, 180, 1000, "")
++    jar.watch_changes(true)
++    quiet.watch_changes()
++    jar.set_line(u, "last=1", .Http, .Same, true, 2000)
++    quiet.set_line(u, "last=1", .Http, .Same, true, 2000)
++    let changes = jar.take_changes()
++    assert changes.len() == 32 && changes[0].name == "last" && changes[0].expires.is_none()
++    for c in changes[1..] { assert c.expires == .Some(0) }
++    assert quiet.take_changes().len() == 1
++    // Written down and read again they give the same.
++    let again = crowd(u, 180, 1000, "")
++    for c in changes { again.put(c.clone(), 2000) }
++    assert names(again, 2000) == names(jar, 2000)
++}
++
++test "a site can be forgotten, also where others show it" {
++    let jar = Jar.new()
++    jar.watch_changes()
++    let u = std.url.parse("https://www.site.test/")?
++    jar.set_line(u, "host=1", .Http, .Same, true, 10)
++    jar.set_line(u, "all=1; Domain=site.test", .Http, .Same, true, 10)
++    jar.set_line(u, "part=1; Secure; SameSite=None; Partitioned", .Http, .Cross, false, 10, "https://top.test/", true)
++    jar.set_line(std.url.parse("https://ads.test/")?, "under=1; Secure; SameSite=None; Partitioned", .Http, .Cross, false, 10, "https://shop.site.test/", true)
++    jar.set_line(std.url.parse("https://ads.test/")?, "ads=1", .Http, .Same, true, 10)
++    jar.set_line(std.url.parse("https://notsite.test/")?, "near=1", .Http, .Same, true, 10)
++    let _ = jar.take_changes()
++    jar.forget("site.test")
++    assert names(jar, 10) == ["ads", "near"]
++    let gone = jar.take_changes()
++    assert gone.len() == 4 && gone[0].name == "host" && gone[3].name == "under" && gone[3].expires == .Some(0)
++    // A public suffix is a site by itself and not all that is under it.
++    jar.forget("test")
++    assert names(jar, 10).len() == 2
++    jar.forget("")
++    assert jar.all(10).is_empty() && jar.take_changes().len() == 2
++}
++
++test "another jar that gets the changes ends up with the same cookies, also when some had to go" {
++    let u = std.url.parse("https://site.test/")?
++    let jar = crowd(u, 180, 1000, "")
++    let front = jar.all(2000)
++    jar.watch_changes()
++    jar.set_line(u, "k0=; Max-Age=0", .Script, .Same, true, 2000)
++    for line in ["k0=new", "k1=new", "extra=1", "extra=; Max-Age=0", "other=1"] { jar.set_line(u, line, .Script, .Same, true, 2000) }
++    let changes = jar.take_changes()
++    assert changes.len() == 6
++    let all = merge_cookie_changes(move front, changes, 2000)
++    assert all == jar.all(2000) && all.len() == 150
++    assert all.any { c => c.name == "k0" && c.created == 2000 } && !all.any { c => c.name == "k2" }
++}
+--- a/netio/lood_requests_tests.blood
++++ b/netio/lood_requests_tests.blood
+@@ -0,0 +1,115 @@
++/// What goes out with a request: which cookies, and from which addresses.
++namespace net
++
++/// An `Io` that nobody runs. What it has to say goes to `events`.
++priv fn quiet_io(config: Config, events: std.sync.Channel<Event>) -> Io
++    needs { std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
++    let sink = events.sink()
++    defer sink.release()
++    let boot: std.sync.Channel<Boot> = std.sync.Channel.unbounded()
++    defer std.sync.Channel.close_drain(move boot, { move b => b.release() })
++    io_open(config, sink, boot)?
++}
++
++/// The cookies that would go out with this request.
++priv fn cookies_for(mut io: Io, move req: Request) -> str fails { std.Malformed } {
++    let page: Option<std.url.Url> = if req.referrer.is_empty() { .None } else { (try std.url.parse(req.referrer)).ok() }
++    let url = std.url.parse(req.url)?
++    let job = Job { method: if req.method.is_empty() { "GET" } else { req.method.clone() }, req: move req, page: move page, url: move url, phase: .Waiting }
++    if job.page is .Some(p) { job.rel = site_rel(p, job.url) }
++    let j = io.job_place(move job)
++    let sent = io.job_headers(j.to_u64(), false)
++    io.job_free(j)
++    header_all(sent, "cookie")
++}
++
++test "only a form that leads to a page takes young cookies to another site" {
++    provide { std.sys.Host } {
++        let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
++        defer events.release()
++        let io = quiet_io(Config {}, events)?
++        defer io.close()
++        io.unix = 1000
++        io.jar.set_line(std.url.parse("https://a.test/")?, "plain=1", .Http, .Same, true, 1000)
++        io.jar.set_line(std.url.parse("https://a.test/")?, "lax=1; SameSite=Lax", .Http, .Same, true, 1000)
++        let form = Request { url: "https://a.test/back", method: "POST", dest: .Document, mode: .Navigate, referrer: "https://b.test/", credentials: .Include }
++        assert cookies_for(mut io, form.clone())? == "plain=1"
++        assert cookies_for(mut io, Request { dest: .Frame, top: "https://b.test/", ..form.clone() })? == ""
++        assert cookies_for(mut io, Request { dest: .Fetch, mode: .Cors, ..form.clone() })? == ""
++        assert cookies_for(mut io, Request { method: "GET", ..form.clone() })? == "plain=1; lax=1"
++        io.unix = 1121
++        assert cookies_for(mut io, move form)? == ""
++    }
++}
++
++test "a partitioned cookie of a frame goes wherever Chrome sends it" {
++    provide { std.sys.Host } {
++        let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
++        defer events.release()
++        let io = quiet_io(Config {}, events)?
++        defer io.close()
++        io.unix = 1000
++        // A frame of a.test in b.test sets one, and a.test by itself another.
++        io.jar.set_line(std.url.parse("https://a.test/")?, "framed=1; Secure; SameSite=None; Partitioned", .Http, .Cross, false, 1000, "https://b.test/", true)
++        let _ = io.document_cookie("https://a.test/", "alone=1; Secure; SameSite=None; Partitioned", "https://a.test/", [])
++        let ask = Request { url: "https://a.test/x", dest: .Fetch, mode: .Cors, credentials: .Include, referrer: "https://b.test/" }
++        // The page around it asks, and it doesn't matter whether it says that it is the top one.
++        assert cookies_for(mut io, ask.clone())? == "framed=1"
++        assert cookies_for(mut io, Request { top: "https://b.test/", ..ask.clone() })? == "framed=1"
++        assert cookies_for(mut io, Request { dest: .Frame, mode: .Navigate, top: "https://b.test/", ..ask.clone() })? == "framed=1"
++        // The frame itself asks, and another frame beside it.
++        assert cookies_for(mut io, Request { top: "https://b.test/", referrer: "https://a.test/", ..ask.clone() })? == "framed=1"
++        assert cookies_for(mut io, Request { top: "https://b.test/", referrer: "https://c.test/", ..ask.clone() })? == "framed=1"
++        // a.test by itself, and there again in a frame of another site.
++        assert cookies_for(mut io, Request { referrer: "https://a.test/", ..ask.clone() })? == "alone=1"
++        assert cookies_for(mut io, Request { dest: .Document, mode: .Navigate, ..ask.clone() })? == "alone=1"
++        assert cookies_for(mut io, Request { dest: .Frame, mode: .Navigate, top: "https://a.test/", referrer: "https://a.test/", ..ask.clone() })? == "alone=1"
++        assert cookies_for(mut io, Request { top: "https://a.test/", referrer: "https://b.test/", ..ask.clone() })? == ""
++        assert cookies_for(mut io, Request { top: "https://a.test/", referrer: "https://a.test/", above: ["https://b.test/"], ..ask.clone() })? == ""
++        assert cookies_for(mut io, Request { top: "https://c.test/", referrer: "https://a.test/", ..move ask })? == ""
++    }
++}
++
++test "a cookie's bytes go back as they came, UTF-8 or not" {
++    let (head, _) = read_head(b"HTTP/1.1 200 OK\r\nSet-Cookie: a=\xe9\x80x\xff; Path=/\r\nSet-Cookie: b=\xc3\xa9\r\nX-Name: \xe9\r\n\r\n", mut 0u64)? ?? { assert false; return }
++    let jar = Jar.new()
++    let u = std.url.parse("https://a.test/")?
++    for h in head.headers { if h.name == "set-cookie" { jar.set_line(u, h.value, .Http, .Same, true, 10) } }
++    assert header_get(head.headers, "x-name") is .Some(v) && v == "\u{e9}"
++    let cookie = Header { name: "cookie", value: jar.header(u, .Same, true, 10) }
++    let out = std.bytes.Bytes.new()
++    push_http_field(mut out, cookie, Request { url: "https://a.test/" })
++    assert out.view_of() == b"Cookie: a=\xe9\x80x\xff; b=\xc3\xa9\r\n"
++    assert h2_field(cookie).value == b"a=\xe9\x80x\xff; b=\xc3\xa9"
++}
++
++test "scripts read such a cookie as they did, one character for each byte" {
++    provide { std.sys.Host } {
++        let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
++        defer events.release()
++        let io = quiet_io(Config {}, events)?
++        defer io.close()
++        let u = std.url.parse("https://a.test/")?
++        io.set_cookie(u, header_value("set-cookie", b"a=\xe9"), .Http, .Same, true, io.unix)
++        assert io.document_cookie("https://a.test/", "", "https://a.test/", []) == "a=\u{e9}"
++    }
++}
++
++test "a WebSocket takes the cookies that other requests from there would take" {
++    let u = std.url.parse("wss://a.test/live")?
++    let jar = Jar.new()
++    let home = std.url.parse("https://a.test/")?
++    for line in ["plain=1", "strict=1; SameSite=Strict", "none=1; SameSite=None; Secure"] { jar.set_line(home, line, .Http, .Same, true, 10) }
++    jar.set_line(home, "part=1; Secure; SameSite=None; Partitioned", .Http, .Cross, false, 10, "https://b.test/", true)
++    let all: view str = "plain=1; strict=1; none=1"
++    for (origin, top, between, want) in [
++        ("https://a.test", "", "", "all"), ("https://a.test", "https://a.test/", "", "all"), ("https://www.a.test", "https://a.test/", "", "all")
++        ("https://b.test", "", "", "none=1; part=1"), ("https://b.test", "https://b.test/", "", "none=1; part=1")
++        ("https://a.test", "https://b.test/", "", "none=1; part=1"), ("https://a.test", "https://a.test/", "https://b.test/", "none=1")
++        ("http://a.test", "http://a.test/", "", "none=1"), ("null", "https://a.test/", "", "none=1"), ("", "", "", "none=1")
++    ] {
++        let above: Vec<str> = if between == "" { [] } else { [net.own(between)] }
++        let (rel, frame, inside) = ws_scope(u, origin, top, above)
++        assert jar.header(u, rel, false, 10, false, frame, inside) == (if want == "all" { net.own(all) } else { net.own(want) })
++    }
++}
+--- a/netio/wire.blood
++++ b/netio/wire.blood
+@@ -169,6 +169,10 @@
+     let _ = io.conn_flush(ci)
+ }
+ 
++priv fn h2_field(h: Header) -> http.H2Field {
++    if h.name == "cookie" { http.H2Field.new(h.name, raw_bytes(h.value)) } else { http.H2Field.new(h.name, h.value) }
++}
++
+ /// `false` when the server allows no more streams at once.
+ priv fn Io.h2_send(mut io: Io, ci: u32, j: u32) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+     let c = ci.to_u64()
+@@ -180,7 +184,7 @@
+         http.H2Field.new(":path", url_target(io.jobs[ji].url))
+     ]
+     let headers = io.job_headers(ji, true)
+-    for h in headers { fields.push(http.H2Field.new(h.name, h.value)) }
++    for h in headers { fields.push(h2_field(h)) }
+     let out = std.bytes.Bytes.new()
+     io.jobs[ji].sent = move headers
+     let uploading = io.jobs[ji].req.non_replayable && !io.jobs[ji].preflight
+--- a/netio/ws.blood
++++ b/netio/ws.blood
+@@ -11,6 +11,8 @@
+     url: std.url.Url
+     protocols: Vec<str>
+     origin: str
++    top: str
++    above: Vec<str>
+     nonce: [u8; 16]
+     client: http.WsClient
+ }
+@@ -20,7 +22,7 @@
+     .None
+ }
+ 
+-pub fn Io.ws_open(mut io: Io, inspect: bool, id: ReqId, url: str, protocols: Vec<str>, origin: str)
++pub fn Io.ws_open(mut io: Io, inspect: bool, id: ReqId, url: str, protocols: Vec<str>, origin: str, top: str = "", above: Vec<str> = [])
+     needs { std.sys.Fs, std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.sys.Random } {
+     let .Some(u) = (try std.url.parse(url)).ok() else { io.refuse(id, .BadUrl, "invalid WebSocket URL"); return }
+     let secure = u.scheme == "wss"
+@@ -45,7 +47,7 @@
+     let nonce: [u8; 16] = [0u8; 16]
+     io.rng.take(mut nonce)
+     let host = u.host.clone()
+-    let state = WsState { inspect, id, url: move u, protocols: protocols.clone(), origin: net.own(origin), nonce, client: http.WsClient.closed() }
++    let state = WsState { inspect, id, url: move u, protocols: protocols.clone(), origin: net.own(origin), top: net.own(top), above: above.clone(), nonce, client: http.WsClient.closed() }
+     let slot = io.sockets.len()
+     for i in 0..slot { if !io.sockets[i].live { slot = i; break } }
+     if slot == io.sockets.len() { io.sockets.push(move state) } else { io.sockets[slot] = move state }
+@@ -66,6 +68,19 @@
+     }
+ }
+ 
++/// How the target relates to who asks, for cookies: `SameSite`, and where partitioned ones belong. As with other requests
++/// the page on show and the frames on the way count too. Who doesn't name them is taken for the page on show.
++priv fn ws_scope(u: std.url.Url, origin: str, top: str, above: [str]) -> (SiteRel, str, bool) {
++    let target = u.clone()
++    target.scheme = if u.scheme == "wss" { "https" } else { "http" }
++    let page = net.own(if top.is_empty() { origin } else { top })
++    let rel: SiteRel = if strangers(target, above) { .Cross } else { .Same }
++    for from in [net.own(origin), page.clone()] {
++        rel = if (try std.url.parse(from)) is .Ok(p) { std.num.max(rel, site_rel(p, target)) } else { .Cross }
++    }
++    (rel, move page, rel == .Cross)
++}
++
+ pub fn Io.ws_connected(mut io: Io, ci: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+     let c = ci.to_u64()
+     let i = io.conns[c].ws.to_u64()
+@@ -73,9 +88,8 @@
+     let origin = io.sockets[i].origin.clone()
+     let headers: Vec<(str, str)> = []
+     if !origin.is_empty() { headers.push(("Origin", origin.clone())) }
+-    let page = (try std.url.parse(origin)).ok()
+-    let rel: SiteRel = if page is .Some(p) && site_of(p.host) == site_of(u.host) && ((p.scheme == "https") == (u.scheme == "wss")) { .SameSite } else { .Cross }
+-    let cookie = io.jar.header(u, rel, false, io.unix)
++    let (rel, top, inside) = ws_scope(u, origin, io.sockets[i].top, io.sockets[i].above)
++    let cookie = io.jar.header(u, rel, false, io.unix, false, top, inside)
+     if !cookie.is_empty() { headers.push(("Cookie", move cookie)) }
+     headers.push(("User-Agent", if io.config.user_agent.is_empty() { DEFAULT_USER_AGENT } else { io.config.user_agent.clone() }))
+     ws_extra(mut headers, io.config.headers)
+@@ -96,7 +110,8 @@
+     }
+     io.conns[c].deadline_ns = io.now + std.num.min(io.config.timeout_ms, 1u64 << 40) * 1000000
+     io.soon(io.conns[c].deadline_ns)
+-    io.conn_put(c, scratch)
++    // All of it came from text, so only a cookie can have such bytes.
++    io.conn_put(c, raw_bytes(scratch.to_str() ?? ""))
+     let _ = io.conn_flush(ci)
+ }
+ 
+@@ -141,7 +156,8 @@
+             io.sockets[i].client = move cl
+         }
+         if h.status == 101 {
+-            for field in h.headers { if field.name == "set-cookie" { io.set_cookie(u, field.value, .Http, .Same, false, io.unix) } }
++            let (rel, top, inside) = ws_scope(u, io.sockets[i].origin, io.sockets[i].top, io.sockets[i].above)
++            for field in h.headers { if field.name == "set-cookie" { io.set_cookie(u, field.value, .Http, rel, false, io.unix, top, inside) } }
+         }
+     }
+     let events: Vec<http.WsEvent> = []

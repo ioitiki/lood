@@ -392,3 +392,38 @@
 +    assert p.evaluate("sheet.insertRule('p { margin-left: 4px }', 3); widths()")? == "\"22px 4px, 22px 4px\""
 +    assert p.evaluate("getComputedStyle(out).marginLeft")? == "\"0px\""
 +}
+--- a/engine/web/ws_socket.blood
++++ b/engine/web/ws_socket.blood
+@@ -62,7 +62,9 @@
+         return v
+     }
+     let origin = fetch_origin(rt.host.doc.url)
+-    rt.host.io.send_socket(.WsOpen { inspect:rt.host.io.tap.bodies,id,url:move url,protocols:move names,origin:move origin })
++    let doc = rt.host.at
++    let top = request_client(rt.host, frame_top(rt.host, doc))
++    rt.host.io.send_socket(.WsOpen { inspect:rt.host.io.tap.bodies,id,url:move url,protocols:move names,origin:move origin,top:move top,above:frames_between(rt.host, doc) })
+     v
+ }
+ pub fn WebSocket_url(rt: js.Runtime, this: Handle) -> str { rt.host.slots.web_socket.at[this.ix].url.clone() }
+--- a/net/protocol.blood
++++ b/net/protocol.blood
+@@ -228,7 +228,7 @@
+     /// that can't be written is no error, and the file is replaced whole or not at all.
+     LoadCache { id: ReqId, name: str }
+     SaveCache { name: str, bytes: Vec<u8> }
+-    WsOpen { inspect: bool, id: ReqId, url: str, protocols: Vec<str>, origin: str }
++    WsOpen { inspect: bool, id: ReqId, url: str, protocols: Vec<str>, origin: str, top: str = "", above: Vec<str> = [] }
+     WsSend { id: ReqId, text: bool, bytes: Vec<u8> }
+     WsClose { id: ReqId, code: u16, reason: str }
+     /// Only changes the configured proxy. Never attach these to a request.
+@@ -303,6 +303,10 @@
+     pub http_only: bool = false
+     /// "Strict", "Lax", "None" or "" when the server didn't say.
+     pub same_site: str = ""
++    /// Unix seconds, 0 when not known. A cookie set again with the same value keeps the first.
++    pub created: i64 = 0
++    /// When it was last sent or read, to the minute.
++    pub used: i64 = 0
+ }
+ 
+ pub struct Proxy {
