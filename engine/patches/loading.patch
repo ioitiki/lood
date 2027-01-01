@@ -1746,8 +1746,8 @@
 +/// site is a registrable domain, and what it sets inside another site has room of its own.
 +priv const SITE_COOKIES: u64 = 180
 +priv const SITE_KEPT: u64 = 150
-+priv const ALL_COOKIES: u64 = 3000
-+priv const ALL_KEPT: u64 = 2700
++priv const ALL_COOKIES: u64 = 6000
++priv const ALL_KEPT: u64 = 5500
 +/// In seconds: what was used within a month is in use. What was set within two minutes may be part of a sign-in that
 +/// comes back with a form. To the minute is exact enough for the last use.
 +priv const MONTH: i64 = 2_592_000
@@ -2818,17 +2818,17 @@
 +test "too many cookies in all leave those of the last month alone as long as there are others" {
 +    let now = 100 * DAY
 +    let jar = Jar.new()
-+    for i in 0..2000 { put_used(mut jar, i, now - 1000, now) }
-+    for i in 2000..2400 { put_used(mut jar, i, now - 50 * DAY, now) }
-+    for i in 2400..3000 { put_used(mut jar, i, now - 500, now) }
-+    assert jar.all(now).len() == 3000
-+    put_used(mut jar, 3000, now - 2000, now)
++    for i in 0..4000 { put_used(mut jar, i, now - 1000, now) }
++    for i in 4000..4800 { put_used(mut jar, i, now - 50 * DAY, now) }
++    for i in 4800..6000 { put_used(mut jar, i, now - 500, now) }
++    assert jar.all(now).len() == 6000
++    put_used(mut jar, 6000, now - 2000, now)
 +    let left = jar.all(now)
-+    assert left.len() == 2700 && left[1999].domain == "s1999.test" && left[2000].domain == "s2301.test" && left[2699].domain == "s3000.test"
-+    for i in 3001..3302 { put_used(mut jar, i, now, now) }
++    assert left.len() == 5500 && left[3999].domain == "s3999.test" && left[4000].domain == "s4501.test" && left[5499].domain == "s6000.test"
++    for i in 6001..6502 { put_used(mut jar, i, now, now) }
 +    // First the rest of the old ones, then the one that was used before all others, then the first made.
 +    let fewer = jar.all(now)
-+    assert fewer.len() == 2700 && fewer[0].domain == "s201.test" && fewer[1798].domain == "s1999.test" && fewer[1799].domain == "s2400.test"
++    assert fewer.len() == 5500 && fewer[0].domain == "s201.test" && fewer[3798].domain == "s3999.test" && fewer[3799].domain == "s4800.test"
 +}
 +
 +/// Forty sites where one is signed in, last used at `at`. Each has something that scripts can see as well.
@@ -2848,19 +2848,19 @@
 +test "a page that fills the jar from many sites signs nobody out" {
 +    let now = 100 * DAY
 +    // Used an hour ago, and not for three weeks. From few sites it costs the others nothing at all.
-+    for (sites, more, at) in [(17u64, "", now - 3600), (17, "; HttpOnly", now - 21 * DAY), (60, "; HttpOnly", now - 21 * DAY)] {
++    for (sites, more, at) in [(34u64, "", now - 3600), (34, "; HttpOnly", now - 21 * DAY), (120, "; HttpOnly", now - 21 * DAY)] {
 +        let jar = signed_in_at(at)?
 +        for s in 0..sites {
 +            let u = std.url.parse("https://frame$s.test/")?
-+            for i in 0..(if sites < 20 { 180u64 } else { 60 }) { jar.set_line(u, "junk$i=1; Secure; SameSite=None$more", .Http, .Cross, false, now, "https://evil.test/", true) }
++            for i in 0..(if sites < 40 { 180u64 } else { 60 }) { jar.set_line(u, "junk$i=1; Secure; SameSite=None$more", .Http, .Cross, false, now, "https://evil.test/", true) }
 +        }
-+        assert count_of(jar, "sid", now) == 40 && jar.all(now).len() <= 3000 && jar.all(now).len() >= 2700
-+        assert count_of(jar, "look", now) == 40 || sites == 60
++        assert count_of(jar, "sid", now) == 40 && jar.all(now).len() <= 6000 && jar.all(now).len() >= 5500
++        assert count_of(jar, "look", now) == 40 || sites == 120
 +        assert !jar.take_changes().any({ c => c.name == "sid" && c.expires == .Some(0) })
 +    }
 +    // What is set inside of other sites counts with the rest of who sets it, in however many of them.
 +    let jar = signed_in_at(now - 3600)?
-+    for s in 0..9 {
++    for s in 0..18 {
 +        let u = std.url.parse("https://frame$s.test/")?
 +        for top in 0..3 { for i in 0..180 { jar.set_line(u, "junk$i=1; Secure; SameSite=None; HttpOnly; Partitioned", .Http, .Cross, false, now, "https://evil$top.test/", true) } }
 +    }
@@ -2874,7 +2874,7 @@
 +        let u = std.url.parse("https://site$s.test/")?
 +        for i in 0..20 { jar.set_line(u, "c$i=1", .Http, .Same, true, now - 400 + s.to_i64()) }
 +    }
-+    assert count_of(jar, "sid", now) == 40 && jar.all(now).len() <= 3000
++    assert count_of(jar, "sid", now) == 40 && jar.all(now).len() <= 6000
 +}
 +
 +test "a site that others show everywhere keeps what it set for itself" {
@@ -2882,7 +2882,7 @@
 +    let jar = signed_in_at(now - 7 * DAY)?
 +    let home = std.url.parse("https://www.home0.test/")?
 +    for i in 0..500 { jar.set_line(home, "seen=1; Secure; HttpOnly; SameSite=None; Partitioned", .Http, .Cross, false, now, "https://top$i.test/", true) }
-+    for s in 0..140 {
++    for s in 0..290 {
 +        let u = std.url.parse("https://site$s.test/")?
 +        for i in 0..20 { jar.set_line(u, "c$i=1", .Http, .Same, true, now) }
 +    }
