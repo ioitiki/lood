@@ -97,6 +97,12 @@ test "copies: what waits for a line doesn't grow with how often it is written" {
     assert said.starts_with("Ask:0:ame Wrote:1:a x=0 Wrote:") && said.contains("x=201 b201=1 b201=- ")
     c.hear(wire(.Kept, 201), mut p)
     assert c.wrote.is_empty() && c.away == 0 && c.here == 0
+    // Nor with how many messages it was written.
+    for i in 202..5202 { let _ = c.say(wire(.Wrote, i, A, [sets("x", "$i")]), false, mut p) }
+    assert c.wrote.len() <= WAITS
+    let _ = sent_all(mut p)
+    c.again(mut p)
+    assert sent_all(mut p).ends_with(":a x=520 ")
 }
 
 test "copies: no more than so much is on its way, unless something else has to follow" {

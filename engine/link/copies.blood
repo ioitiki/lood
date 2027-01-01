@@ -18,9 +18,10 @@ pub struct Copies {
     priv by: str
     priv origins: Vec<str> = []
     priv wrote: Vec<Wrote> = []
-    /// How much of that is on its way, and how much hasn't left.
+    /// How much of that is on its way, and how much hasn't left, and in how many messages.
     priv away: u64 = 0
     priv here: u64 = 0
+    priv waits: u64 = 0
     /// So much may wait here before it is put together.
     priv room: u64 = HERE
     /// There is no `lood-net` and never will be.
@@ -30,6 +31,8 @@ pub struct Copies {
 /// So much may be on its way. What is written beyond that waits here, where the last value of a key is enough.
 const AWAY: u64 = 16_777_216
 const HERE: u64 = 8_388_608
+/// Nor may more messages than this wait here.
+const WAITS: u64 = 1024
 
 pub fn Copies.new(by: str) -> Copies { Copies { by: base.own(by) } }
 
@@ -45,8 +48,9 @@ pub fn Copies.say(mut c: Copies, move bytes: Vec<u8>, up: bool, mut out: Pipe) -
         .Wrote => {
             if c.alone || !c.origins.contains(s.origin) { return .None }
             c.here += bytes.len()
+            c.waits += 1
             c.wrote.push(Wrote { n: s.n, origin: s.origin.clone(), era: s.era.clone(), made: move bytes })
-            if up && c.away < AWAY { c.push(mut out) } else if c.here > c.room { c.squeeze() }
+            if up && c.away < AWAY { c.push(mut out) } else if c.here > c.room || c.waits > WAITS { c.squeeze() }
         }
         .Took => if up { out.put(.Store, 0, bytes, []) }
         _ => {}
@@ -72,6 +76,7 @@ pub fn Copies.push(mut c: Copies, mut out: Pipe) {
         c.away += w.made.len()
     }
     c.here = 0
+    c.waits = 0
     c.room = HERE
 }
 
@@ -88,7 +93,8 @@ pub fn Copies.hear(mut c: Copies, bytes: [u8], mut out: Pipe) {
 priv fn Copies.count(mut c: Copies) {
     c.away = 0
     c.here = 0
-    for w in c.wrote { if w.sent { c.away += w.made.len() } else { c.here += w.made.len() } }
+    c.waits = 0
+    for w in c.wrote { if w.sent { c.away += w.made.len() } else { c.here += w.made.len(); c.waits += 1 } }
 }
 
 /// There is a line again.
