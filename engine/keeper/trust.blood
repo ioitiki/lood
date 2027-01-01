@@ -3,8 +3,9 @@
 /// fail. This is no wall between sites that share a program. It keeps mistakes and simple attacks small.
 namespace keeper
 
-/// The sites of what was delivered over one connection, the last ones of each kind, and the origins of both.
-struct Trust { documents: Vec<str> = [], frames: Vec<str> = [], origins: Vec<str> = [] }
+/// The sites of what was delivered over one connection, and the origins: of documents and of frames, the last ones of
+/// each. A page can have very many frames, and they must not push out the document they are in.
+struct Trust { documents: Vec<str> = [], frames: Vec<str> = [], origins: Vec<str> = [], framed: Vec<str> = [] }
 
 /// An address without a site: whoever compares another with it finds a stranger.
 const NOWHERE: str = "data:,"
@@ -52,8 +53,13 @@ fn Trust.recall(mut t: Trust, key: [u8], h: link.Hello) {
 
 priv fn Trust.believe(mut t: Trust, dest: net.Dest, origin: str) {
     let site = net.cookie_site(origin)
-    if dest == .Document { link.remember(mut t.documents, site) } else { link.remember(mut t.frames, site) }
-    link.remember(mut t.origins, origin)
+    if dest == .Document {
+        link.remember(mut t.documents, site)
+        link.remember(mut t.origins, origin)
+    } else {
+        link.remember(mut t.frames, site)
+        link.remember(mut t.framed, origin)
+    }
 }
 
 /// The head of a document or a frame goes to the page. Answers the ticket for it.
@@ -66,7 +72,7 @@ fn Trust.delivered(mut t: Trust, key: [u8], dest: net.Dest, url: str) -> str {
 }
 
 /// Whether the page has a document or a frame of just this origin. What a page keeps is for nobody else of its site.
-fn Trust.is_at(t: Trust, origin: str) -> bool { t.origins.contains(origin) }
+fn Trust.is_at(t: Trust, origin: str) -> bool { t.origins.contains(origin) || t.framed.contains(origin) }
 
 /// Whether the page has a document there.
 fn Trust.is_top(t: Trust, url: str) -> bool {

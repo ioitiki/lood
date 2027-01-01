@@ -48,6 +48,18 @@ test "what a page keeps is only for the origin that was delivered" {
         "https://cdn.test", "null", "", "https://www.a.test/"] { assert !t.is_at(other) }
 }
 
+test "however many frames a page has, its document is known" {
+    let t = Trust {}
+    let shown = t.delivered(KEY, .Document, "https://news.test/")
+    let frames: Vec<str> = []
+    for i in 0..link.MEMORY + 1 { frames.push(t.delivered(KEY, .Frame, "https://f$i.test/")) }
+    assert t.is_at("https://news.test") && !t.is_at("https://f0.test") && t.is_at("https://f1.test")
+    // And so it is after a crash, when the frames come last.
+    let u = Trust {}
+    u.recall(KEY, link.Hello { documents: [shown], frames })
+    assert u.is_at("https://news.test") && !u.is_at("https://f0.test") && u.is_at("https://f1.test")
+}
+
 test "a request under a page that is there stays as it is" {
     let t = Trust {}
     let _ = t.delivered(KEY, .Document, "https://a.test/")
