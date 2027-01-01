@@ -1,14 +1,17 @@
-# Window and page
+# Window, page and network
 
-`lood` is two programs.
+`lood` is three programs.
 
 - **`lood`** (`shell/`, Blood 0.0.27) is the window: tabs, spaces, command bar, motion.
 - **`lood-page`** (`engine/page/`, Blood 0.0.21) is one page: the Blood Browser engine, and no
   window. Every tab has a process of its own, so a page that crashes costs its tab and no more.
+- **`lood-net`** (`engine/keeper/`, Blood 0.0.21) keeps what signs people in, and asks the network for all pages. There
+  is one for each folder it keeps that in, and [a section of its own](#lood-net) at the end.
 
 The window listens on a Unix stream socket, starts
-`lood-page --socket PATH --width W --height H --scale S --dark 0|1`, and accepts one
-connection. Its first command is `go`: an address among the arguments could be read by anyone on the machine. (The
+`lood-page --socket PATH --width W --height H --scale S --dark 0|1 [--net PATH]`, and accepts one
+connection. `--net` is where `lood-net` listens; without it the page has a network of its own, which forgets everything
+at the end. Its first command is `go`: an address among the arguments could be read by anyone on the machine. (The
 page does take one there, for tests.) The page exits when the socket closes.
 
 ## Frames on the wire
@@ -35,12 +38,12 @@ no enums. Coordinates are CSS px relative to the viewport. `mods`: 1 shift, 2 ct
 
 ## Window to page: `Cmd`
 
-`op url text key code: str`, `vk buttons mods seq: u32`, `button count: i32`,
+`op url from site policy text key code: str`, `vk buttons mods seq: u32`, `button count: i32`,
 `x y dx dy w h scale value: f32`, `at: i32`, `on hush: bool`
 
 | op | fields | |
 |---|---|---|
-| `go` | url | a full URL |
+| `go` | url from site policy | a full URL. With a `site` a page in another tab asked for it, see below |
 | `reload` `stop` `back` `forward` | | |
 | `size` | w h scale | CSS px and device px per CSS px. Zoom is the window's affair: it sends a larger scale and a smaller w, h |
 | `move` | x y buttons mods | |
@@ -62,15 +65,15 @@ no enums. Coordinates are CSS px relative to the viewport. `mods`: 1 shift, 2 ct
 
 ## Page to window: `Note`
 
-`op url title text kind error cursor: str`, `loading can_back can_forward secure on: bool`,
+`op url from site policy title text kind error cursor: str`, `loading can_back can_forward secure on: bool`,
 `progress x y w h: f32`, `seq tint bg: u32`, `at: i32`
 
 | op | fields | |
 |---|---|---|
-| `state` | url title loading progress can_back can_forward secure error tint bg | sent when any of them changed. `tint` is `0xRRGGBB`: the page's `theme-color`, else the colour of its top edge. `bg` is its background. `progress` 0 to 1. `error` is a sentence, empty when all is well. A title has 1024 bytes at most. A url over 2 MB comes without its query and fragment, and long ones come less often |
-| `hover` | cursor url text | `default` `pointer` `text`; url of the link under the pointer, or empty; `text` is the `title` of what is under it, which the window shows as a small label when the pointer rests |
+| `state` | url site title loading progress can_back can_forward secure error tint bg | sent when any of them changed. `site` is what the address belongs to: the part of its name that someone registered, `example.co.uk` of `https://shop.example.co.uk/`, or empty when it isn't `http` or `https`. `tint` is `0xRRGGBB`: the page's `theme-color`, else the colour of its top edge. `bg` is its background. `progress` 0 to 1. `error` is a sentence, empty when all is well. A title has 1024 bytes at most. A url over 2 MB comes without its query and fragment, and long ones come less often |
+| `hover` | cursor url from site policy text | `default` `pointer` `text`; url of the link under the pointer, or empty, and what an `open` of it would say; `text` is the `title` of what is under it, which the window shows as a small label when the pointer rests |
 | `caret` | on x y h tint | text cursor, for the window to draw and blink, in the colour `tint` |
-| `open` | url on | the page wants a new tab; `on` = in the background |
+| `open` | url from site policy on | the page wants a new tab, see below; `on` = in the background |
 | `copied` | text | |
 | `found` | at seq | the match on show, counted from 1, or 0 for none, of `seq` in all. After every `find`, and when a change of the page changed the marks |
 | `edit` | on at seq kind | `on`: the keyboard is in something that takes text. `at`: 1 when what is selected can be copied, 2 when it can be cut as well, else 0. Sent when it changed, and for the press `seq`; then `kind` is `own` when the page shows a menu of its own |
@@ -79,6 +82,19 @@ no enums. Coordinates are CSS px relative to the viewport. `mods`: 1 shift, 2 ct
 | `ask` | seq kind text title url at on | a script asks, see below. `kind` is `alert`, `confirm` or `prompt`, `text` the message, `title` what a prompt's field starts with, `url` the document that asks, `at` 1 when that is in a frame of the page, and `on` that it asked only just before. An empty `kind`: question `seq` is over and needs no answer |
 | `choices` | seq on at text x y w h | the menu of a drop-down field, see below. `on` false: it is over |
 | `say` | text x y w h | a form was not sent: what is wrong with the field at x y w h, which has the keyboard now. The window shows it beside the field for a few seconds, or until something is typed or pressed |
+
+## Who asked for a tab
+
+A server is told where a request comes from, and has cookies that only its own pages may use (`SameSite=Strict`). A tab
+that a page asked for is asked for by that page, also in a process of its own. `open` therefore says of the document
+that asks, which may be one in a frame:
+
+- `site`: its origin, always. `null` when that is like no other, as in a sandbox; `file://` for a page from the disk.
+- `from`: its address as far as its rules for the referrer let it be told, which may be not at all.
+- `policy`: those rules, since a redirect is a new occasion to apply them.
+
+The window hands the three on with the first `go` of the new tab, and with no other. Whatever a person types, picks,
+loads again or wakes has none of them and comes from nowhere. An `open` without a `site` counts as `null`.
 
 ## Questions
 
@@ -123,3 +139,41 @@ each says what it is:
 `at` is the row that is chosen now, -1 for none; `x y w h` is the field. The same `seq` again is news of an open list. A
 field that moves (its page scrolls), or goes, ends it, and so does another list. The page fires `input` and `change`
 only for a `pick` of something else than was chosen.
+
+## lood-net
+
+    lood-net --socket PATH [--profile DIR] [--cache DIR]
+
+It has the cookies, the list of sites that want `https`, the cache and the connections. In DIR it keeps what has to
+last, and without `--profile` nothing does. It takes the lock `DIR/lock`, and ends with 3 and without a word when
+another one has that. It ends when there has been no connection for 10 s (30 s after its start if there never was one)
+and on SIGTERM, after everything is on disk.
+
+The window starts it and never ends it: the next window, or a second one, finds it at the same place. `LOOD_NET` names
+another program, and without the one beside `lood` pages do as they did before there was one.
+
+| | |
+|---|---|
+| DIR | `profiles/main` beside the session; none with an empty `LOOD_SESSION` |
+| PATH | `$XDG_RUNTIME_DIR/lood/net-HASH.sock`, HASH being the first 16 digits of the SHA-256 of DIR; without a runtime folder, as on a Mac, `DIR/net.sock`. Where that would be longer than 100 bytes, and without DIR, `net-PID.sock` with the number of the window's process in the folder for the pages' sockets |
+| cache | `$XDG_CACHE_HOME/lood/http` |
+
+The window tries to connect, and where nobody answers it starts one. It tries again after 100 ms, 200 ms and so on up to
+5 s. After five that fell within a minute, or 15 s without an answer, it says that sign-ins can't be kept, once, and
+goes on trying. Pages that start meanwhile get no `--net`.
+
+Frames, both ways: `[u32 LE length of body][u8 kind][u64 LE request][body]`, 1 GB at most. The first one says who calls,
+and within 5 s: kind 0, `{"v":1,"role":"page"}` or `{"v":1,"role":"window"}`. With another `v` the connection is closed.
+
+| kind | way | body |
+|---|---|---|
+| 0 | to `lood-net` | the greeting |
+| 64 | window to `lood-net` | `{"op":"forget","site":"example.com"}`: cookies, storage and cache of that site go, with an empty `site` those of all |
+| 65 | back | `{"ok":true}` with the same `request`, once that is on disk |
+
+A page sends its requests and gets the answers, as `engine/link/` writes them. It can't ask for all cookies, for
+settings or for files, and what it says of itself is believed only as far as `lood-net` has seen it: a site whose
+documents it was never given is a stranger there. That keeps mistakes and simple attacks small. It is no wall between
+the sites of one process.
+
+What is kept can be read by its owner only. It is not encrypted.
