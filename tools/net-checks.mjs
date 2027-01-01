@@ -103,6 +103,11 @@ const server = http.createServer(async (req, res) => {
   const html = { 'content-type': 'text/html' }
   switch (url.pathname) {
     case '/page': return answer(talking, html)
+    // A page that writes down what the server has heard of who asked for it.
+    case '/told':
+      asked.push(`TOLD ${url.hostname}${url.search} ${req.headers['sec-fetch-site']} ${req.headers.cookie ?? ''}`)
+      return answer(talking, html)
+    case '/calls': return answer("<script>new WebSocket(`ws://${location.host}/ws-framed`)</script>", html)
     case '/frames': {
       const frames = url.searchParams.getAll('src').map((s) => `<iframe src="${s}"></iframe>`)
       return answer(talking + frames.join(''), html)
@@ -148,6 +153,9 @@ const server = http.createServer(async (req, res) => {
         'content-type': `text/${kind};charset=utf-8`, 'content-encoding': as,
         ...(kept ? { 'cache-control': 'max-age=1000' } : {}) })
     }
+    // A script, or what else one takes it for, that says with which cookies it was asked for.
+    case '/kept': return answer(`var kept = ${JSON.stringify(req.headers.cookie ?? '')}`,
+      { 'content-type': 'text/javascript', 'cache-control': url.searchParams.get('cc') })
     case '/file': return answer(files.get(url.search) ?? '', { 'content-type': 'application/pkix-cert' })
     case '/many': return answer(many, html)
     case '/file.css': return answer(`.c${url.search.slice(1)} { color: #123456 }\n`.repeat(40),
@@ -262,7 +270,13 @@ class Place {
   async kill() { this.net.kill('SIGKILL'); await this.net.ended }
   async stop() { this.net.kill('SIGTERM'); return this.net.ended }
   lines() { return fs.readFileSync(this.cookies, 'utf8').split('\n') }
-  async tab(url, o = {}) { const t = new Tab(this, o); this.tabs.push(t); await t.open(url); return t }
+  // What the files of the cache say of themselves.
+  copies() {
+    const at = path.join(this.dir, 'http')
+    const all = fs.readdirSync(at, { recursive: true }).filter((f) => f.endsWith('.response'))
+    return all.map((f) => JSON.parse(fs.readFileSync(path.join(at, f), 'utf8').split('\n')[0]))
+  }
+  async tab(url, o = {}) { const t = new Tab(this, o); this.tabs.push(t); await t.open(url, o.by); return t }
   raw(hello) { return Raw.open(this.sock, hello) }
   async end() {
     for (const t of this.tabs) t.close()
@@ -297,10 +311,11 @@ class Tab {
     })
   }
   send(cmd) { if (!this.conn.destroyed) this.conn.write(packed(cmd)) }
-  async open(url) {
+  // `by` is what the window says of a page that has asked for this one.
+  async open(url, by = {}) {
     await this.up
     this.url = url; this.asked = performance.now(); this.pictures = 0
-    this.send({ op: 'go', url })
+    this.send({ op: 'go', url, ...by })
     await this.title((t) => t === 'ready' || t.startsWith('loaded') || t.startsWith('many'), `${url} to load`)
   }
   title(test, what) {
@@ -320,6 +335,13 @@ class Tab {
     return JSON.parse(title.slice(String(n).length + 1))
   }
   run(code) { return this.result(this.begin(code)) }
+  // Have a script, and answer what it says.
+  script(url) {
+    return this.run(`const s = document.createElement('script')
+      s.src = ${JSON.stringify(url)}
+      await new Promise((r, no) => { s.onload = r; s.onerror = no; document.head.append(s) })
+      return kept`)
+  }
   close() { this.conn?.destroy(); this.server.close(); this.page?.kill('SIGKILL') }
 }
 
@@ -679,6 +701,219 @@ const checks = {
     same('signed out everywhere', await other(), '')
   },
 
+  // A page in a tab that a page of another site has asked for: strict cookies stay at home for it, though another page
+  // had them from the server. From then on it is at home.
+  async strict(p) {
+    await p.start()
+    const a = await p.tab(`${p.site()}/page`)
+    await a.run("return text('/in')")
+    const all = 'sid=secret; strict=yes; name=Ada', near = p.site().replace('//', '//near.')
+    for (const [who, site, rel, sent] of [['foreign', p.site('b'), 'cross-site', 'sid=secret; name=Ada'],
+      ['near', near, 'same-site', all], ['own', p.site(), 'same-origin', all], ['typed', '', 'none', all]]) {
+      const b = await p.tab(`${p.site()}/told?${who}`, { by: { site, from: site && `${site}/` } })
+      same(who, asked.find((x) => x.startsWith(`TOLD ${p.host()}?${who} `)), `TOLD ${p.host()}?${who} ${rel} ${sent}`)
+      same(`${who}, once it is there`, await b.run("return text('/who')"), all)
+    }
+  },
+
+  // A socket has the cookies that a request would have: none that are strict for a page of another site, nor for a
+  // frame in one. Nor does it help to name a page that isn't there.
+  async socket(p) {
+    await p.start()
+    const a = await p.tab(`${p.site()}/page`), ws = p.site().replace('http', 'ws')
+    await a.run("return text('/in')")
+    await a.run("return text('/set?c=open%3D1%3B Secure%3B SameSite%3DNone%3B Path%3D/')")
+    const heard = (name) =>
+      until(`the socket ${name}`, () => asked.find((x) => x.startsWith(`WS ${p.host()}/${name} `)))
+    const call = (t, name) => t.run(`window.ws = new WebSocket('${ws}/${name}')`).then(() => heard(name))
+    same('of its own page', await call(a, 'ws-own'),
+      `WS ${p.host()}/ws-own ${p.site()} sid=secret; strict=yes; name=Ada; open=1`)
+    const b = await p.tab(`${p.site('b')}/page`)
+    same('of another site', await call(b, 'ws-other'), `WS ${p.host()}/ws-other ${p.site('b')} open=1`)
+    await p.tab(`${p.site('b')}/frames?src=${p.site()}/calls`)
+    same('of a frame in another site', await heard('ws-framed'), `WS ${p.host()}/ws-framed ${p.site()} open=1`)
+    const bad = await p.raw()
+    await bad.visit(`${p.site('b')}/page`)
+    const claim = { origin: p.site(), top: `${p.site()}/page`, above: [] }
+    bad.say(KIND.wsOpen, 900, { url: `${ws}/ws-bad`, protocols: [], ...claim })
+    same('of a page that isn\'t there', await heard('ws-bad'), `WS ${p.host()}/ws-bad null open=1`)
+  },
+
+  // Being signed in doesn't switch the cache off, neither the one in memory nor the one on the disk. But nobody gets
+  // what was sent to another account.
+  async cached(p) {
+    await p.start()
+    const open = '/kept?cc=public,max-age=1000', own = '/kept?cc=private,max-age=1000'
+    const count = (url) => asked.filter((x) => x === `GET ${p.host()}${url}`).length
+    const a = await p.tab(`${p.site()}/page`)
+    await a.run("return text('/in')")
+    const first = 'sid=secret; strict=yes; name=Ada; seen=0'
+    for (let i = 0; i < 3; i++) {
+      await a.run(`document.cookie = 'seen=${i}'`)
+      same(`what is for all, time ${i}`, await a.script(open), first)
+    }
+    same('how often it was asked for', count(open), 1)
+    await a.script(own)
+    await p.stop()
+    await p.start()
+    const b = await p.tab(`${p.site()}/page`)
+    same('after a new start', await b.script(open), first)
+    same('from the disk', count(open), 1)
+    await b.script(own)
+    same('what is for one only isn\'t on it', count(own), 2)
+    await b.run("return text('/set?c=sid%3Dbob%3B HttpOnly%3B Path%3D/%3B SameSite%3DLax')")
+    same('another account', await b.script(open), 'sid=bob; strict=yes; name=Ada; seen=2')
+    same('nobody can sign in with what lies there', p.copies().filter((m) => /secret|bob/.test(JSON.stringify(m))), [])
+  },
+
+  // Signing out of a site also takes from the cache what it has sent, and what its pages have asked others for.
+  async swept(p) {
+    await p.start()
+    const load = async (t, from) => t.script(`${p.site(from)}/kept?cc=public,max-age=1000&by=${t.at}`)
+    const count = (from, by) =>
+      asked.filter((x) => x.startsWith(`GET ${p.host(from)}/kept`) && x.endsWith(`=${by}`)).length
+    const tab = async (at) => Object.assign(await p.tab(`${p.site(at)}/page`), { at })
+    const [a, b] = [await tab('a'), await tab('b')], w = await p.raw({ v: 1, role: 'window' })
+    await a.run("return text('/in')")
+    for (const t of [a, b]) for (const from of ['a', 'b']) await load(t, from)
+    same('before', p.copies().length, 4)
+    a.close()
+    same('the answer', await w.forget(p.host()), { ok: true })
+    same('what is left', p.copies().map((m) => m.url), [`${p.site('b')}/kept?cc=public,max-age=1000&by=b`])
+    for (const t of [await tab('a'), b]) for (const from of ['a', 'b']) await load(t, from)
+    const counts = [count('a', 'a'), count('b', 'a'), count('a', 'b'), count('b', 'b')]
+    same('how often each was asked for', counts, [2, 2, 2, 1])
+    same('all of it', await w.forget(''), { ok: true })
+    same('nothing is left', p.copies(), [])
+  },
+
+  // Thousands of files are looked into for it. Nobody else waits for that.
+  async meanwhile(p) {
+    const at = path.join(p.dir, 'http'), body = Buffer.alloc(5000, 'x')
+    for (let i = 0; i < 256; i++) fs.mkdirSync(path.join(at, i.toString(16).padStart(2, '0')), { recursive: true })
+    for (let i = 0; i < 6000; i++) {
+      const name = createHash('sha256').update(`${i}`).digest('hex')
+      const url = `https://${i % 3 ? 'other' : 'gone'}.test/${i}`
+      const head = { url, reason: 'OK', stored: 1, headers: [], vary: [], until: 2, disk: true }
+      fs.writeFileSync(path.join(at, name.slice(0, 2), `${name}.response`), `${JSON.stringify(head)}\n${body}`)
+    }
+    await p.start()
+    const a = await p.raw(), w = await p.raw({ v: 1, role: 'window' })
+    await a.visit(`${p.site()}/small`)
+    let over = false, n = 0
+    const began = performance.now(), took = []
+    const done = w.forget('gone.test').then((r) => { over = performance.now(); return r })
+    while (!over) {
+      const t = performance.now()
+      await a.visit(`${p.site()}/small`)
+      took.push(performance.now() - t)
+      if (!over) n++
+    }
+    same('the answer', await done, { ok: true })
+    same('what is left', p.copies().length, 4000)
+    holds(`only ${n} answers came meanwhile`, n > 3)
+    p.note = `6000 files took ${(over - began).toFixed(0)} ms, and ${n} answers came meanwhile, each after `
+      + `${middle(took).toFixed(1)} ms, ${Math.max(...took).toFixed(0)} ms at most`
+  },
+
+  // Where there are too many cookies some have to go. They stay away, and so does who was last of use and who wasn't.
+  async room(p) {
+    await p.start()
+    const a = await p.raw(), some = (from, n) => Array.from({ length: n }, (_, i) => `c=c${from + i}%3D1`).join('&')
+    for (let i = 0; i < 200; i += 20) await a.visit(`${p.site()}/set?${some(i, 20)}`)
+    const there = (await a.visit(`${p.site()}/who`)).text
+    holds('some had to go', there.split('; ').length < 181)
+    const gone = () => p.lines().filter(Boolean).map((l) => JSON.parse(l)).filter((l) => l.gone).length
+    same('the file knows', gone(), 200 - there.split('; ').length)
+    await p.kill()
+    await p.start()
+    same('after a crash', (await (await p.raw()).visit(`${p.site()}/who`)).text, there)
+    await p.stop()
+    const old = Math.floor(Date.now() / 1000) - 5000
+    fs.writeFileSync(p.cookies, p.lines().filter(Boolean).slice(0, 2).map((l, i) => {
+      const line = JSON.parse(l)
+      Object.assign(line.cookie, { created: old, used: old, path: i ? '/who' : '/other' })
+      return `${JSON.stringify(line)}\n`
+    }).join(''))
+    await p.start()
+    await (await p.raw()).visit(`${p.site()}/who`)
+    await p.stop()
+    same('when each was last of use', p.lines().filter(Boolean).map((l) => JSON.parse(l).cookie)
+      .map((c) => [c.created - old, c.used === old]), [[0, true], [0, false]])
+  },
+
+  // What one network left on the disk is of use to the other: that of a page without `lood-net`, which has it as it is
+  // meant, and that of `lood-net`, which has it packed. What one of them can't use it asks for again.
+  async left(p) {
+    // Where a page on its own has its cache.
+    const shared = path.join(p.dir, 'cache/lood/http'), url = '/packed?as=gzip&kept=1&kind=javascript'
+    const start = () => p.start('--cache', shared)
+    const count = () => asked.filter((x) => x === `GET ${p.host()}${url}`).length
+    const have = async (uses) => {
+      const t = await p.tab(`${p.site()}/page`, { net: uses })
+      same('what it is', await t.run(`return text('${url}')`), "var said = 'gzip \u00e9'")
+      t.close()
+      return count()
+    }
+    same('a page on its own asks for it', await have(''), 1)
+    same('and has it from the disk then', await have(''), 1)
+    await start()
+    same('so has lood-net', await have(), 1)
+    fs.rmSync(shared, { recursive: true })
+    await p.stop()
+    await start()
+    same('now lood-net asks for it', await have(), 2)
+    await p.stop()
+    await start()
+    same('and has it from the disk then', await have(), 2)
+    same('a page on its own can\'t use that', await have(''), 3)
+    same('but leaves one that it can', await have(''), 3)
+    await p.stop()
+    await start()
+    same('and lood-net too', await have(), 3)
+  },
+
+  // A host that wants https is never asked without it again, also after a new start, until all is forgotten. It needs
+  // a certificate that `lood-net` trusts and a name that isn't this computer's own, and so files in place of the
+  // system's.
+  async https(p) {
+    const list = trusted(), name = `${p.name}.test`
+    if (!list) return 'skipped: no list of certificates to put another in place of'
+    const mine = certificate(p.dir, 'checks') && certificate(p.dir, name, ...signed(p.dir, 'checks'), ...host(name))
+    if (!mine) return 'skipped: openssl makes no certificates'
+    const there = await secure(p.dir, name, (req, res) => {
+      const fine = req.url !== '/login' || req.headers.authorization === `Basic ${btoa('me:p@w')}`
+      res.writeHead(fine ? 200 : 401, { 'strict-transport-security': 'max-age=1000', 'content-type': 'text/html' })
+      res.end(fine ? talking : '<title>who is there?</title>')
+    })
+    const at = `${name}:${there.address().port}`, hosts = path.join(p.dir, 'hosts'), file = path.join(p.profile, 'hsts')
+    fs.writeFileSync(hosts, `127.0.0.1 ${name}\n`)
+    const start = () => p.within('mount --bind "$0" "$1" && mount --bind "$2" "$3" && shift 3',
+      [path.join(p.dir, 'checks.crt'), fs.realpathSync(list), hosts, fs.realpathSync('/etc/hosts')], p.args())
+    const see = async (url) => { const r = await (await p.raw()).visit(url); return r.failed ? 'failed' : r.head.url }
+    try {
+      const no = await start()
+      if (no) return no
+      same('before', await see(`http://${at}/`), 'failed')
+      same('over https', await see(`https://${at}/`), `https://${at}/`)
+      same('from then on', await see(`http://${at}/`), `https://${at}/`)
+      same('who may use the file', mode(file), '600')
+      await p.kill()
+      await start()
+      same('after a crash', await see(`http://${at}/`), `https://${at}/`)
+      // A name and password in the address were meant for this host, and it still gets them.
+      const t = await p.tab(`http://me:p%40w@${at}/login`)
+      same('the address', t.url = t.state.url, `https://me:p%40w@${at}/login`)
+      same('where a page is', await t.run('return location.origin'), `https://${at}`)
+      const w = await p.raw({ v: 1, role: 'window' })
+      same('signing out of it', await w.forget(name), { ok: true })
+      same('changes nothing in that', await see(`http://${at}/`), `https://${at}/`)
+      same('forgetting everything', await w.forget(''), { ok: true })
+      same('does', await see(`http://${at}/`), 'failed')
+      same('the file', fs.readFileSync(file, 'utf8'), '')
+    } finally { there.close() }
+  },
+
   // Two pages that set cookies at the same time lose none.
   async crowd(p) {
     await p.start()
@@ -828,8 +1063,10 @@ const checks = {
           const script = document.createElement('script')
           script.src = '${url}&kind=javascript'
           await new Promise((r, no) => { script.onload = r; script.onerror = no; document.head.append(script) })
-          return [all.length, all.slice(-37), xhr.responseText === all, said]`)
-        same(as, got, [size, '19999 a line that is like the others \u00e9\n'.slice(-37), true, `${as} \u00e9`])
+          return [all.length, all.slice(-37), xhr.responseText === all, said, await text(script.src)]`)
+        // The last one is what came for a script, which may be packed in ways that a page doesn't ask for with `fetch`.
+        same(as, got, [size, '19999 a line that is like the others \u00e9\n'.slice(-37), true, `${as} \u00e9`,
+          `var said = '${as} \u00e9'`])
       }
       const count = asked.filter((x) => x.startsWith(`GET ${p.host()}/packed?as=${as}&kept=1`)).length
       same(`how often ${as} was asked for`, count, 3)
