@@ -83,7 +83,7 @@
       packages.${system} = { inherit blood bloodEngine wgpu cc; };
 
       devShells.${system}.default = pkgs.mkShellNoCC {
-        packages = [ blood bloodEngine cc pkgs.llvmPackages_19.lld pkgs.git pkgs.grim pkgs.perl pkgs.rsync pkgs.openssh ];
+        packages = [ blood bloodEngine cc pkgs.llvmPackages_19.lld pkgs.git pkgs.grim pkgs.perl pkgs.rsync pkgs.openssh pkgs.nodejs ];
         BLOOD_CC = "${cc}/bin/blood-cc";
         BLOOD_TOOLCHAIN_AUTO = "0";
       };
