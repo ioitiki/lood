@@ -227,6 +227,15 @@
              if h.view.parent != NO_SLOT && !(kind is .Aborted) && !h.view.retired { h.note("frame: $message") }
              fail_document(mut h, .Net(kind), message)
          }
+@@ -449,6 +458,8 @@
+     h.view.phase = .Interactive
+     h.platform.realm.timing.interactive = elapsed_ms(h)
+     h.view.scripts.dom_ready = !h.o.scripts
++    // `<body onstorage>` listens in a document without any script too.
++    if h.doc.atoms.find("onstorage").is_some() { want_storage(mut h) }
+     maybe_complete(mut h)
+ }
+ 
 --- a/engine/web/loader_fonts.blood
 +++ b/engine/web/loader_fonts.blood
 @@ -10,7 +10,7 @@

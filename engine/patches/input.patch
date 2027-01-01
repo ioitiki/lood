@@ -431,7 +431,7 @@
 +}
 --- a/engine/web/dialog_desk.blood
 +++ b/engine/web/dialog_desk.blood
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,132 @@
 +/// `alert`, `confirm` and `prompt` for a window that is asked by one thread and answers through another, while the
 +/// script stands still. Questions go out where the tools write, and words come back among the events of the network,
 +/// both as JSON. What is kept of it are plain numbers in `Tools`: a page may only hold so many different types before
@@ -507,6 +507,8 @@
 +priv fn ask_desk(mut rt: js.Runtime, kind: str, message: str, fallback: str) -> Dialog {
 +    let d = Dialog { kind: base.own(kind), message: base.own(message), fallback: base.own(fallback) }
 +    let from = now()
++    // The answer may take hours. What the script has written is kept meanwhile, and others see it.
++    rt.host.publish_storage()
 +    overhear(mut rt.host)
 +    if !rt.host.tools.hushed && !ending(rt.host.tools) { wait_answer(mut rt.host, mut d) }
 +    let t = now()
@@ -1113,21 +1115,33 @@
      if n.is_none() || !rt.host.tools.on { return }
      if rt.host.resolve(ha(rt.host.doc, n, "href")) is .Some(url) {
          if url.starts_with("http") {
+--- a/engine/web/event_handlers.blood
++++ b/engine/web/event_handlers.blood
+@@ -84,6 +84,7 @@
+             }
+         }
+         listen(mut rt.host.events, i, EventListenerRecord { name: base.own(name), callback: js.EMPTY, handler: true })
++        if name == "storage" && r == WINDOW { want_storage(mut rt.host) }
+     } else {
+         let _ = rt.host.events.attrs.remove(id)
+         let back = page_world(mut rt)
 --- a/engine/web/event_target.blood
 +++ b/engine/web/event_target.blood
-@@ -125,6 +125,7 @@
+@@ -125,6 +125,8 @@
          if !x.removed && !x.handler && x.callback == callback && x.capture == l.capture && x.name == name { return }
      }
      listen(mut rt.host.events, i, move l)
 +    if name == "repeatEvent" { heed_repeats(mut rt.host) }
++    if name == "storage" && this == WINDOW { want_storage(mut rt.host) }
  }
  
  pub fn EventTarget_remove_event_listener(mut rt: js.Runtime, this: Ref, name: str, callback: js.Value, options: js.Value) fails { js.Throw } {
-@@ -162,4 +163,5 @@
+@@ -162,4 +164,6 @@
          }
      }
      if v.is_object() { listen(mut rt.host.events, i, EventListenerRecord { name: base.own(event), callback: v, handler: true, world }) }
 +    if event == "repeat" { heed_repeats(mut rt.host) }
++    if event == "storage" && target == WINDOW && v.is_object() { want_storage(mut rt.host) }
  }
 --- a/engine/web/field_ends.blood
 +++ b/engine/web/field_ends.blood

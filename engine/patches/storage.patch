@@ -1,6 +1,6 @@
 --- a/engine/web/lood_storage_tests.blood
 +++ b/engine/web/lood_storage_tests.blood
-@@ -0,0 +1,292 @@
+@@ -0,0 +1,425 @@
 +/// `localStorage` that somebody outside keeps. Here that is the test itself: it reads what the page says, and answers.
 +namespace web
 +
@@ -14,7 +14,7 @@
 +
 +priv const HERE: str = "https://a.test"
 +
-+priv fn shared(frame: bool = false) -> Shared needs { std.sys.Poll } fails { std.sys.IoError } {
++priv fn shared(frame: bool = false, page: str = "<p>page") -> Shared needs { std.sys.Poll } fails { std.sys.IoError } {
 +    let poller = std.sys.Poll.open()?
 +    let waker = poller.waker(std.sys.Token { raw: 1 }) catch {
 +        e => { let _ = try std.sys.Poll.close(mut poller); fail e }
@@ -29,10 +29,15 @@
 +    s.p.host.tools.storage_shared = true
 +    // Nobody here has the list of fonts that a frame would wait for.
 +    s.p.host.font.phase = .Ready
-+    let _ = s.p.set_content(if frame { "<iframe srcdoc='<p>in'></iframe>" } else { "<p>page" }, "$HERE/p")
++    s.show(if frame { "<iframe srcdoc='<p>in'></iframe>" } else { page })
++    s
++}
++
++/// Another document of the same origin.
++priv fn Shared.show(mut s: Shared, page: str) {
++    let _ = s.p.set_content(page, "$HERE/p")
 +    s.p.wait(.Load, 5000) catch { LoadError { .. } => {} }
 +    s.p.host.deadline = deadline_in(60_000)
-+    s
 +}
 +
 +priv fn Shared.close(move s: Shared) needs { std.sys.Poll } {
@@ -247,6 +252,134 @@
 +    }
 +}
 +
++test "shared storage: where nothing was for the page, its next document asks again" {
++    provide { std.sys.Host } {
++        for listens in [false, true] {
++            let s = shared()?
++            s.tell(news(.Refused, 0, [], ""))
++            let _ = s.run("localStorage.own='1';localStorage.own='2'")
++            assert s.said().len() == 1
++            // Still nothing: the page keeps its own.
++            s.show("<p>next")
++            s.tell(news(.Refused, 0, [], ""))
++            assert s.run("localStorage.own") == "2" && s.said().len() == 1
++            let _ = s.run("localStorage.own='3'")
++            s.show("<p>last")
++            if listens {
++                let _ = s.run(HEAR)
++                s.tell(news(.Whole, 0, [op("a", "1")]))
++                s.settle()
++                assert s.run("heard.length") == "0"
++            } else { s.tell(news(.Whole, 0, [op("a", "1")])) }
++            assert s.run("Object.entries(localStorage).join()") == "a,1"
++            let _ = s.run("localStorage.b='2'")
++            s.p.host.publish_storage()
++            let said = s.said()
++            assert said.len() == 2 && said[0].word == .Ask && said[1].word == .Wrote && said[1].era == "one"
++            s.close()
++        }
++    }
++}
++
++test "shared storage: who only listens has it asked for, and hears" {
++    provide { std.sys.Host } {
++        let set = "document.body.setAttribute('onstorage','hear(event)')"
++        for way in ["addEventListener('storage',hear)", "onstorage=hear", "document.body.onstorage=hear", set] {
++            let s = shared()?
++            let _ = s.run("var heard=[];function hear(e){heard.push([e.key,e.oldValue,e.newValue])};$way;0")
++            let said = s.said()
++            assert said.len() == 1 && said[0].word == .Ask && said[0].origin == HERE
++            s.tell(news(.Whole, 0, [op("a", "1")]))
++            s.tell(news(.Changed, 0, [op("a", "2", .Some("1"))]))
++            s.settle()
++            assert s.run("JSON.stringify(heard)") == "[[\"a\",\"1\",\"2\"]]"
++            assert s.run("localStorage.a") == "2" && s.said().is_empty()
++            s.close()
++        }
++        // No script at all but this.
++        let s = shared(false, "<body onstorage='document.title=event.newValue'><p>page")?
++        assert s.said().len() == 1
++        s.tell(news(.Whole, 0, []))
++        s.tell(news(.Changed, 0, [op("a", "2")]))
++        s.settle()
++        assert s.run("document.title") == "2"
++        // Others don't ask, whatever they listen for.
++        s.show("<body onclick='1'><p>page")
++        let _ = s.run("onclick=()=>1;onstorage=null;document.body.addEventListener('storage',()=>1);0")
++        assert s.said().is_empty()
++        s.close()
++    }
++}
++
++test "shared storage: an answer that waits among other news is found" {
++    provide { std.sys.Host } {
++        let s = shared()?
++        s.tell(news(.Whole, 0, [op("a", "1")]))
++        // Nobody answers about the cookies, and what comes meanwhile is put aside.
++        assert s.run("$HEAR;document.cookie;localStorage.a+heard.length") == "10"
++        assert s.said().len() == 1
++        s.close()
++    }
++}
++
++/// What somebody has who does what the page said, one after the other, and the most it took at any time.
++priv fn replay(said: Vec<net.StorageNews>, mut items: Map<str, str>) -> u64 {
++    let most: u64 = 0
++    for n in said {
++        for o in n.ops {
++            if o.key is .Some(k) {
++                if o.value is .Some(v) { items.insert(k.clone(), v.clone()) } else { let _ = items.shift_remove(k) }
++            } else { items = Map.new() }
++            // There is nothing but ASCII in it.
++            let size: u64 = 0
++            items.for_each { k, v => size += (k.len() + v.len()) * 2 }
++            most = std.num.max(most, size)
++        }
++    }
++    most
++}
++
++test "shared storage: of very many writes what makes room is said first" {
++    provide { std.sys.Host } {
++        let half = std.text.repeat("h", 1_300_000)
++        let often = "for(let i=0;i<4200;i++)localStorage.n=i%7;localStorage.a='1';"
++        let big = "localStorage.a='x'.repeat(2000000);"
++        for way in ["$often;localStorage.removeItem('b');$big", "$often;localStorage.b='';$big"
++            "$often;localStorage.c='1';localStorage.removeItem('b');$big;localStorage.b='2';localStorage.d='3'"
++            "localStorage.e='5';$often;localStorage.e='';localStorage.b='4';$big;localStorage.removeItem('e')"
++            "$often;localStorage.clear();localStorage.c='1';$big"
++            "$often;localStorage.c='1';localStorage.d='2';delete localStorage.c;localStorage.removeItem('b');$big"
++            "for(let i=0;i<9;i++)localStorage.a=i+'x'.repeat(1000000);localStorage.a='';localStorage.b='';$big"] {
++            let s = shared()?
++            s.tell(news(.Whole, 0, [op("z", "1"), op("b", half)]))
++            let _ = s.run("$way;0")
++            s.p.host.publish_storage()
++            let there: Map<str, str> = Map.new()
++            there.insert("z", "1")
++            there.insert("b", half.clone())
++            assert replay(s.said(), mut there) <= STORAGE_BYTES
++            let all: Vec<(str, str)> = []
++            there.for_each { k, v => all.push((k.clone(), v.clone())) }
++            assert all == s.p.host.storage_items(HERE, false)
++            s.close()
++        }
++    }
++}
++
++test "shared storage: what was written before a question is said before it" {
++    provide { std.sys.Host } {
++        let s = shared()?
++        s.tell(news(.Whole, 0, []))
++        s.p.host.tools.desk = true
++        // Nobody wants to hear of it, so nobody has to answer.
++        s.p.host.tools.hushed = true
++        let _ = s.run("localStorage.a='1';confirm('Saved');localStorage.a='2'")
++        let said = s.said()
++        assert said.len() == 2 && said[1].ops == [op("a", "1")]
++        s.close()
++    }
++}
++
 +test "shared storage: much goes in parts, what is confirmed isn't remembered, and what was taken in is told" {
 +    provide { std.sys.Host } {
 +        let s = shared()?
@@ -295,16 +428,22 @@
 +}
 --- a/engine/web/storage_area.blood
 +++ b/engine/web/storage_area.blood
-@@ -23,7 +23,7 @@
+@@ -21,11 +21,12 @@
+         if area.session == session && area.origin == origin { index = i; break }
+     }
      if rt.host.platform.realm.stores.lookup(index) is .Some(h) { return h }
++    let shared = rt.host.tools.storage_shared && !session
      if index == rt.host.platform.areas.len() {
          let file = if session { "" } else { storage_file(rt.host.platform.session_name, origin) }
 -        let data = storage_load(mut rt.host, file)
-+        let data = if rt.host.tools.storage_shared && !session { storage_fetch(mut rt.host, origin) } else { storage_load(mut rt.host, file) }
++        let data = if shared { storage_fetch(mut rt.host, origin) ?? StorageData {} } else { storage_load(mut rt.host, file) }
          rt.host.platform.areas.push(StorageArea { origin: move origin, session, file: move file, data: move data })
-     }
+-    }
++    } else if shared && storage_again(mut rt.host, origin) is .Some(data) { rt.host.platform.areas[index].data = data }
      let slot = add_storage(mut rt, Storage { area: index })
-@@ -131,6 +131,7 @@
+     let v = wrap_storage(mut rt, slot)
+     let _ = rt.root(v)
+@@ -131,6 +132,7 @@
      let id = h.io.fresh_id()
      let top = request_client(h,frame_top(h,h.at))
      let above = frames_between(h, h.at)
@@ -323,15 +462,53 @@
      if !h.tools.on || h.platform.notices.len() >= 4096 { return false }
      let a: view StorageArea = h.platform.areas[area]
      let size = a.origin.len()+h.doc.url.len()+string_space(key)+string_space(old)+string_space(value)
+@@ -127,6 +129,8 @@
+ /// their order; overflow keeps each key's final operation after the last clear.
+ pub struct StorageMutation {
+     priv sequence: u64 = 0
++    /// How much of its room the value took that was there before all that this slot stands for.
++    priv was: u64 = 0
+     pub remove_first: bool = false
+     pub origin: str
+     pub url: str
+@@ -146,7 +150,7 @@
+     changed
+ }
+ 
+-priv fn storage_mutation(mut h: Host, area: u32, key: Option<str>, value: Option<str>, noticed: bool) {
++priv fn storage_mutation(mut h: Host, area: u32, key: Option<str>, old: Option<str>, value: Option<str>, noticed: bool) {
+     let origin = h.platform.areas[area].origin.clone()
+     let size = origin.len()+h.doc.url.len()+string_space(key)+string_space(value)
+     let mutation = StorageMutation { origin:origin.clone(),url:h.doc.url.clone(),key:key.clone(),value:value.clone() }
+@@ -171,6 +175,7 @@
+             return
+         }
+         h.tools.storage_index.insert((origin.clone(),k.clone()),h.tools.storage_overflow.len())
++        if old is .Some(s) { mutation.was = storage_size(s) }
+     } else {
+         // Only a clear compacts the vector. Other origins keep their order.
+         h.tools.storage_overflow.retain { prior => prior.origin != origin }
+--- a/engine/web/storage_notify.blood
++++ b/engine/web/storage_notify.blood
+@@ -13,7 +13,7 @@
+     storage_dirty(mut h, area)
+     let noticed = storage_notice(mut h,area,key,old,value)
+     if h.tools.on && !h.platform.areas[area].session {
+-        storage_mutation(mut h,area,key,value,noticed)
++        storage_mutation(mut h,area,key,old,value,noticed)
+     }
+     if !h.o.scripts || h.documents() <= 1 { return }
+     let sender = h.at
 --- a/engine/web/storage_shared.blood
 +++ b/engine/web/storage_shared.blood
-@@ -0,0 +1,203 @@
+@@ -0,0 +1,285 @@
 +/// `localStorage` that all pages share, kept by somebody outside of them. Scripts read and write a copy that is here,
 +/// as they always did. What they write goes out by itself and what others wrote comes in, both as `net.StorageNews`.
 +/// Off unless `Tools.storage_shared`, and then `Tools.on` has to be too. Added by lood.
 +namespace web
 +
-+/// The name of a store whose keeper has nothing for this page. What the page keeps there is its own.
++/// The name of a store whose keeper has nothing for this page. What the page keeps there is its own, until a new
++/// document asks again and is given something.
 +priv const NOT_SHARED: str = "-"
 +/// No message is much longer than this, and none has more changes: whoever keeps the storage has others to serve.
 +priv const STORAGE_MESSAGE: u64 = 2_097_152
@@ -350,6 +527,7 @@
 +    let era = ""
 +    let b = std.bytes.Bytes.new()
 +    let count: u64 = 0
++    order_storage(mut h.tools)
 +    let all = h.take_storage_mutations()
 +    let private = false
 +    for i in 0..all.len() {
@@ -366,7 +544,6 @@
 +            b = net.storage_head(.Wrote, h.tools.storage_serial)
 +            net.put_storage_names(mut b, origin, era, url)
 +        }
-+        if all[i].remove_first { net.put_storage_op(mut b, all[i].key, .None, .None); count += 1 }
 +        net.put_storage_op(mut b, all[i].key, .None, all[i].value)
 +        count += 1
 +        // From here on only the name matters, and which message it was in.
@@ -378,6 +555,44 @@
 +    let was = h.tools.storage_mine.len()
 +    if was == 0 { h.tools.storage_mine = move all } else { h.tools.storage_mine.append_move(move all) }
 +    if h.tools.storage_mine.len() / STORAGE_MINE > was / STORAGE_MINE { tidy_storage(mut h.tools) }
++}
++
++/// Of very much only how each key ended is said, where it first came. There a long value can stand before the removal
++/// that made room for it, maybe in another message, and whoever keeps the storage has no room for both. So first comes
++/// what is removed, then what takes no more room than before, and then the rest, where what is new stays in its order.
++priv fn order_storage(mut t: Tools) {
++    // Mostly they stand like that already: the first that needs more room is behind the last that doesn't.
++    let first = std.u64.MAX
++    let last: u64 = 0
++    for m in t.storage_overflow {
++        let (goes, grows) = storage_turn(m)
++        if grows { first = std.num.min(first, m.sequence) }
++        if goes || !grows { last = std.num.max(last, m.sequence + 1) }
++    }
++    if last <= first { return }
++    let all = std.mem.take(mut t.storage_overflow)
++    all.sort_by({ a, b => a.sequence.cmp(b.sequence) })
++    let less: Vec<StorageMutation> = []
++    let more: Vec<StorageMutation> = []
++    for m in move all {
++        let (goes, grows) = storage_turn(m)
++        if goes && grows {
++            let (origin, url) = (m.origin.clone(), m.url.clone())
++            t.storage_overflow.push(StorageMutation { origin, url, key: m.key.clone(), value: .None })
++        }
++        m.remove_first = false
++        if grows { more.push(move m) } else if goes { t.storage_overflow.push(move m) } else { less.push(move m) }
++    }
++    t.storage_overflow.append_move(move less)
++    t.storage_overflow.append_move(move more)
++    // They stand as they are to go.
++    t.storage_sequence = 0
++}
++
++/// Whether something is removed, and whether something needs more room than what was there.
++priv fn storage_turn(m: StorageMutation) -> (bool, bool) {
++    let .Some(v) = m.value else { return (true, false) }
++    (m.remove_first, m.was == 0 || storage_size(v) > m.was)
 +}
 +
 +/// Nobody may say for a long time that something is kept. Until then only the last that was written under a name
@@ -403,32 +618,69 @@
 +    h.io.send(.WsSend { id: net.STORE, text: false, bytes: std.bytes.Bytes.into_vec(move b) })
 +}
 +
-+/// The copy of an origin that a script asks for the first time. It waits for that as `document.cookie` does; what comes
-+/// later is put into the copy then.
-+priv fn storage_fetch(mut h: Host, origin: str) -> StorageData {
++/// Ask for the copy of an origin, unless that was done. Where there was nothing for this page it asks again: whoever
++/// keeps the storage may be another one by now, and know it. Answers whether anything will come.
++priv fn ask_storage(mut h: Host, origin: str) -> bool {
++    let era = h.tools.storage_eras.lookup(origin)
++    if era is .Some(name) && name != NOT_SHARED { return true }
 +    // What never came over the network is nobody else's business.
-+    if h.io.waker.is_none() || !(origin.starts_with("http://") || origin.starts_with("https://")) {
-+        h.tools.storage_eras.insert(base.own(origin), base.own(NOT_SHARED))
-+        return StorageData {}
++    let far = h.io.waker.is_some() && (origin.starts_with("http://") || origin.starts_with("https://"))
++    if era.is_none() { h.tools.storage_eras.insert(base.own(origin), base.own(if far { "" } else { NOT_SHARED })) }
++    if far { say_storage(h, net.StorageNews { word: .Ask, origin: base.own(origin) }.bytes()) }
++    far
++}
++
++/// The document listens for what others write. It hears of that only when there is a copy, and maybe none of its
++/// scripts ever looks at one. Nobody waits for it here.
++priv fn want_storage(mut h: Host) {
++    if !h.tools.storage_shared || h.platform.realm.worker_cls != 0 { return }
++    let origin = frame_origin(h, h.at)
++    let _ = ask_storage(mut h, origin)
++}
++
++/// The copy of an origin that a script looks at for the first time. It waits for that as `document.cookie` does; what
++/// comes later is put into the copy then. `None` when nothing came, or nothing is there for this page.
++priv fn storage_fetch(mut h: Host, origin: str) -> Option<StorageData> {
++    if !ask_storage(mut h, origin) { return .None }
++    // When somebody listened before, the answer may be here already.
++    for i in 0..h.backlog.len() {
++        if !storage_about(h.backlog[i], origin) { continue }
++        if move (try h.backlog.remove(i)) is .Ok(e) { return storage_arrives(mut h, e) }
 +    }
-+    say_storage(h, net.StorageNews { word: .Ask, origin: base.own(origin) }.bytes())
 +    let stop = std.num.min(h.deadline, now() + 2_000_000_000)
 +    loop {
-+        let .Some(e) = h.io.next_until(stop) else { return StorageData {} }
-+        if e is .WsMessage { id, bytes, .. } && id == net.STORE
-+            && net.read_storage_head(bytes) is .Some((about, _)) && about.origin == origin {
-+            return storage_arrives(mut h, bytes)
-+        }
++        let .Some(e) = h.io.next_until(stop) else { return .None }
++        if storage_about(e, origin) { return storage_arrives(mut h, e) }
 +        // Also what is told of other origins: some of that may wait there already, and has to come first.
 +        h.backlog.push(move e)
 +    }
 +}
 +
-+priv fn storage_arrives(mut h: Host, bytes: [u8]) -> StorageData {
++/// As `storage_fetch`, for a document that is new where there was nothing for this page before.
++priv fn storage_again(mut h: Host, origin: str) -> Option<StorageData> {
++    if (h.tools.storage_eras.lookup(origin) ?? "") != NOT_SHARED { return .None }
++    // What was written up to now was for the page's own.
++    h.publish_storage()
++    storage_fetch(mut h, origin)
++}
++
++priv fn storage_about(e: net.Event, origin: str) -> bool {
++    e is .WsMessage { id, bytes, .. } && id == net.STORE && net.read_storage_head(bytes) is .Some((about, _))
++        && about.origin == origin
++}
++
++priv fn storage_arrives(mut h: Host, e: net.Event) -> Option<StorageData> {
++    let .WsMessage { bytes, .. } = e else { return .None }
 +    took_storage(mut h, bytes.len())
-+    let .Some(s) = net.read_storage_news(bytes) else { return StorageData {} }
-+    h.tools.storage_eras.insert(s.origin.clone(), if s.word is .Whole { s.era.clone() } else { base.own(NOT_SHARED) })
-+    storage_of(s.ops)
++    let .Some(s) = net.read_storage_news(bytes) else { return .None }
++    storage_begins(mut h, s)
++}
++
++/// The first that is said of an origin is all there is, or that there is nothing for this page.
++priv fn storage_begins(mut h: Host, s: net.StorageNews) -> Option<StorageData> {
++    let refused = s.word is .Refused
++    h.tools.storage_eras.insert(s.origin.clone(), if refused { base.own(NOT_SHARED) } else { s.era.clone() })
++    if refused { .None } else { .Some(storage_of(s.ops)) }
 +}
 +
 +priv fn storage_of(ops: Vec<net.StorageOp>) -> StorageData {
@@ -471,7 +723,13 @@
 +    let .Some(s) = net.read_storage_news(bytes) else { return }
 +    let i = h.platform.areas.len()
 +    for j in 0..i { if !h.platform.areas[j].session && h.platform.areas[j].origin == s.origin { i = j; break } }
-+    if i == h.platform.areas.len() { return }
++    if i == h.platform.areas.len() {
++        // Somebody listens, and no script has looked yet. What is there already is no news.
++        if storage_begins(mut h, s) is .Some(data) {
++            h.platform.areas.push(StorageArea { origin: s.origin.clone(), session: false, data })
++        }
++        return
++    }
 +    let was = h.tools.storage_eras.lookup(s.origin) ?? ""
 +    // Another store than the one this copy is of: what was there has been forgotten, and nobody is to hear of it.
 +    let other = s.word is .Forgot || (s.word is .Whole && was != "" && was != s.era)
@@ -531,7 +789,7 @@
 +}
 --- a/net/lood_storage_news_tests.blood
 +++ b/net/lood_storage_news_tests.blood
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,57 @@
 +namespace net
 +
 +priv fn full() -> StorageNews {
@@ -586,10 +844,12 @@
 +    assert storage_space("\x00u16:AAAAAAAA") == 6
 +    assert storage_space("\x00u16:ANg=") == 2 && storage_space("\x00u16:AAAAAA==") == 4
 +    assert storage_space("\x00u16:") == 0
++    // No page that means well writes these.
++    for bad in ["=", "==", "===", "A==", "A=", "===="] { assert storage_space("\x00u16:$bad") <= 3 }
 +}
 --- a/net/storage_news.blood
 +++ b/net/storage_news.blood
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,142 @@
 +/// What a page and whoever keeps `localStorage` for all pages say to each other. The keeper has the truth; every page
 +/// has a copy, to read from without asking. It goes as bytes, where the messages of a WebSocket go. Added by lood.
 +namespace net
@@ -717,10 +977,12 @@
 +}
 +
 +/// How much of its room a page's storage counts for a text: two bytes for each unit of UTF-16. One that couldn't be
-+/// written otherwise is there as its units in base64, behind a mark.
++/// written otherwise is there as its units in base64, behind a mark. A page program in bad hands can send the mark with
++/// anything behind it, so this must be fine with that too.
 +pub fn storage_space(s: str) -> u64 {
 +    if s.starts_with("\x00u16:") {
-+        return (s.len() - 5) / 4 * 3 - (if s.ends_with("==") { 2 } else if s.ends_with("=") { 1 } else { 0 })
++        let filled: u64 = if s.ends_with("==") { 2 } else if s.ends_with("=") { 1 } else { 0 }
++        return ((s.len() - 5) / 4 * 3).saturating_sub(filled)
 +    }
 +    let units: u64 = 0
 +    for i in 0..s.len() {

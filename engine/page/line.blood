@@ -11,7 +11,7 @@ const AGAIN_NS: u64 = 100_000_000
 /// A line that lasted so long was one.
 const SETTLED_NS: u64 = 1_000_000_000
 
-/// So long what the page wrote last may take to get out when the page quits.
+/// So long what the page wrote last may take to be kept when the page quits.
 const LAST_NS: u64 = 500_000_000
 
 const WAKE_LINE: u64 = 1
@@ -214,25 +214,30 @@ fn give_boot(boot: std.sync.Channel<net.Boot>, move b: net.Boot) {
     }
 }
 
-/// The page is at its end. What it wrote last still has to get out.
-fn Line.finish(mut l: Line, mut poller: std.sys.Poller) needs { std.os.Libc, std.sys.Poll } {
-    if !l.up() { return }
-    l.copies.push(mut l.out)
+/// The page is at its end. What it wrote last still has to be kept. When there is no `lood-net` just now, there may be
+/// one in a moment.
+fn Line.finish(mut l: Line, events: std.sync.Sink<net.Event>, mut poller: std.sys.Poller)
+    needs { std.os.Libc, std.sys.Poll } {
     let until = std.perf.now_ns() + LAST_NS
     let evs: Vec<std.sys.PollEvent> = []
-    while l.push(mut poller) && l.out.len() > 0 {
+    loop {
         let now = std.perf.now_ns()
-        if now >= until { return }
+        if !l.alone && !l.up() && now >= l.knock { l.dial(mut poller, now) }
+        if l.up() {
+            l.copies.push(mut l.out)
+            if !l.push(mut poller) { let _ = l.down(mut poller, now) }
+        }
+        if now >= until || (l.copies.is_done() && l.out.len() == 0) { return }
+        let at = if l.up() { until } else { std.num.min(until, std.num.max(l.knock, now)) }
         evs.clear()
-        if (try std.sys.Poll.wait(mut poller, mut evs, .Some(until - now))) is .Err(_) { return }
+        if (try std.sys.Poll.wait(mut poller, mut evs, .Some(at - now))) is .Err(_) { return }
         for e in evs {
-            if e.token.raw != LINE { continue }
-            if e.writable { l.blocked = false }
+            if e.token.raw != LINE || !l.up() { continue }
+            let fine = true
+            if e.writable && l.blocked { l.blocked = false; fine = l.listen(mut poller) }
             // It hears us only as long as it gets rid of what it has to say.
-            if e.readable {
-                if (try l.inbox.read_from_fd_upto(l.fd[0], 1_048_576)) is .Ok(0) { return }
-                l.inbox.clear()
-            } else if e.hangup || e.error { return }
+            if fine && (e.readable || e.hangup || e.error) { fine = l.hear(events) }
+            if !fine { let _ = l.down(mut poller, now) }
         }
     }
 }
@@ -253,7 +258,7 @@ fn Line.run(mut l: Line, own: Own, cmds: std.sync.Channel<net.Cmd>, events: std.
         }
         while move cmds.try_recv() is .Ok(c) {
             let quits = c is .Quit
-            if quits { l.finish(mut poller) }
+            if quits { l.finish(events, mut poller) }
             l.pass(own, events, move c, now)
             if quits { return }
         }
