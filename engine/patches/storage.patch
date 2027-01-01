@@ -291,7 +291,7 @@
 +        s.p.host.deadline = deadline_in(60_000)
 +        let within = "https://b.test^https://a.test"
 +        let there = news(.Whole, 0, [op("k", "within")])
-+        there.origin = within
++        there.origin = within.clone()
 +        s.tell(news(.Whole, 0, [op("k", "home")]))
 +        s.tell(there)
 +        assert s.run("localStorage.k+inside('localStorage.k')") == "homewithin"

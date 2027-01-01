@@ -1349,27 +1349,34 @@ const checks = {
     same('for elsewhere', (await again.store('Ask', p.site('b'), [], { url: 'x' })).word, 'Refused')
   },
 
-  // A frame has what its own origin has, wherever it is shown. One that is nobody's has nothing.
+  // In a page of its own site a frame has what its origin has. In the pages of another site it has what it stored in just
+  // those, and one that is nobody's has nothing.
   async framed(p) {
     await p.start()
-    const a = await p.tab(`${p.site()}/page`)
-    await a.run("localStorage.of = 'a'; await text('/small')")
-    const in_b = `${p.site('b')}/frames?src=${encodeURIComponent(`${p.site()}/obeys`)}`
-    const b = await p.tab(in_b)
+    const around = (who) => `${p.site(who)}/frames?src=${encodeURIComponent(`${p.site()}/obeys`)}`
     const ask = (code) => `return new Promise((r) => { onmessage = (e) => r(e.data)
       document.querySelector('iframe').contentWindow.postMessage(${JSON.stringify(code)}, '*') })`
-    await b.run("localStorage.of = 'b'")
-    await until('the frame to be there', () => b.run(`return Promise.race([new Promise((r) => setTimeout(r, 300, 0)),
-      (async () => { ${ask('1')} })()])`))
-    same('the frame', await b.run(ask('localStorage.of')), 'a')
-    same('above it', await b.run('return localStorage.of'), 'b')
-    await a.run(listening)
+    const there = (t) => until('the frame to be there', () => t.run(`return Promise.race([
+      new Promise((r) => setTimeout(r, 300, 0)), (async () => { ${ask('1')} })()])`))
+    const a = await p.tab(`${p.site()}/page`)
+    await a.run(`localStorage.of = 'a'; ${listening}; await text('/small')`)
+    const [b, c, own] = await Promise.all([p.tab(around('b')), p.tab(around('b')), p.tab(around())])
+    for (const t of [b, c, own]) await there(t)
+    await b.run("localStorage.of = 'b'; await text('/small')")
+    same('a frame at home', await own.run(ask('localStorage.of')), 'a')
+    same('one elsewhere', await b.run(ask('"" + localStorage.of')), 'undefined')
+    for (const t of [c, own]) await t.run(ask("window.got = []; onstorage = (e) => got.push(e.key + e.newValue); 1"))
+    await c.run(ask("localStorage.length; 1"))
     await b.run(ask("localStorage.from = 'the frame'"))
+    await until('the same frame in another tab to hear', async () => await c.run(ask('got.join()')) === 'fromthe frame')
+    await own.run(ask("localStorage.back = 'there'"))
     await a.run(heard(1))
-    same('its site hears', (await a.run('return got')).map((e) => e.slice(0, 3)), [['from', null, 'the frame']])
-    await b.run(ask("window.got = []; onstorage = (e) => got.push(e.newValue); 1"))
-    await a.run("localStorage.back = 'there'")
-    await until('the frame to hear', async () => (await b.run(ask('got.join()'))) === 'there')
+    same('its site hears of what is at home only', (await a.run('return got')).map((e) => e.slice(0, 3)),
+      [['back', null, 'there']])
+    same('and has that', await a.run('return Object.entries(localStorage)'), [['of', 'a'], ['back', 'there']])
+    same('the frame has its own', await c.run(ask('JSON.stringify(localStorage)')), '{"from":"the frame"}')
+    same('and heard nothing else', await c.run(ask('got.join()')), 'fromthe frame')
+    same('above it', await b.run('return Object.entries(localStorage)'), [['of', 'b']])
     const said = await b.run(`const f = document.createElement('iframe'); f.sandbox = 'allow-scripts'
       return new Promise((r) => { onmessage = (e) => r(e.data); f.srcdoc = "<script>" +
         "let t; try { t = String(localStorage.length) } catch (e) { t = e.name } parent.postMessage(t, '*')<\/script>"
@@ -1377,28 +1384,42 @@ const checks = {
     same('a frame of nobody', said, 'SecurityError')
   },
 
-  // Forgetting a site takes it from the disk, and from those that have it in a frame, which don't hear of it.
+  // Forgetting a site takes it from the disk, and from those that have it in a frame, which don't hear of it. What it
+  // stored in the pages of others goes too, and what others stored in its own.
   async unstored(p) {
     await p.start()
     const a = await p.tab(`${p.site()}/page`), w = await p.raw({ v: 1, role: 'window' })
     await a.run("localStorage.of = 'a'; await text('/small')")
-    const b = await p.tab(`${p.site('b')}/frames?src=${encodeURIComponent(`${p.site()}/obeys`)}`)
+    const framed = `${p.site('b')}/frames?src=${encodeURIComponent(`${p.site()}/obeys`)}`
+    const [b, other] = await Promise.all([p.tab(framed), p.tab(framed)])
     await b.run("localStorage.of = 'b'; await text('/small')")
     const ask = (code) => `return Promise.race([new Promise((r) => setTimeout(r, 1000, 0)), new Promise((r) => {
       onmessage = (e) => r(e.data)
       document.querySelector('iframe').contentWindow.postMessage(${JSON.stringify(code)}, '*') })])`
-    await until('the frame', () => b.run(ask("window.got = []; onstorage = (e) => got.push(e.key); localStorage.of")))
+    for (const t of [b, other]) {
+      await until('the frame', () => t.run(ask("window.got = []; onstorage = (e) => got.push(e.key); 1")))
+    }
+    await b.run(ask("localStorage.within = 'b'"))
+    await until('the other frame to have it', async () => await other.run(ask('"" + localStorage.within')) === 'b')
     a.close()
+    const files = () => fs.readdirSync(p.storage).map((f) => fs.readFileSync(path.join(p.storage, f), 'utf8'))
+    same('how many there are', files().length, 3)
     same('the answer', await w.forget(p.host()), { ok: true })
-    const kept = () => fs.readdirSync(p.storage).map((f) => fs.readFileSync(path.join(p.storage, f), 'utf8')).join('')
-    holds('nothing of it is on the disk', !kept().includes(p.host()))
-    holds('the other one is', kept().includes(p.host('b')))
-    await until('the frame to have nothing', async () => await b.run(ask('"" + localStorage.length')) === '0')
-    same('it heard nothing', await b.run(ask('"" + got.length')), '0')
-    same('the other one is there', await b.run('return localStorage.of'), 'b')
+    holds('nothing of it is on the disk', !files().join('').includes(p.host()))
+    holds('the other one is', files().join('').includes(p.host('b')))
+    for (const t of [b, other]) {
+      await until('the frame to have nothing', async () => await t.run(ask('"" + localStorage.length')) === '0')
+    }
+    same('who wrote heard nothing', await b.run(ask('"" + got.length')), '0')
+    same('the other one heard of no end', await other.run(ask('got.join()')), 'within')
+    same('the one above is there', await b.run('return localStorage.of'), 'b')
     await b.run(ask("localStorage.again = '1'"))
+    await until('it to begin anew', async () => await other.run(ask('JSON.stringify(localStorage)')) === '{"again":"1"}')
     const c = await p.tab(`${p.site()}/page`)
-    await until('it to begin anew', async () => await c.run('return Object.entries(localStorage).join()') === 'again,1')
+    await c.run("localStorage.home = '1'; await text('/small')")
+    same('how many there are then', files().length, 3)
+    same('the one around is forgotten', await w.forget(p.host('b')), { ok: true })
+    same('only what is at home is left', files().map((t) => /"home"/.test(t)), [true])
     await p.kill()
     await p.start()
     const v = await p.raw({ v: 1, role: 'window' })
