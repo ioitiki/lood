@@ -286,13 +286,43 @@ test "when the disk doesn't take the new file, the old one is there and it is tr
         j.write(5)
         assert j.renew(std.bytes.of_str("ONE\n"), 6)
         // The thread gives up like this.
-        std.os.unlink_bytes_quiet(std.bytes.of_str("$path.new"))
+        let _ = try std.os.rename("$path.new", "$path.failed")
         j.note("two")
         j.write(7)
-        assert j.lame && !j.beside && whole(path) == "one\n\n"
+        assert j.lame && !j.beside && whole(path) == "one\n\n" && whole("$path.failed") == ""
         assert !j.overdue(8) && j.overdue(7 + RETRY_EVERY)
         assert j.renew(std.bytes.of_str("ONE\ntwo\n"), 9) && !j.lame && j.beside
         j.close()
+    }) }
+}
+
+test "a line that the new file got in the moment it was moved does no harm" {
+    provide { std.sys.Host, std.os.Libc } { with_folder({ dir =>
+        let path = "$dir/f"
+        let asks = std.sync.Channel.unbounded<str>()
+        let j = one_of_many(path)
+        j.note("one")
+        j.write(5)
+        assert j.renew(std.bytes.of_str("ONE\n"), 6)
+        j.tick(7, asks)
+        synced(asks)
+        // It is there twice then.
+        let _ = try add_to(path, std.bytes.of_str("two\n"), 0)
+        j.note("two")
+        j.write(8)
+        assert !j.lame && !j.beside && whole(path) == "ONE\ntwo\ntwo\n"
+        // One that can't be put in its place says so.
+        assert j.renew(std.bytes.of_str("TWO\n"), 9)
+        std.os.unlink_bytes_quiet(std.bytes.of_str(path))
+        let _ = try std.os.mkdir(path, 0o700)
+        j.tick(10, asks)
+        synced(asks)
+        assert whole("$path.failed") == "TWO\n"
+        j.look(9 + SYNC_EVERY)
+        assert j.lame && whole("$path.failed") == ""
+        let _ = try std.os.rmdir(path)
+        j.close()
+        asks.release()
     }) }
 }
 

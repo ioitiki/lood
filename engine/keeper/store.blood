@@ -68,7 +68,8 @@ fn Store.open(profile: str) -> Store needs { std.os.Libc } {
     }
     for e in std.os.list_dir(s.dir) ?? [] {
         // What a new file has, the old one has too.
-        if e.name.ends_with(NEW) || e.name.ends_with(UNDONE) || e.name.contains(".blood-tmp-") {
+        let left = [NEW, UNDONE, FAILED].any({ end => e.name.ends_with(end) }) || e.name.contains(".blood-tmp-")
+        if left {
             std.os.unlink_bytes_quiet(std.bytes.of_str(std.path.join(s.dir, e.name)))
         } else if e.name.len() == 64 { s.unseen.push(e.name.clone()) }
     }
@@ -361,7 +362,7 @@ priv fn Store.trim(mut s: Store, but: u64) needs { std.os.Libc, std.sys.Fs, std.
 priv fn Store.unlink(mut s: Store, name: str) -> bool needs { std.os.Libc } {
     let path = std.path.join(s.dir, name)
     // The new one first: otherwise it could take the place of the old one in between.
-    std.os.unlink_bytes_quiet(std.bytes.of_str("$path$NEW"))
+    for end in [NEW, FAILED] { std.os.unlink_bytes_quiet(std.bytes.of_str("$path$end")) }
     let gone = match try std.os.unlink(path) { .Ok(_) => true, .Err(e) => e.code == std.os.ENOENT }
     if gone && s.files.remove(name) is .Some(f) { s.filed -= f.size }
     gone

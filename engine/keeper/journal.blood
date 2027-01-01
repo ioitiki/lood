@@ -37,9 +37,11 @@ const RETRY_EVERY: u64 = 30_000_000_000
 /// The same for one of many, of which there may be thousands.
 const SMALL_ROOM: u64 = 262_144
 
-/// What the end of a new file's name is while it is written, and then until it takes the place of the old one.
+/// What the end of a new file's name is while it is written, and then until it takes the place of the old one. The last
+/// is for one that the disk didn't take.
 const UNDONE: str = ".undone"
 const NEW: str = ".new"
+const FAILED: str = ".failed"
 
 /// One that keeps nothing.
 fn Journal.none() -> Journal {
@@ -192,10 +194,7 @@ fn Journal.is_quiet(j: Journal) -> bool {
 /// The new file isn't beside the old one any more. Either it has taken its place, or the disk didn't take it.
 priv fn Journal.moved(mut j: Journal, now: u64) needs { std.os.Libc, std.sys.Stdio } {
     j.beside = false
-    let fd = std.os.open(j.path, std.os.O_RDONLY, 0) catch { e => { j.fail_at(now, e.message()); return } }
-    let size = try fd.lseek(0, std.os.SEEK_END)
-    std.os.close_quiet(move fd)
-    if !(size is .Ok(n) && n == j.size) { j.fail_at(now, "it could not be written anew") }
+    if (try std.os.unlink("${j.path}$FAILED")) is .Ok(_) { j.fail_at(now, "it could not be written anew") }
 }
 
 /// Open the file as it is to add to it.
@@ -242,7 +241,7 @@ fn Journal.close(move j: Journal) needs { std.os.Libc } {
 }
 
 /// The thread that syncs. Another descriptor of the same file will do. A new file takes the place of the old one once
-/// it is on the disk, or else it is gone.
+/// it is on the disk, or else it gets the name of one that failed.
 fn sync_files(paths: std.sync.Channel<str>) needs { std.os.Libc } {
     while move (try paths.recv()) is .Ok(path) {
         if path.ends_with(NEW) {
@@ -252,7 +251,7 @@ fn sync_files(paths: std.sync.Channel<str>) needs { std.os.Libc } {
                 std.os.close_quiet(move fd)
                 synced?
                 std.os.rename(path, to)? }
-            if made is .Err(_) { std.os.unlink_bytes_quiet(std.bytes.of_str(path)) }
+            if made is .Err(_) { let _ = try std.os.rename(path, "$to$FAILED") }
             let _ = try std.os.sync_dir(std.path.parent(to) ?? "")
             continue
         }
