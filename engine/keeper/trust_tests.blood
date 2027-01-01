@@ -107,6 +107,19 @@ test "a request under a page that isn't there is a stranger's" {
     assert d.top == "" && d.above.is_empty()
 }
 
+test "what comes into a frame is in a page, and has to say in which" {
+    let t = Trust {}
+    let _ = t.delivered(KEY, .Document, "https://a.test/")
+    let _ = t.delivered(KEY, .Document, "https://f.test/")
+    // The frame itself asks for where it goes next. That its site has been on top here before doesn't say what is now.
+    let r = net.Request { url: "https://f.test/", dest: .Frame, mode: .Navigate, referrer: "https://f.test/" }
+    t.judge(mut r)
+    assert r.top == NOWHERE && r.above == [NOWHERE]
+    let s = net.Request { url: "https://f.test/", dest: .Frame, referrer: "https://f.test/", top: "https://f.test/" }
+    t.judge(mut s)
+    assert s.top == "https://f.test/" && s.above.is_empty()
+}
+
 test "a script sees cookies only where the page is" {
     let t = Trust {}
     let _ = t.delivered(KEY, .Document, "https://a.test/")
