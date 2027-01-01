@@ -1078,7 +1078,25 @@
      io.soon(io.jobs[ji].idle_ns)
  }
  
-@@ -203,18 +212,18 @@
+@@ -193,9 +202,15 @@
+ priv fn Io.cookie_rel(io: Io, ji: u64) -> SiteRel {
+     if !io.jobs[ji].req.above.is_empty() && strangers(io.jobs[ji].url, io.jobs[ji].req.above) { return .Cross }
+     if !io.jobs[ji].req.top.is_empty() {
+-        if (try std.url.parse(io.jobs[ji].req.top)).ok() is .Some(t) { return std.num.max(io.jobs[ji].rel, site_rel(t, io.jobs[ji].url)) }
++        if (try std.url.parse(io.jobs[ji].req.top)).ok() is .Some(t) { return std.num.max(io.asker_rel(ji), site_rel(t, io.jobs[ji].url)) }
+     }
+-    io.jobs[ji].rel
++    io.asker_rel(ji)
++}
++
++/// How who asks relates to the address that is asked now. Where the request has been before doesn't count, as in Chrome:
++/// a sign-in that goes to another site and comes back is at home again.
++priv fn Io.asker_rel(io: Io, ji: u64) -> SiteRel {
++    match io.jobs[ji].page { .Some(p) => site_rel(p, io.jobs[ji].url), .None => io.jobs[ji].rel }
+ }
+ 
+ priv fn cookie_top(req: Request, u: std.url.Url) -> str {
+@@ -203,18 +218,18 @@
      if req.top.is_empty() { req.referrer.clone() } else { req.top.clone() }
  }
  
@@ -1106,7 +1124,7 @@
  }
  
  pub fn Io.job_headers(mut io: Io, ji: u64, h2: bool) -> Vec<net.Header> {
-@@ -231,16 +240,24 @@
+@@ -231,16 +246,24 @@
      let origin = io.job_origin(ji)
      if io.jobs[ji].preflight { return io.preflight_headers(ji, origin) }
      let cookie = ""
@@ -1133,7 +1151,7 @@
  }
  
  /// Take a job off its connection. An HTTP/1.1 connection in the middle of an answer is lost.
-@@ -337,6 +354,7 @@
+@@ -337,6 +360,7 @@
      needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
      let ji = j.to_u64()
      io.job_alive(ji)
@@ -1141,7 +1159,7 @@
      if io.jobs[ji].preflight {
          match io.preflight_answer(ji, status, headers) {
              .None => {
-@@ -396,7 +414,9 @@
+@@ -396,7 +420,9 @@
          if (std.num.parse_u64(n) ?? 0) > io.config.max_body { io.job_fail(j, .TooLarge, "the answer is larger than allowed ($n bytes)"); return false }
      }
      if status != 204 && status != 304 && io.jobs[ji].method != "HEAD" && has_header(headers, "content-encoding") {
@@ -1152,7 +1170,7 @@
      }
      io.jobs[ji].status = status
      io.jobs[ji].phase = .Body
-@@ -407,6 +427,9 @@
+@@ -407,6 +433,9 @@
      true
  }
  
@@ -1162,7 +1180,7 @@
  /// Whether what the page gets is a CORS-opaque answer.
  priv fn Io.job_opaque(io: Io, ji: u64) -> bool { io.jobs[ji].req.mode == .NoCors && io.jobs[ji].rel != .Same }
  
-@@ -455,7 +478,7 @@
+@@ -455,7 +484,7 @@
      io.emit(.Head { id: io.jobs[ji].id, head: net.Head {
          navigation_referrer: move referrer, timing: move timing, wire: move wire, status, status_text: net.own(reason), url: io.jobs[ji].url.text.clone(), redirected: io.jobs[ji].hops > 0
          headers: move list, protocol: net.own(protocol), opaque: io.job_opaque(ji), cors:io.jobs[ji].cors, cookies: io.jobs[ji].cookies
@@ -1171,7 +1189,7 @@
      } })
  }
  
-@@ -470,7 +493,7 @@
+@@ -470,7 +499,7 @@
          if bytes.len() > io.config.max_body || io.jobs[ji].total > io.config.max_body - bytes.len() { io.job_fail(j, .TooLarge, "the answer is larger than allowed"); return }
          io.jobs[ji].total += bytes.len()
          io.cache_body(ji, bytes)
@@ -1180,7 +1198,7 @@
              let v: Vec<u8> = []
              v.push_bytes(bytes)
              io.emit(.Data { id: io.jobs[ji].id, bytes: move v })
-@@ -524,7 +547,7 @@
+@@ -524,7 +553,7 @@
      io.job_free(j)
  }
  
@@ -1189,7 +1207,7 @@
      let ji = j.to_u64()
      io.jobs[ji].hops += 1
      if io.jobs[ji].hops > io.config.max_redirects { io.job_fail(j, .TooManyRedirects, "the server redirected more than ${io.config.max_redirects} times"); return }
-@@ -553,7 +576,9 @@
+@@ -553,7 +582,9 @@
      let next = origin_of(to)
      if from != next {
          io.jobs[ji].req.cookies = .None
@@ -2874,7 +2892,7 @@
 +}
 --- a/netio/lood_requests_tests.blood
 +++ b/netio/lood_requests_tests.blood
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,144 @@
 +/// What goes out with a request: which cookies, and from which addresses.
 +namespace net
 +
@@ -2888,12 +2906,12 @@
 +    io_open(config, sink, boot)?
 +}
 +
-+/// The cookies that would go out with this request.
-+priv fn cookies_for(mut io: Io, move req: Request) -> str fails { std.Malformed } {
++/// The cookies that would go out with this request. It may have been sent from elsewhere.
++priv fn cookies_for(mut io: Io, move req: Request, been: SiteRel = .Same) -> str fails { std.Malformed } {
 +    let page: Option<std.url.Url> = if req.referrer.is_empty() { .None } else { (try std.url.parse(req.referrer)).ok() }
 +    let url = std.url.parse(req.url)?
 +    let job = Job { method: if req.method.is_empty() { "GET" } else { req.method.clone() }, req: move req, page: move page, url: move url, phase: .Waiting }
-+    if job.page is .Some(p) { job.rel = site_rel(p, job.url) }
++    if job.page is .Some(p) { job.rel = std.num.max(been, site_rel(p, job.url)) }
 +    let j = io.job_place(move job)
 +    let sent = io.job_headers(j.to_u64(), false)
 +    io.job_free(j)
@@ -2999,6 +3017,24 @@
 +        let above: Vec<str> = if between == "" { [] } else { [net.own(between)] }
 +        let (rel, frame, inside) = ws_scope(u, origin, top, above)
 +        assert jar.header(u, rel, false, 10, false, frame, inside) == (if want == "all" { net.own(all) } else { net.own(want) })
++    }
++}
++
++test "a request that comes back from another site has the cookies of the one that asks" {
++    provide { std.sys.Host } {
++        let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
++        defer events.release()
++        let io = quiet_io(Config {}, events)?
++        defer io.close()
++        io.unix = 1000
++        for line in ["plain=1", "strict=1; SameSite=Strict", "none=1; SameSite=None; Secure"] { io.jar.set_line(std.url.parse("https://a.test/")?, line, .Http, .Same, true, 10) }
++        let ask = Request { url: "https://a.test/x", dest: .Image, referrer: "https://a.test/" }
++        assert cookies_for(mut io, ask.clone(), .Cross)? == "plain=1; strict=1; none=1"
++        assert cookies_for(mut io, Request { dest: .Frame, mode: .Navigate, top: "https://a.test/", ..ask.clone() }, .Cross)? == "plain=1; strict=1; none=1"
++        // Somebody else is on top, or between, or asks.
++        assert cookies_for(mut io, Request { top: "https://b.test/", ..ask.clone() }, .Cross)? == "none=1"
++        assert cookies_for(mut io, Request { top: "https://a.test/", above: ["https://b.test/"], ..ask.clone() }, .Cross)? == "none=1"
++        assert cookies_for(mut io, Request { referrer: "https://b.test/", ..move ask })? == "none=1"
 +    }
 +}
 --- a/netio/lood_shared_tests.blood
