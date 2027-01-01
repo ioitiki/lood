@@ -302,6 +302,19 @@ class Place {
     const all = fs.readdirSync(at, { recursive: true }).filter((f) => f.endsWith('.response'))
     return all.map((f) => JSON.parse(fs.readFileSync(path.join(at, f), 'utf8').split('\n')[0]))
   }
+  // Put an answer from each of these addresses into the cache, as somebody has them who has used it for a while.
+  // Answers where they are.
+  fill(urls) {
+    const at = path.join(this.dir, 'http'), body = Buffer.alloc(5000, 'x')
+    for (let i = 0; i < 256; i++) fs.mkdirSync(path.join(at, i.toString(16).padStart(2, '0')), { recursive: true })
+    return urls.map((url) => {
+      const name = createHash('sha256').update(url).digest('hex')
+      const file = path.join(at, name.slice(0, 2), `${name}.response`)
+      const head = { url, reason: 'OK', stored: 1, headers: [], vary: [], until: 2, disk: true }
+      fs.writeFileSync(file, `${JSON.stringify(head)}\n${body}`)
+      return file
+    })
+  }
   async tab(url, o = {}) { const t = new Tab(this, o); this.tabs.push(t); await t.open(url, o.by); return t }
   raw(hello) { return Raw.open(this.sock, hello) }
   async end() {
@@ -990,12 +1003,18 @@ const checks = {
     await signIn(b)
     await inside("localStorage.token = 'inside'")
     await raw.visit(`${near}/set?c=near%3D1`)
+    // What the other site keeps in the pages of this one.
+    await raw.visit(`${p.site()}/page`)
+    const shown = (url) => raw.get(p.site('b') + url, { dest: 'Image', mode: 'NoCors', referrer: `${p.site()}/page` })
+    await shown('/set?c=shown%3D1%3B Secure%3B SameSite%3DNone%3B Partitioned')
+    same('it has it there', (await shown('/who')).text, 'shown=1')
 
     await after('the word of nobody', clear('cookies, storage, "cookie", "STORAGE"'), both)
     await after('an answer without credentials', clear('"*"'), both, "{ credentials: 'omit' }")
     same('all of this so far', (await raw.visit(`${near}/who`)).text, 'near=1')
     await after('cookies, also one that comes with it', clear('"cookies"', '&c=late%3D1'), ['', 'here'])
     same('those of the whole site', (await raw.visit(`${near}/who`)).text, '')
+    same('but not what another one has there', (await shown('/who')).text, 'shown=1')
     same('a frame elsewhere', await inside('String(localStorage.token)'), 'inside')
     await after('what is stored', clear('"executionContexts", "storage"'), [all, 'undefined'])
     same('in a frame elsewhere too', await inside('String(localStorage.token)'), 'undefined')
@@ -1073,18 +1092,71 @@ const checks = {
     // What was said before it has come by then.
     const settled = async () => { for (const w of [one, two, three]) await w.one(KIND.order, { op: 'dance' }) }
     const told = () => [one, two, three, page].map((w) => w.signed.map(([id, s]) => `${id} ${s.site}`))
+    const follow = async (w, site) => {
+      const n = w.signed.length
+      await until('word of it', () => w.signed.length > n)
+      return w.forget(site, { again: true })
+    }
     await page.visit(`${p.site()}/in`)
+    const others = [two, three].map((w) => follow(w, p.host()))
     same('the answer', await one.forget(p.host().toUpperCase()), { ok: true })
     await settled()
     same('who was told', told(), [[], [`0 ${p.host()}`], [`0 ${p.host()}`], []])
     await page.visit(`${p.site()}/in`)
+    same('the answers to the others', await Promise.all(others), [{ ok: true }, { ok: true }])
     same('the answer to another', await two.forget(p.host(), { again: true }), { ok: true })
     same('what it did', (await page.visit(`${p.site()}/who`)).text, '')
     await settled()
     same('nobody hears of that', told(), [[], [`0 ${p.host()}`], [`0 ${p.host()}`], []])
+    const all = [one, three].map((w) => follow(w, ''))
     same('the answer for all', await two.forget('', { again: false }), { ok: true })
-    await settled()
+    await Promise.all(all)
     same('who was told of all', told(), [['0 '], [`0 ${p.host()}`], [`0 ${p.host()}`, '0 '], []])
+  },
+
+  // A window hears that somebody is signed out, and has pages again, once the others have ended theirs. Sooner those
+  // could sign in again what comes new, or what they forget would be what that has just got. The others come after it.
+  async follows(p) {
+    await p.start()
+    const window = () => p.raw({ v: 1, role: 'window' })
+    const [one, two, old, now] = [await window(), await window(), await p.raw(), await p.raw()]
+    const answer = (w, site, more) => {
+      const a = { at: 0 }, began = performance.now()
+      a.there = w.forget(site, more).then((r) => { a.at = performance.now() - began; return r })
+      return a
+    }
+    for (const site of [p.host(), '']) {
+      await old.visit(`${p.site()}/in`)
+      const n = two.signed.length, first = answer(one, site)
+      await until('word of it', () => two.signed.length > n)
+      same('signed out at once', (await old.visit(`${p.site()}/who`)).text, '')
+      await old.cookie(`${p.site()}/`, 'token=ada; Path=/; Max-Age=9999')
+      await sleep(150)
+      same('nobody begins while a page can do that', first.at, 0)
+      const second = answer(two, site, { again: true })
+      same('the answer', await first.there, { ok: true })
+      await sleep(150)
+      same('the other one waits for the first', second.at, 0)
+      // To be sent on isn't to be there.
+      const moved = `${p.site()}/move?to=/who`
+      await now.get(moved, { dest: 'Document', mode: 'Navigate', redirect: 'Manual' })
+      await sleep(150)
+      same('nor is the first one there yet', second.at, 0)
+      await now.visit(`${p.site()}/set?c=sid%3Dnew`)
+      same('the answer to the other', await second.there, { ok: true })
+      holds(`the other one waited ${second.at.toFixed(0)} ms, not for a page`, second.at < 1900)
+      same('only what came first is there', (await now.visit(`${p.site()}/who`)).text, 'sid=new')
+    }
+    // One that hangs, and one that goes.
+    const hung = answer(one, p.host())
+    same('the answer though one hangs', await hung.there, { ok: true })
+    holds(`it came after ${hung.at.toFixed(0)} ms`, hung.at > 1000 && hung.at < 4500)
+    const n = two.signed.length, left = answer(one, p.host())
+    await until('word of it', () => two.signed.length > n)
+    two.close()
+    same('the answer though one has gone', await left.there, { ok: true })
+    holds(`it came after ${left.at.toFixed(0)} ms, and not when that one went`, left.at < 1900)
+    same('the answer when there is no other', await one.forget(''), { ok: true })
   },
 
   // What a page has said before somebody signs out comes before that, also when it has gone since and has said a lot.
@@ -1168,14 +1240,7 @@ const checks = {
 
   // Thousands of files are looked into for it. Nobody else waits for that.
   async meanwhile(p) {
-    const at = path.join(p.dir, 'http'), body = Buffer.alloc(5000, 'x')
-    for (let i = 0; i < 256; i++) fs.mkdirSync(path.join(at, i.toString(16).padStart(2, '0')), { recursive: true })
-    for (let i = 0; i < 6000; i++) {
-      const name = createHash('sha256').update(`${i}`).digest('hex')
-      const url = `https://${i % 3 ? 'other' : 'gone'}.test/${i}`
-      const head = { url, reason: 'OK', stored: 1, headers: [], vary: [], until: 2, disk: true }
-      fs.writeFileSync(path.join(at, name.slice(0, 2), `${name}.response`), `${JSON.stringify(head)}\n${body}`)
-    }
+    p.fill(Array.from({ length: 6000 }, (_, i) => `https://${i % 3 ? 'other' : 'gone'}.test/${i}`))
     await p.start()
     const a = await p.raw(), w = await p.raw({ v: 1, role: 'window' })
     await a.visit(`${p.site()}/small`)
@@ -1193,6 +1258,48 @@ const checks = {
     holds(`only ${n} answers came meanwhile`, n > 3)
     p.note = `6000 files took ${(over - began).toFixed(0)} ms, and ${n} answers came meanwhile, each after `
       + `${middle(took).toFixed(1)} ms, ${Math.max(...took).toFixed(0)} ms at most`
+  },
+
+  // Sites may want their copies gone as well, and a page can ask hundreds of them. Nobody who signs out waits for that,
+  // nor does the next `lood-net`. What came after a site has said it goes too when it says it again.
+  async clearing(p) {
+    const others = p.fill(Array.from({ length: 8000 }, (_, i) => `https://other.test/${i}`))
+    const own = p.fill(Array.from({ length: 60 }, (_, i) => `${p.site(`n${i}`)}/old`))
+    await p.start()
+    const a = await p.raw(), w = await p.raw({ v: 1, role: 'window' })
+    await a.visit(`${p.site()}/page`)
+    const from = { referrer: `${p.site()}/page`, top: `${p.site()}/page` }, image = { dest: 'Image', mode: 'NoCors' }
+    const clear = (n, i) => a.get(`${p.site(n)}/clear?what="cache"&${i}`, { ...from, ...image })
+    const timed = async (what) => { const t = performance.now(); return [await what(), performance.now() - t] }
+    const out = (n) => timed(() => w.forget(p.host(n)))
+
+    const kept = '/kept?cc=private,max-age=1000', get = () => a.get(p.site() + kept, from)
+    const count = () => asked.filter((x) => x === `GET ${p.host()}${kept}`).length
+    await clear('a', 1)
+    await get()
+    await get()
+    same('asked for once', count(), 1)
+    await clear('a', 2)
+    await get()
+    same('and again when it is to go', count(), 2)
+
+    const [, alone] = await out('x')
+    const soon = (what, took) => holds(`${what} took ${took.toFixed(0)} ms, and ${alone.toFixed(0)} ms signing out `
+      + 'when nobody else wants anything', took < 6 * alone + 500)
+    const all = (k) => Promise.all(own.map((_, i) => clear(`n${i}`, k)))
+    await all(3)
+    const [answer, took] = await out('y')
+    same('the answer', answer, { ok: true })
+    soon('signing out behind them', took)
+    await until('their copies to be gone', () => !own.some((f) => fs.existsSync(f)))
+    same('the others', others.filter((f) => !fs.existsSync(f)).length, 0)
+    await all(4)
+    const [code, end] = await timed(() => p.stop())
+    same('how it ended', code, 0)
+    soon('its end', end)
+    await p.start()
+    p.note = `signing out took ${alone.toFixed(0)} ms alone and ${took.toFixed(0)} ms behind 60 sites, and the end `
+      + `${end.toFixed(0)} ms`
   },
 
   // Where there are too many cookies some have to go. They stay away, and so does who was last of use and who wasn't.
