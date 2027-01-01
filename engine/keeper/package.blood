@@ -9,5 +9,5 @@ Package {
         Dep { name: "net" }
         Dep { name: "netio", caps: [.Clock, .Fs, .Net, .Process, .Env, .Random, .Scheduler] }
     ]
-    ffi: Ffi { symbols: [] }
+    ffi: Ffi { symbols: ["getrlimit", "setrlimit"] }
 }

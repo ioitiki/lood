@@ -14,6 +14,8 @@ fn forget_cookies(mut jar: net.Jar, site: str, now: i64) {
     let kept = jar.all(now)
     jar.clear()
     for c in kept { if !cookie_is_of(c, site) { jar.put(c.clone(), now) } }
+    // Those that were put back are nothing new.
+    let _ = jar.take_changes()
 }
 
 /// The copies in memory all go: which of them a site had a hand in isn't written on them.
