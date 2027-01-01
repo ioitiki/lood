@@ -20,8 +20,8 @@ linear struct Keeper {
     patience_ns: u64
     /// So long after the last one has gone.
     linger_ns: u64
-    /// What windows have asked for: by whom, under which number, and the site to forget.
-    orders: Vec<(u64, u64, Option<str>)> = []
+    /// What windows have asked for: by whom and under which number.
+    orders: Vec<(u64, u64, link.Order)> = []
     /// Who still waits until the files of the cache were looked into, in the order of the sites: by whom and under
     /// which number it was asked for, and whether the rest went well. By nobody when the site itself has asked.
     looking: Vec<(u64, u64, bool)> = []
@@ -233,7 +233,7 @@ fn Keeper.weigh(mut k: Keeper, i: u64) {
 fn Keeper.order(mut k: Keeper, i: u64, kind: u8, id: u64, body: [u8]) {
     if kind != link.Kind.Order.code() || body.len > SHORT { return }
     let o = (try std.json.decode_bytes<link.Order>(body)).ok() ?? link.Order {}
-    k.orders.push((k.lines[i].serial, id, if o.op == "forget" { .Some(net.lower(o.site)) } else { .None }))
+    k.orders.push((k.lines[i].serial, id, link.Order { op: o.op.clone(), site: net.lower(o.site), again: o.again }))
 }
 
 /// Do what windows have asked for, and what sites have.
@@ -254,9 +254,10 @@ fn Keeper.obey(mut k: Keeper, mut io: net.Io, events: std.sync.Channel<net.Event
     if k.orders.is_empty() { return }
     k.hear_out(mut io, events)
     for o in std.mem.take(mut k.orders) {
-        let .Some(site) = o.2 else { k.obeyed(o.0, o.1, false); continue }
-        let ok = k.forget(mut io, site)
-        k.sweep(mut io, site, o.0, o.1, ok, sites)
+        if o.2.op != "forget" { k.obeyed(o.0, o.1, false); continue }
+        let ok = k.forget(mut io, o.2.site)
+        if !o.2.again { k.pass_on(o.0, o.2.site) }
+        k.sweep(mut io, o.2.site, o.0, o.1, ok, sites)
     }
 }
 
@@ -287,6 +288,17 @@ fn Keeper.sweep(mut k: Keeper, mut io: net.Io, site: str, serial: u64, id: u64, 
 fn Keeper.obeyed(mut k: Keeper, serial: u64, id: u64, ok: bool) {
     let i = k.find(serial) ?? return
     k.lines[i].outbox.put(.Obeyed, id, std.bytes.of_str(std.json.encode(link.Obeyed { ok })), [])
+}
+
+/// Tell the other windows what was forgotten. Their pages still have what they were given, and may sign in with it
+/// again, which only their window can end.
+fn Keeper.pass_on(mut k: Keeper, serial: u64, site: str) {
+    let word = std.json.encode(link.Signed { site: base.own(site) })
+    for i in 0..k.lines.len_linear() {
+        if k.lines[i].serial == 0 || k.lines[i].serial == serial || k.lines[i].role != .Window { continue }
+        k.lines[i].outbox.put(.Signed, 0, std.bytes.of_str(word), [])
+        k.weigh(i)
+    }
 }
 
 /// Forget a site, or all of them for "": all but its files in the cache, of which none is used any more. True when it

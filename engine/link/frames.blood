@@ -22,18 +22,19 @@ pub enum Kind {
     Start, Cancel, Cookie, Upload, WsOpen, WsSend, WsClose
     // What it hears. A `Part` belongs before the bytes of the next `Done` or `WsMessage` of the same request.
     Head, Data, Part, Done, Failed, Cookies, UploadReady, WsOpened, WsMessage, WsClosed
-    // What a window asks, and what it hears.
-    Order, Obeyed
+    // What a window asks, and what it hears. `Signed` comes without being asked for, when somebody has signed out in
+    // another window: this one ends its pages of that site, and asks for the same with `Order.again`.
+    Order, Obeyed, Signed
     // What a page says of `localStorage`, and what it hears of it: a `net.StorageNews` each.
     Store, Stored
 }
 
-const KINDS: [(Kind, u8); 22] = [
+const KINDS: [(Kind, u8); 23] = [
     (.Hello, 0)
     (.Start, 1), (.Cancel, 2), (.Cookie, 3), (.Upload, 4), (.WsOpen, 5), (.WsSend, 6), (.WsClose, 7)
     (.Head, 16), (.Data, 17), (.Part, 18), (.Done, 19), (.Failed, 20), (.Cookies, 21), (.UploadReady, 22)
     (.WsOpened, 23), (.WsMessage, 24), (.WsClosed, 25)
-    (.Order, 64), (.Obeyed, 65)
+    (.Order, 64), (.Obeyed, 65), (.Signed, 66)
     (.Store, 70), (.Stored, 71)
 ]
 

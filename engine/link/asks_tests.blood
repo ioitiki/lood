@@ -119,3 +119,10 @@ test "only what is from the web goes to lood-net" {
     }
     assert !begins_there(.ListFonts(id))
 }
+
+test "only who says so has an order from another window" {
+    assert !std.json.decode<Order>("{\"op\":\"forget\",\"site\":\"a.test\"}")?.again
+    assert std.json.decode<Order>("{\"op\":\"forget\",\"site\":\"a.test\",\"again\":true}")?.again
+    assert std.json.encode(Signed { site: "a.test" }) == "{\"site\":\"a.test\"}"
+    assert Kind.of(66) == .Some(.Signed)
+}
