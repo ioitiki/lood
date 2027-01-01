@@ -1159,7 +1159,17 @@
      if io.jobs[ji].preflight {
          match io.preflight_answer(ji, status, headers) {
              .None => {
-@@ -396,7 +420,9 @@
+@@ -351,7 +375,8 @@
+     if io.sends_cookies(ji) {
+         let rel = io.cookie_rel(ji)
+         let nav = io.jobs[ji].req.dest == .Document
+-        for h in headers { if h.name == "set-cookie" { io.jobs[ji].cookies = true; io.set_cookie(io.jobs[ji].url, h.value, CookieFrom.Http, rel, nav, io.unix,cookie_top(io.jobs[ji].req,io.jobs[ji].url),cookie_ancestor(io.jobs[ji].req,io.jobs[ji].url)) } }
++        let date: Option<i64> = if protocol == "cache" { .None } else { server_time(headers) }
++        for h in headers { if h.name == "set-cookie" { io.jobs[ji].cookies = true; io.set_cookie(io.jobs[ji].url, h.value, CookieFrom.Http, rel, nav, io.unix,cookie_top(io.jobs[ji].req,io.jobs[ji].url),cookie_ancestor(io.jobs[ji].req,io.jobs[ji].url), date) } }
+     }
+     io.jobs[ji].hollow = false
+     if status != 304 && !io.check_opaque(j,status,headers) { return false }
+@@ -396,7 +421,9 @@
          if (std.num.parse_u64(n) ?? 0) > io.config.max_body { io.job_fail(j, .TooLarge, "the answer is larger than allowed ($n bytes)"); return false }
      }
      if status != 204 && status != 304 && io.jobs[ji].method != "HEAD" && has_header(headers, "content-encoding") {
@@ -1170,7 +1180,7 @@
      }
      io.jobs[ji].status = status
      io.jobs[ji].phase = .Body
-@@ -407,6 +433,9 @@
+@@ -407,6 +434,9 @@
      true
  }
  
@@ -1180,7 +1190,7 @@
  /// Whether what the page gets is a CORS-opaque answer.
  priv fn Io.job_opaque(io: Io, ji: u64) -> bool { io.jobs[ji].req.mode == .NoCors && io.jobs[ji].rel != .Same }
  
-@@ -455,7 +484,7 @@
+@@ -455,7 +485,7 @@
      io.emit(.Head { id: io.jobs[ji].id, head: net.Head {
          navigation_referrer: move referrer, timing: move timing, wire: move wire, status, status_text: net.own(reason), url: io.jobs[ji].url.text.clone(), redirected: io.jobs[ji].hops > 0
          headers: move list, protocol: net.own(protocol), opaque: io.job_opaque(ji), cors:io.jobs[ji].cors, cookies: io.jobs[ji].cookies
@@ -1189,7 +1199,7 @@
      } })
  }
  
-@@ -470,7 +499,7 @@
+@@ -470,7 +500,7 @@
          if bytes.len() > io.config.max_body || io.jobs[ji].total > io.config.max_body - bytes.len() { io.job_fail(j, .TooLarge, "the answer is larger than allowed"); return }
          io.jobs[ji].total += bytes.len()
          io.cache_body(ji, bytes)
@@ -1198,7 +1208,7 @@
              let v: Vec<u8> = []
              v.push_bytes(bytes)
              io.emit(.Data { id: io.jobs[ji].id, bytes: move v })
-@@ -524,7 +553,7 @@
+@@ -524,7 +554,7 @@
      io.job_free(j)
  }
  
@@ -1207,7 +1217,7 @@
      let ji = j.to_u64()
      io.jobs[ji].hops += 1
      if io.jobs[ji].hops > io.config.max_redirects { io.job_fail(j, .TooManyRedirects, "the server redirected more than ${io.config.max_redirects} times"); return }
-@@ -553,7 +582,9 @@
+@@ -553,7 +583,9 @@
      let next = origin_of(to)
      if from != next {
          io.jobs[ji].req.cookies = .None
@@ -1906,7 +1916,29 @@
  pub fn Jar.take_changes(mut jar: Jar) -> Vec<Cookie> { std.mem.take(mut jar.changes) }
  
  /// Apply a page's mutations to the context jar in its existing creation
-@@ -182,7 +297,7 @@
+@@ -176,13 +291,28 @@
+     .Some(std.time.days_from_civil(d) * 86400 + (h * 3600 + m * 60 + sec).to_i64())
+ }
+ 
+-pub fn Jar.set_line(mut jar: Jar, u: std.url.Url, line: str, src: CookieFrom, rel: SiteRel, nav: bool, now: i64, top: str = "", ancestor: bool = false) {
++/// What time the server says it is, in `Date`.
++pub fn server_time(headers: Vec<Header>) -> Option<i64> {
++    let t = http.parse_date(header_all(headers, "date")) ?? return .None
++    .Some(t.ns / 1000000000)
++}
++
++/// `Expires` is a time by the clock of the server, which said `date` when it was `now` by ours. What is over by that
++/// clock is over, and says that the cookie is to be removed. Nobody's clock is off by more than a day: then the answer
++/// is an old one, or the date is wrong, and the time is taken as it stands.
++priv fn end_by_our_clock(t: i64, date: Option<i64>, now: i64) -> i64 {
++    let .Some(d) = date else { return t }
++    if t <= d { return std.num.min(t, now) }
++    if now - d > 86400 || d - now > 86400 { t } else { t + now - d }
++}
++
++pub fn Jar.set_line(mut jar: Jar, u: std.url.Url, line: str, src: CookieFrom, rel: SiteRel, nav: bool, now: i64, top: str = "", ancestor: bool = false, date: Option<i64> = .None) {
+     if line.len() > 16384 || u.host.is_empty() || !(u.scheme == "http" || u.scheme == "https" || u.scheme == "ws" || u.scheme == "wss") { return }
+     let parts = line.split(";")
      if parts.is_empty() { return }
      // Without "=" it is a value without a name.
      let (name, value) = if (try parts[0].find("=")) is .Ok(eq) { (net.own(parts[0][0..eq]).trim(), net.own(parts[0][eq + 1..]).trim()) } else { ("", parts[0].trim()) }
@@ -1915,7 +1947,16 @@
      if std.bytes.rfind_byte(u.path, '/') is .Some(last) && last > 0 { c.path = net.own(u.path[0..last]) }
      c.source_scheme = if u.scheme is "https" | "wss" { "Secure" } else { "NonSecure" }
      let root = false
-@@ -225,13 +340,25 @@
+@@ -204,7 +334,7 @@
+             "domain" => domain = net.lower(val)
+             "path" => { if val.starts_with("/") { c.path = val.clone(); root = val == "/" } }
+             "max-age" => { if seconds(val) is .Some(n) { age = .Some(n) } }
+-            "expires" => { if cookie_date(val) is .Some(t) { c.expires = .Some(t) } }
++            "expires" => { if cookie_date(val) is .Some(t) { c.expires = .Some(end_by_our_clock(t, date, now)) } }
+             "samesite" => c.same_site = match net.lower(val) { "none" => "None", "lax" => "Lax", "strict" => "Strict", _ => "" }
+             _ => {}
+         }
+@@ -225,13 +355,25 @@
      if c.secure && !secure { return }
      for old in jar.list {
          if old.partition != c.partition || old.cross_site_ancestor != c.cross_site_ancestor || old.name != c.name || stale(old, now) { continue }
@@ -1942,7 +1983,7 @@
      let site: Option<str> = .None
      let keys: Vec<u64> = []
      for i in 0..jar.list.len() {
-@@ -241,7 +368,8 @@
+@@ -241,7 +383,8 @@
              if c.cross_site_ancestor != ancestor || !(site is .Some(key) && c.partition == key) { continue }
          }
          if stale(c, now) || (script && c.http_only) || (c.secure && !is_trustworthy(u)) { continue }
@@ -1952,7 +1993,7 @@
          if u.host != c.domain && (c.host_only || !matches_domain(u.host, c.domain)) { continue }
          if matches_path(u.path, c.path) { keys.push(i) }
      }
-@@ -250,8 +378,15 @@
+@@ -250,8 +393,15 @@
          let y = jar.list[b].path.len()
          if x == y { a.cmp(b) } else { y.cmp(x) }
      })
@@ -1968,7 +2009,18 @@
          if !out.is_empty() { out.push("; ") }
          if !jar.list[i].name.is_empty() {
              out.push(jar.list[i].name)
-@@ -286,5 +421,8 @@
+@@ -273,8 +423,8 @@
+ 
+ /// Every input path uses the same bounded publication queue. The page forwards
+ /// full batches to its context before the tail returned by CookieChanges.
+-pub fn Io.set_cookie(mut io: Io, u: std.url.Url, line: str, src: CookieFrom, rel: SiteRel, nav: bool, now: i64, top: str = "", ancestor: bool = false) {
+-    io.jar.set_line(u,line,src,rel,nav,now,top,ancestor)
++pub fn Io.set_cookie(mut io: Io, u: std.url.Url, line: str, src: CookieFrom, rel: SiteRel, nav: bool, now: i64, top: str = "", ancestor: bool = false, date: Option<i64> = .None) {
++    io.jar.set_line(u,line,src,rel,nav,now,top,ancestor,date)
+     let batch = io.jar.take_full_changes()
+     if !batch.is_empty() { io.emit(.CookieBatch(move batch)) }
+ }
+@@ -286,5 +436,8 @@
      // In a frame below another site only `SameSite=None` cookies are there, for scripts too.
      let rel: SiteRel = if ancestor { .Cross } else { .Same }
      if !set.is_empty() { io.set_cookie(u, set, .Script, rel, false, io.unix,top,ancestor) }
@@ -2615,7 +2667,7 @@
 +}
 --- a/netio/lood_jar_tests.blood
 +++ b/netio/lood_jar_tests.blood
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,298 @@
 +/// The cookie rules where the jar used to differ from Chrome.
 +namespace net
 +
@@ -2889,6 +2941,30 @@
 +    let all = merge_cookie_changes(move front, changes, 2000)
 +    assert all == jar.all(2000) && all.len() == 150
 +    assert all.any { c => c.name == "k0" && c.created == 2000 } && !all.any { c => c.name == "k2" }
++}
++
++/// What is left of an hour's cookie, and of one that is to be removed, of a server whose clock says `date`.
++priv fn ends(date: str, now: i64) -> str fails { std.Malformed } {
++    let (u, jar) = (std.url.parse("https://a.test/")?, Jar.new())
++    let at = server_time(if date == "" { [] } else { [Header { name: "date", value: net.own(date) }] })
++    jar.set_line(u, "on=1; Expires=Tue, 05 May 2026 13:00:00 GMT", .Http, .Same, true, now, "", false, at)
++    jar.set_line(u, "off=1", .Http, .Same, true, now)
++    jar.set_line(u, "off=1; Expires=Tue, 05 May 2026 11:59:00 GMT", .Http, .Same, true, now, "", false, at)
++    std.text.join(jar.all(now).map { c => "${c.name} ${(c.expires ?? 0) - now}" }, " ")
++}
++
++test "Expires is meant by the clock of the server that says it" {
++    let noon = 1_777_982_400i64
++    let says = "Tue, 05 May 2026 12:00:00 GMT"
++    // Ours is right, 20 hours ahead, and 20 behind.
++    for now in [noon, noon + 72_000, noon - 72_000] { assert ends(says, now)? == "on 3600" }
++    // Nobody is off by more than a day, and without a date nobody knows. What is to go goes all the same.
++    assert ends(says, noon + 90_000)? == "" && ends(says, noon - 90_000)? == "on 93600"
++    for date in ["", "yesterday"] { assert ends(date, noon)? == "on 3600" && ends(date, noon + 7200)? == "" }
++    // What a script says is by our clock.
++    let (u, jar) = (std.url.parse("https://a.test/")?, Jar.new())
++    jar.set_line(u, "s=1; Expires=Tue, 05 May 2026 13:00:00 GMT", .Script, .Same, false, noon)
++    assert jar.all(noon)[0].expires == .Some(noon + 3600)
 +}
 --- a/netio/lood_requests_tests.blood
 +++ b/netio/lood_requests_tests.blood
@@ -3471,13 +3547,14 @@
          if h.status != 101 {
              io.conn_fail(ci, .Protocol, "Error during WebSocket handshake: Unexpected response code: ${h.status}")
              return
-@@ -141,7 +160,8 @@
+@@ -141,7 +160,9 @@
              io.sockets[i].client = move cl
          }
          if h.status == 101 {
 -            for field in h.headers { if field.name == "set-cookie" { io.set_cookie(u, field.value, .Http, .Same, false, io.unix) } }
 +            let (rel, top, inside) = ws_scope(u, io.sockets[i].origin, io.sockets[i].top, io.sockets[i].above)
-+            for field in h.headers { if field.name == "set-cookie" { io.set_cookie(u, field.value, .Http, rel, false, io.unix, top, inside) } }
++            let date = server_time(h.headers)
++            for field in h.headers { if field.name == "set-cookie" { io.set_cookie(u, field.value, .Http, rel, false, io.unix, top, inside, date) } }
          }
      }
      let events: Vec<http.WsEvent> = []
