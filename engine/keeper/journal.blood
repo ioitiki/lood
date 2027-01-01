@@ -21,16 +21,35 @@ linear struct Journal {
     said: bool = false
     /// There is a file, or there was to be one, but nothing is kept in it. What it says stays as it is.
     lost: bool = false
+    /// It is one of many. So its file is open only while something is added, it may be there only from the first line
+    /// on, and when it is written anew nobody waits for the disk: see `replace`.
+    many: bool = false
+    /// The new file lies beside the old one until it is on the disk. What is added meanwhile goes to both.
+    beside: bool = false
+    /// Nobody was asked yet to put it there.
+    begun: bool = false
 }
 
 /// A file up to this size is never too long.
 const ROOM: u64 = 4_194_304
 const SYNC_EVERY: u64 = 1_000_000_000
 const RETRY_EVERY: u64 = 30_000_000_000
+/// The same for one of many, of which there may be thousands.
+const SMALL_ROOM: u64 = 262_144
+
+/// What the end of a new file's name is while it is written, and then until it takes the place of the old one.
+const UNDONE: str = ".undone"
+const NEW: str = ".new"
+
+/// One that keeps nothing.
+fn Journal.none() -> Journal {
+    Journal { path: "", fd: Vec.new_linear<std.os.Fd>(), lines: std.bytes.Bytes.new() }
+}
 
 /// A file nobody can have put there by accident is not read: it could be a device without an end.
 fn Journal.open(path: str) -> (Journal, std.bytes.Bytes) needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } {
-    let j = Journal { path: base.own(path), fd: Vec.new_linear<std.os.Fd>(), lines: std.bytes.Bytes.new() }
+    let j = Journal.none()
+    j.path = base.own(path)
     let text = std.bytes.Bytes.new()
     if path == "" { return (move j, move text) }
     match try std.sys.Fs.stat(path) {
@@ -70,6 +89,7 @@ fn Journal.note(mut j: Journal, line: str) {
 fn Journal.write(mut j: Journal, now: u64) needs { std.os.Libc, std.sys.Stdio } {
     if j.lines.is_empty() { return }
     let lines = std.mem.replace(mut j.lines, std.bytes.Bytes.new())
+    if j.many { j.add(lines, now); return }
     if j.fd.is_empty_linear() { j.fail_at(now, "it is not open"); return }
     match try std.os.write_all(j.fd[0], lines) {
         .Ok(_) => { j.size += lines.len(); j.dirty = true }
@@ -86,7 +106,8 @@ fn Journal.fail_at(mut j: Journal, now: u64, why: str) needs { std.sys.Stdio } {
 
 /// Whether the file should be written anew: it is mostly of the past, or it lacks something.
 fn Journal.overdue(j: Journal, now: u64) -> bool {
-    j.path != "" && (if j.lame { now >= j.retry_ns } else { j.size > ROOM && j.size / 4 > j.need })
+    let room = if j.many { SMALL_ROOM } else { ROOM }
+    j.path != "" && (if j.lame { now >= j.retry_ns } else { !j.beside && j.size > room && j.size / 4 > j.need })
 }
 
 /// Write the file anew, beside and then moved over, with no more than `text`. It is on disk when this answers true, or
@@ -95,6 +116,7 @@ fn Journal.renew(mut j: Journal, text: [u8], now: u64) -> bool needs { std.os.Li
     if j.path == "" { return !j.lost }
     j.lines.clear()
     let path = j.path.clone()
+    if j.many { return j.replace(text, now) }
     if (try std.os.save_atomic(path, text)) is .Err(e) { j.fail_at(now, e.message()); return false }
     j.size = text.len
     j.need = text.len
@@ -104,6 +126,76 @@ fn Journal.renew(mut j: Journal, text: [u8], now: u64) -> bool needs { std.os.Li
     j.lame = false
     j.said = false
     true
+}
+
+/// Add lines to the file of one of many.
+priv fn Journal.add(mut j: Journal, lines: [u8], now: u64) needs { std.os.Libc, std.sys.Stdio } {
+    if j.beside {
+        match try add_to("${j.path}$NEW", lines, 0) {
+            .Ok(_) => {}
+            .Err(e) => { if e.code == std.os.ENOENT { j.moved(now) } else { j.fail_at(now, e.message()) } }
+        }
+        if j.lame { return }
+    }
+    match try add_to(j.path, lines, std.os.O_CREAT) {
+        .Ok(_) => { j.size += lines.len; j.dirty = true }
+        .Err(e) => j.fail_at(now, e.message())
+    }
+}
+
+priv fn add_to(path: str, lines: [u8], flags: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open(path, std.os.O_WRONLY | std.os.O_APPEND | flags, 0o600)?
+    let done = try std.os.write_all(fd, lines)
+    std.os.close_quiet(move fd)
+    done?
+}
+
+/// Write the file of one of many anew, without waiting until it is on the disk. The thread that syncs takes care of
+/// that, and only then moves it over the old one: see `sync_files`. Should the machine stop before, the old one is
+/// there with all its lines.
+priv fn Journal.replace(mut j: Journal, text: [u8], now: u64) -> bool needs { std.os.Libc, std.sys.Stdio } {
+    let undone = "${j.path}$UNDONE"
+    std.os.unlink_bytes_quiet(std.bytes.of_str(undone))
+    // The old one may end in the middle of a line.
+    let made = try { add_to(j.path, [10u8], std.os.O_CREAT)?; add_to(undone, text, std.os.O_CREAT)?
+        std.os.rename(undone, "${j.path}$NEW")? }
+    if made is .Err(e) {
+        std.os.unlink_bytes_quiet(std.bytes.of_str(undone))
+        j.fail_at(now, e.message())
+        return false
+    }
+    j.size = text.len
+    j.need = text.len
+    j.beside = true
+    j.begun = true
+    j.synced_ns = now
+    j.lame = false
+    j.said = false
+    true
+}
+
+/// Look whether the new file has taken its place, for when nothing is added that would show it.
+fn Journal.look(mut j: Journal, now: u64) needs { std.os.Libc, std.sys.Stdio } {
+    if !j.beside || j.begun || now < j.synced_ns + SYNC_EVERY { return }
+    j.synced_ns = now
+    match move (try std.os.open("${j.path}$NEW", std.os.O_RDONLY, 0)) {
+        .Ok(fd) => std.os.close_quiet(move fd)
+        .Err(_) => j.moved(now)
+    }
+}
+
+/// Everything it was told is in the file, and the disk has been asked to keep it.
+fn Journal.is_quiet(j: Journal) -> bool {
+    j.path != "" && !j.lame && !j.dirty && !j.beside && j.lines.is_empty()
+}
+
+/// The new file isn't beside the old one any more. Either it has taken its place, or the disk didn't take it.
+priv fn Journal.moved(mut j: Journal, now: u64) needs { std.os.Libc, std.sys.Stdio } {
+    j.beside = false
+    let fd = std.os.open(j.path, std.os.O_RDONLY, 0) catch { e => { j.fail_at(now, e.message()); return } }
+    let size = try fd.lseek(0, std.os.SEEK_END)
+    std.os.close_quiet(move fd)
+    if !(size is .Ok(n) && n == j.size) { j.fail_at(now, "it could not be written anew") }
 }
 
 /// Open the file as it is to add to it.
@@ -124,18 +216,20 @@ fn Journal.start(mut j: Journal, was: [u8], text: [u8], now: u64) needs { std.os
 }
 
 /// Ask for a sync when one is due. It is done on another thread, since a slow disk would hold up every page. Never
-/// more than one is under way.
+/// more than one is under way, or a few where there are many files.
 fn Journal.tick(mut j: Journal, now: u64, syncs: std.sync.Channel<str>) {
+    if j.begun { j.begun = false; let _ = syncs.try_send("${j.path}$NEW") }
     if !j.dirty || now < j.synced_ns + SYNC_EVERY { return }
     j.synced_ns = now
-    if std.sync.Channel.len(syncs) > 0 { return }
+    if std.sync.Channel.len(syncs) > (if j.many { 30 } else { 0 }) { return }
     if move syncs.try_send(j.path.clone()) is .Ok(_) { j.dirty = false }
 }
 
 /// When to look again.
 fn Journal.next(j: Journal) -> u64 {
     let at = std.u64.MAX
-    if j.dirty { at = j.synced_ns + SYNC_EVERY }
+    if j.begun { return 0 }
+    if j.dirty || j.beside { at = j.synced_ns + SYNC_EVERY }
     if j.path != "" && j.lame { at = std.num.min(at, j.retry_ns) }
     at
 }
@@ -147,9 +241,21 @@ fn Journal.close(move j: Journal) needs { std.os.Libc } {
     Vec.drain_with(move fd, { move f => std.os.close_quiet(move f) })
 }
 
-/// The thread that syncs. Another descriptor of the same file will do.
+/// The thread that syncs. Another descriptor of the same file will do. A new file takes the place of the old one once
+/// it is on the disk, or else it is gone.
 fn sync_files(paths: std.sync.Channel<str>) needs { std.os.Libc } {
     while move (try paths.recv()) is .Ok(path) {
+        if path.ends_with(NEW) {
+            let to = base.own(path[..path.len() - NEW.len()])
+            let made = try { let fd = std.os.open(path, std.os.O_RDONLY, 0)?
+                let synced = try std.os.sync(fd)
+                std.os.close_quiet(move fd)
+                synced?
+                std.os.rename(path, to)? }
+            if made is .Err(_) { std.os.unlink_bytes_quiet(std.bytes.of_str(path)) }
+            let _ = try std.os.sync_dir(std.path.parent(to) ?? "")
+            continue
+        }
         let fd = std.os.open(path, std.os.O_RDONLY, 0) catch { _ => continue }
         let _ = try std.os.sync(fd)
         std.os.close_quiet(move fd)

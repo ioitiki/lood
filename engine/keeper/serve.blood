@@ -7,6 +7,8 @@ linear struct Keeper {
     /// The serial that was given last.
     last: u64 = 0
     cookies: Journal
+    /// `localStorage`.
+    store: Store
     /// What tickets are made with.
     key: Vec<u8>
     names: Names
@@ -89,6 +91,7 @@ fn Keeper.part(mut k: Keeper, mut io: net.Io, i: u64) needs { std.os.Libc, std.s
             io.ws_close(id, 1001, "")
         }
     }
+    k.store.leave(serial)
     if k.count() == 0 { k.alone_ns = io.now; k.patience_ns = k.linger_ns }
 }
 
@@ -146,8 +149,14 @@ fn Keeper.hello(mut k: Keeper, i: u64, kind: u8, body: [u8]) {
 
 /// A page asks. Frames it has no business with aren't obeyed, and for one that can't be read it hears that at once.
 fn Keeper.ask(mut k: Keeper, mut io: net.Io, i: u64, kind: u8, id: u64, body: [u8])
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc,
+          std.sys.Stdio } {
     let kind = link.Kind.of(kind) ?? return
+    if kind is .Store {
+        k.store.hear(k.lines[i].serial, k.lines[i].trust, body, io.now, io.unix)
+        k.post()
+        return
+    }
     // Its answer couldn't find the way back.
     if id > OWN { k.lines[i].over = true; return }
     match move link.ask_of(kind, (k.lines[i].serial << OWN_BITS) | id, body) {
@@ -190,6 +199,21 @@ fn Keeper.ask(mut k: Keeper, mut io: net.Io, i: u64, kind: u8, id: u64, body: [u
 /// Put an answer behind what waits for a page.
 fn Keeper.answer(mut k: Keeper, i: u64, e: net.Event, id: u64, ticket: str = "") {
     link.put_event(mut k.lines[i].outbox, e, id, ticket)
+    k.weigh(i)
+}
+
+/// What the store has to tell goes to the pages it is for.
+fn Keeper.post(mut k: Keeper) {
+    for l in std.mem.take(mut k.store.letters) {
+        for t in l.to {
+            let .Some(i) = k.find(t.0) else { continue }
+            k.lines[i].outbox.put(.Stored, 0, net.storage_head(l.word, t.1), l.rest)
+            k.weigh(i)
+        }
+    }
+}
+
+fn Keeper.weigh(mut k: Keeper, i: u64) {
     if k.lines[i].outbox.len() > FULL && !k.lines[i].full { k.lines[i].full = true; k.filled = true }
 }
 
@@ -202,7 +226,8 @@ fn Keeper.order(mut k: Keeper, i: u64, kind: u8, id: u64, body: [u8]) {
 
 /// Do what windows have asked for. Nothing that the network has said may still wait to be written: it would bring back
 /// what is forgotten.
-fn Keeper.obey(mut k: Keeper, mut io: net.Io) needs { std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Stdio } {
+fn Keeper.obey(mut k: Keeper, mut io: net.Io)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Stdio } {
     for o in std.mem.take(mut k.orders) {
         let ok = match o.2 { .Some(site) => k.forget(mut io, site), .None => false }
         if k.find(o.0) is .Some(i) {
@@ -213,12 +238,14 @@ fn Keeper.obey(mut k: Keeper, mut io: net.Io) needs { std.sys.Net, std.sys.Poll,
 
 /// Forget a site, or all of them for "". True when it is gone from the disk too.
 fn Keeper.forget(mut k: Keeper, mut io: net.Io, site: str) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Stdio } {
     forget_requests(mut io, site)
     forget_connections(mut io, site)
     forget_cached(mut io, site)
     forget_cookies(mut io.jar, site, io.unix)
-    k.cookies.renew(cookie_lines(io.jar, io.unix), io.now)
+    let stored = k.store.forget(site)
+    k.post()
+    k.cookies.renew(cookie_lines(io.jar, io.unix), io.now) && stored
 }
 
 /// What the network said since goes to the pages it is for. What changed in the jar goes into the file first: a page
@@ -258,8 +285,9 @@ fn Keeper.send(mut k: Keeper, mut io: net.Io) -> bool needs { std.os.Libc, std.s
                 .All => {}
                 .Turn => more = true
                 .Blocked => k.lines[i].blocked = true
-                // It may have said something before it went, a cookie for example.
-                .Dead => { if k.lines[i].left { k.lines[i].outbox.clear() } else { k.lines[i].over = true; continue } }
+                // It may have said something before it went, a cookie for example. That is still there to be read, and
+                // then the end.
+                .Dead => k.lines[i].outbox.clear()
             }
         }
         let size = k.lines[i].outbox.len()
@@ -361,7 +389,7 @@ fn Keeper.served(k: Keeper, mut io: net.Io, t: u64, e: std.sys.PollEvent)
 
 /// When something has to be done though nothing comes.
 fn Keeper.next(k: Keeper) -> u64 {
-    let at = k.cookies.next()
+    let at = std.num.min(k.cookies.next(), k.store.next())
     for i in 0..k.lines.len_linear() {
         if k.lines[i].serial != 0 && k.lines[i].role == .Unknown { at = std.num.min(at, k.lines[i].born_ns + HELLO_NS) }
     }
@@ -370,7 +398,7 @@ fn Keeper.next(k: Keeper) -> u64 {
 }
 
 fn Keeper.tick(mut k: Keeper, mut io: net.Io, ear: std.os.Fd, syncs: std.sync.Channel<str>)
-    needs { std.os.Libc, std.sys.Poll, std.sys.Stdio } {
+    needs { std.os.Libc, std.sys.Fs, std.sys.Poll, std.sys.Stdio } {
     for i in 0..k.lines.len_linear() {
         if k.lines[i].serial != 0 && k.lines[i].role == .Unknown && io.now >= k.lines[i].born_ns + HELLO_NS {
             k.lines[i].over = true
@@ -378,6 +406,7 @@ fn Keeper.tick(mut k: Keeper, mut io: net.Io, ear: std.os.Fd, syncs: std.sync.Ch
     }
     if k.cookies.overdue(io.now) { let _ = k.cookies.renew(cookie_lines(io.jar, io.unix), io.now) }
     k.cookies.tick(io.now, syncs)
+    k.store.tick(io.now, syncs)
     if k.count() == 0 && io.now >= k.alone_ns + k.patience_ns {
         // Somebody may have knocked since.
         k.greet(mut io, ear)

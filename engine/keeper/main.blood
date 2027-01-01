@@ -149,8 +149,8 @@ fn run(o: Options, sure: bool, files: u64, ear: std.os.Fd) -> bool
                     std.sys.Interest.of(.Readable))
             }
             let linger = o.linger_ms * 1_000_000
-            let k = Keeper { lines: Vec.new_linear<Line>(), cookies: move cookies, key: seal_key(dir)
-                names: Names.new(), alone_ns: io.now, patience_ns: linger * 3, linger_ns: linger }
+            let k = Keeper { lines: Vec.new_linear<Line>(), cookies: move cookies, store: Store.open(dir)
+                key: seal_key(dir), names: Names.new(), alone_ns: io.now, patience_ns: linger * 3, linger_ns: linger }
             let served = scope {
                 let t = fork { sync_files(syncs) }
                 let served = k.serve(mut io, events, ear, signals, syncs)
@@ -160,8 +160,9 @@ fn run(o: Options, sure: bool, files: u64, ear: std.os.Fd) -> bool
                 std.tasks.Task.join_ok(move t)
                 served
             }
-            let Keeper { lines, cookies, .. } = move k
+            let Keeper { lines, cookies, store, .. } = move k
             cookies.close()
+            store.close()
             Vec.drain_with(move lines, { move l => l.discard() })
             io.close()
             served

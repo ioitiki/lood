@@ -1,0 +1,339 @@
+namespace keeper
+
+const A: str = "https://a.test"
+const B: str = "https://b.test"
+
+/// Somebody who has documents there.
+fn at_home(origins: Vec<str>) -> Trust {
+    let t = Trust {}
+    for o in origins { let _ = t.delivered(KEY, .Document, "$o/") }
+    t
+}
+
+fn two_homes() -> Trust { at_home([A, B]) }
+
+/// A page says something at this second. Answers what is told then, and to whom.
+fn says(mut s: Store, serial: u64, n: net.StorageNews, t: Trust = two_homes(), at: u64 = 100) -> str
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    s.hear(serial, t, n.bytes(), at * 1_000_000_000, at.to_i64())
+    told_of(mut s)
+}
+
+fn told_of(mut s: Store) -> str {
+    let out = ""
+    for l in std.mem.take(mut s.letters) {
+        for t in l.to {
+            let b = net.storage_head(l.word, t.1)
+            b.push_bytes(l.rest)
+            let .Some(n) = net.read_storage_news(b) else { assert false; return "" }
+            let word = "${n.word}".replace("StorageWord.", "")
+            let url = if n.url == "" { "" } else { " ${n.url[8..]}" }
+            out.push("$word ${t.0}/${n.n} ${n.origin[8..9]}$url [${brief(n.ops).trim()}]\n")
+        }
+    }
+    out
+}
+
+fn asks(origin: str, by: str) -> net.StorageNews {
+    net.StorageNews { word: .Ask, origin: base.own(origin), url: base.own(by) }
+}
+
+fn wrote(n: u64, ops: Vec<net.StorageOp>, era: str = "", origin: str = A) -> net.StorageNews {
+    let url = "$origin/p"
+    net.StorageNews { word: .Wrote, n, origin: base.own(origin), era: base.own(era), url, ops: ops.clone() }
+}
+
+fn era_of(s: Store, origin: str) -> str {
+    match s.places.lookup(origin) { .Some(i) => s.shelves[i].era.clone(), .None => "?" }
+}
+
+/// As `with_folder`, for a profile with its storage in it.
+fn with_profile(body: |str| -> ()) needs { std.os.Libc, std.sys.Fs } {
+    with_folder({ dir =>
+        body(dir)
+        for e in std.os.list_dir("$dir/storage") ?? [] {
+            std.os.unlink_bytes_quiet(std.bytes.of_str("$dir/storage/${e.name}"))
+            let _ = try std.os.rmdir("$dir/storage/${e.name}")
+        }
+        let _ = try std.os.rmdir("$dir/storage")
+    })
+}
+
+test "what one page writes all others hear of, and the writer that it is kept" {
+    provide { std.sys.Host, std.os.Libc } {
+        let s = Store.open("")
+        assert says(mut s, 1, asks(A, "one")) == "Whole 1/0 a []\n"
+        assert says(mut s, 2, asks(A, "two")) == "Whole 2/0 a []\n"
+        assert says(mut s, 3, asks(B, "three")) == "Whole 3/0 b []\n"
+        assert says(mut s, 1, wrote(4, [sets("x", "1")])) == "Changed 2/0 a a.test/p [x:->1]\nKept 1/4 a []\n"
+        let era = era_of(s, A)
+        assert era.len() == 32
+        // The other one writes the same key at the same moment. Both hear in which order it was.
+        assert says(mut s, 2, wrote(7, [sets("x", "2")])) == "Changed 1/4 a a.test/p [x:1>2]\nKept 2/7 a []\n"
+        // What changes nothing is no news.
+        assert says(mut s, 1, wrote(5, [sets("x", "2")], era)) == "Kept 1/5 a []\n"
+        // An address from elsewhere isn't passed on.
+        let w = wrote(6, [drops("x")], era)
+        w.url = "https://b.test/evil"
+        assert says(mut s, 1, w) == "Changed 2/7 a a.test/ [x:2>-]\nKept 1/6 a []\n"
+        assert says(mut s, 4, asks(A, "four")) == "Whole 4/0 a []\n"
+        s.leave(2)
+        assert says(mut s, 1, wrote(7, [sets("y", "")], era)) == "Changed 4/0 a a.test/p [y:->]\nKept 1/7 a []\n"
+        s.close()
+    }
+}
+
+test "nothing is for a page that has no document of that origin" {
+    provide { std.sys.Host, std.os.Libc } {
+        let s = Store.open("")
+        let _ = says(mut s, 1, asks(A, "one"))
+        let _ = says(mut s, 1, wrote(1, [sets("secret", "1")]))
+        let t = at_home(["https://evil.test", "https://b.a.test", "http://a.test"])
+        assert says(mut s, 2, asks(A, "two"), t) == "Refused 2/0 a []\n"
+        assert says(mut s, 2, wrote(1, [drops("secret")]), t) == "Refused 2/0 a []\n"
+        // Not even one that has it may write without having asked, or say what others say.
+        assert says(mut s, 3, wrote(1, [drops("secret")])) == "Refused 3/0 a []\n"
+        for word in [net.StorageWord.Whole, .Changed, .Kept, .Forgot, .Refused] {
+            assert says(mut s, 1, net.StorageNews { word, origin: A, n: 9 }) == ""
+        }
+        s.hear(1, at_home([A]), [1, 2, 3], 5, 5)
+        assert says(mut s, 1, asks(A, "")) == "Refused 1/0 a []\n"
+        assert says(mut s, 1, asks(A, std.text.repeat("x", 65))) == "Refused 1/0 a []\n"
+        assert says(mut s, 1, asks(A, "one")) == "Whole 1/1 a [secret:->1]\n"
+        s.close()
+    }
+}
+
+test "it is there after an end without warning, and nothing is done twice" {
+    provide { std.sys.Host, std.os.Libc } { with_profile({ dir =>
+        let s = Store.open(dir)
+        let _ = says(mut s, 1, asks(A, "one"))
+        let _ = says(mut s, 1, wrote(1, [sets("x", "1"), sets("y", "ü\n!")]))
+        let _ = says(mut s, 2, asks(A, "two"))
+        let _ = says(mut s, 2, wrote(1, [sets("x", "2")]))
+        let era = era_of(s, A)
+        let path = s.path(A)
+        assert mode(path) == 0o600 && mode("$dir/storage") == 0o700 && whole(path).contains("\"https://a.test\"")
+        // The file is as it was when it was said that it is kept.
+        let t = Store.open(dir)
+        assert says(mut t, 9, asks(A, "one")) == "Whole 9/1 a [x:->2 y:->ü\n!]\n"
+        // It hadn't heard of its first one, and sends it again with the next.
+        assert says(mut t, 9, wrote(1, [sets("x", "1")], era)) == "Kept 9/1 a []\n"
+        assert says(mut t, 9, wrote(2, [sets("z", "3")], era)) == "Kept 9/2 a []\n"
+        assert says(mut t, 8, asks(A, "new")) == "Whole 8/0 a [x:->2 y:->ü\n! z:->3]\n"
+        t.close()
+        s.close()
+    }) }
+}
+
+test "what was written for a store that is gone doesn't come back" {
+    provide { std.sys.Host, std.os.Libc } { with_profile({ dir =>
+        let s = Store.open(dir)
+        let _ = says(mut s, 1, asks(A, "one"))
+        let _ = says(mut s, 2, asks(A, "two"))
+        let _ = says(mut s, 1, wrote(1, [sets("x", "1")]))
+        let era = era_of(s, A)
+        let _ = says(mut s, 1, asks(B, "one"))
+        let _ = says(mut s, 1, wrote(2, [sets("b", "1")], "", B))
+        let _ = says(mut s, 3, asks("http://www.a.test:81", "three"), at_home(["http://www.a.test:81"]))
+        let _ = says(mut s, 3, wrote(1, [sets("w", "1")], "", "http://www.a.test:81"))
+        assert s.files.len() == 3
+        assert s.forget("a.test")
+        let said = told_of(mut s)
+        assert said.contains("Forgot 1/1 a []\n") && said.contains("Forgot 2/0 a []\n") && said.contains("Forgot 3/")
+        assert whole(s.path(A)) == "" && whole(s.path(B)) != "" && s.files.len() == 1
+        assert says(mut s, 2, wrote(1, [sets("x", "old")], era)) == "Kept 2/1 a []\n"
+        assert whole(s.path(A)) == ""
+        // It may begin anew.
+        assert says(mut s, 2, wrote(2, [sets("x", "new")])) == "Changed 1/0 a a.test/p [x:->new]\nKept 2/2 a []\n"
+        assert era_of(s, A) != era && whole(s.path(A)).contains("new") && !whole(s.path(A)).contains("old")
+        assert s.forget("") && s.files.is_empty() && s.filed == 0 && (std.os.list_dir("$dir/storage") ?? []).is_empty()
+        s.close()
+    }) }
+}
+
+test "forgetting finds files that nobody has asked for, and those that don't say whose they are" {
+    provide { std.sys.Host, std.os.Libc } { with_profile({ dir =>
+        let s = Store.open(dir)
+        let i: u64 = 0
+        for o in [A, B, "https://c.test"] {
+            i += 1
+            let _ = says(mut s, 1, asks(o, "one"), at_home([o.clone()]))
+            let _ = says(mut s, 1, wrote(i, [sets("x", "1")], "", o), at_home([o.clone()]))
+        }
+        let c = s.path("https://c.test")
+        s.close()
+        let _ = try std.os.save_atomic(c, std.bytes.of_str("{\"ori\n{\"set\":[{\"k\":\"x\",\"v\":\"1\"}]}\n"))
+        let _ = try std.os.save_atomic("$dir/storage/other", std.bytes.of_str("x"))
+        let t = Store.open(dir)
+        assert t.unseen.len() == 3 && t.next() == 0
+        assert t.forget("a.test") && whole(t.path(A)) == "" && whole(t.path(B)) != "" && whole(c) == ""
+        assert whole("$dir/storage/other") == "x"
+        t.close()
+    }) }
+}
+
+test "a file that can't be removed is no lie" {
+    provide { std.sys.Host, std.os.Libc } { with_profile({ dir =>
+        let s = Store.open(dir)
+        let _ = try std.os.mkdir(s.path(A), 0o700)
+        assert says(mut s, 1, asks(A, "one")) == "Whole 1/0 a []\n"
+        // It is in memory only, and works.
+        assert says(mut s, 1, wrote(1, [sets("x", "1")])) == "Kept 1/1 a []\n"
+        assert says(mut s, 2, asks(A, "two")) == "Whole 2/0 a [x:->1]\n"
+        assert !s.forget("a.test")
+        s.close()
+    }) }
+}
+
+test "only what can't be read is lost, and what comes next isn't" {
+    provide { std.sys.Host, std.os.Libc } { with_profile({ dir =>
+        let s = Store.open(dir)
+        let _ = says(mut s, 1, asks(A, "one"))
+        for n in 1..4 { let _ = says(mut s, 1, wrote(n, [sets("k$n", "$n")])) }
+        let (path, era) = (s.path(A), era_of(s, A))
+        s.close()
+        let text = whole(path)
+        let _ = try std.os.save_atomic(path, std.bytes.of_str(text[..text.len() - 6]))
+        let t = Store.open(dir)
+        assert says(mut t, 1, asks(A, "new")) == "Whole 1/0 a [k1:->1 k2:->2]\n" && era_of(t, A) == era
+        let _ = says(mut t, 1, wrote(1, [sets("k4", "4")], era))
+        t.close()
+        let u = Store.open(dir)
+        assert says(mut u, 1, asks(A, "new")) == "Whole 1/1 a [k1:->1 k2:->2 k4:->4]\n"
+        u.close()
+        // Without its first line it is another store: an old page must not think it is as it was.
+        let _ = try std.os.save_atomic(path, std.bytes.of_str("?${whole(path)[1..]}"))
+        let v = Store.open(dir)
+        assert says(mut v, 1, asks(A, "new")) == "Whole 1/1 a [k1:->1 k2:->2 k4:->4]\n"
+        assert era_of(v, A).len() == 32 && era_of(v, A) != era
+        v.close()
+    }) }
+}
+
+test "a page that doesn't take what it is told is told all of it later" {
+    provide { std.sys.Host, std.os.Libc } {
+        let s = Store.open("")
+        let _ = says(mut s, 1, asks(A, "one"))
+        let _ = says(mut s, 2, asks(A, "slow"))
+        let big = std.text.repeat("x", 1_000_000)
+        let heard: u64 = 0
+        for n in 1..40 { if says(mut s, 1, wrote(n, [sets("x", "$n$big")])).contains("Changed 2") { heard += 1 } }
+        assert heard > 2 && heard < 9 && (s.debts.lookup(2) ?? 0) < BEHIND
+        // As much as the writer owes, it is told what it waits for.
+        let _ = says(mut s, 1, wrote(50, [sets("x", "end")]))
+        assert says(mut s, 2, net.StorageNews { word: .Took, n: 1_000_000 }) == ""
+        assert says(mut s, 2, net.StorageNews { word: .Took, n: std.u64.MAX }) == "Whole 2/0 a [x:->end]\n"
+        assert says(mut s, 2, net.StorageNews { word: .Took, n: 5 }) == ""
+        let _ = says(mut s, 1, net.StorageNews { word: .Took, n: std.u64.MAX })
+        assert says(mut s, 1, wrote(51, [drops("x")])) == "Changed 2/0 a a.test/p [x:end>-]\nKept 1/51 a []\n"
+        s.close()
+    }
+}
+
+test "what nobody uses is only in its file, and comes back" {
+    provide { std.sys.Host, std.os.Libc } { with_profile({ dir =>
+        let syncs = std.sync.Channel.unbounded<str>()
+        let s = Store.open(dir)
+        let _ = says(mut s, 1, asks(A, "one"))
+        let _ = says(mut s, 1, wrote(1, [sets("x", "1")]))
+        let _ = says(mut s, 2, asks(B, "two"))
+        let _ = says(mut s, 2, wrote(1, [sets("x", "b")], "", B))
+        let era = era_of(s, A)
+        s.leave(2)
+        s.tick(101_000_000_000, syncs)
+        assert s.in_memory() > 0
+        s.tick(101_000_000_000 + IDLE_NS, syncs)
+        assert s.in_memory() == 0 && s.places.len() == 1 && s.next() == std.u64.MAX
+        // The page that still has a copy hears of the next change as if nothing had been.
+        assert says(mut s, 2, asks(A, "two"), at_home([A]), 300) == "Whole 2/0 a [x:->1]\n"
+        assert says(mut s, 2, wrote(2, [sets("x", "2")], era), at_home([A]), 300) ==
+            "Changed 1/1 a a.test/p [x:1>2]\nKept 2/2 a []\n"
+        s.close()
+        syncs.release()
+    }) }
+}
+
+test "what wasn't used for the longest time goes first, and never what is in use" {
+    provide { std.sys.Host, std.os.Libc } { with_profile({ dir =>
+        let s = Store.open(dir)
+        s.limits.files = 20
+        for i in 0..25 {
+            let o = "https://s$i.test"
+            let _ = says(mut s, 1 + i, asks(o, "p$i"), at_home([o.clone()]), 100 + i)
+            let _ = says(mut s, 1 + i, wrote(1, [sets("x", "1")], "", o), at_home([o.clone()]), 100 + i)
+            if i != 3 { s.leave(1 + i) }
+        }
+        assert s.files.len() <= 20 && s.files.len() >= 19
+        assert whole(s.path("https://s3.test")) != "" && whole(s.path("https://s24.test")) != ""
+        for i in [0u64, 1, 2, 4, 5] { assert whole(s.path("https://s$i.test")) == "" }
+        s.close()
+        // Nor more than so much in all, also of what was there before.
+        let t = Store.open(dir)
+        t.limits.bytes = 100_000
+        let big = std.text.repeat("x", 95_000)
+        let _ = says(mut t, 1, asks(A, "one"))
+        assert says(mut t, 1, wrote(1, [sets("x", big)])) == "Kept 1/1 a []\n"
+        assert t.files.len() == 1 && t.filed < 100_000
+        // When all of it is in use there is no more room.
+        assert says(mut t, 1, wrote(2, [sets("y", big)])).starts_with("Kept 1/2 a []")
+        assert says(mut t, 1, wrote(3, [sets("z", "1"), sets("y", "")])) == "Kept 1/3 a [z:->-]\n"
+        t.close()
+    }) }
+}
+
+test "without a profile it stays in memory, and there is an end to that too" {
+    provide { std.sys.Host, std.os.Libc } {
+        let s = Store.open("")
+        s.limits.memory = 1_000_000
+        let big = std.text.repeat("x", 300_000)
+        for i in 0..5 {
+            let o = "https://s$i.test"
+            let _ = says(mut s, 1, asks(o, "p"), at_home([o.clone()]), 100 + i)
+            let _ = says(mut s, 1, wrote(i + 1, [sets("x", big)], "", o), at_home([o.clone()]), 100 + i)
+            s.leave(1)
+        }
+        let last = "https://s4.test"
+        assert s.in_memory() <= 1_000_000 && s.places.contains(last) && !s.places.contains("https://s0.test")
+        assert says(mut s, 1, asks(last, "q"), at_home([last.clone()])).starts_with("Whole 1/0 s [x:->x")
+        assert s.forget("") && s.in_memory() == 0
+        s.close()
+    }
+}
+
+test "a file that is mostly of the past is written anew" {
+    provide { std.sys.Host, std.os.Libc } { with_profile({ dir =>
+        let syncs = std.sync.Channel.unbounded<str>()
+        let s = Store.open(dir)
+        let _ = says(mut s, 1, asks(A, "one"))
+        let some = std.text.repeat("x", 50_000)
+        for n in 1..8 { let _ = says(mut s, 1, wrote(n, [sets("x", "$n$some")])) }
+        let path = s.path(A)
+        assert whole(path).len() > 350_000
+        s.tick(101_000_000_000, syncs)
+        let _ = says(mut s, 1, wrote(8, [sets("y", "8")]))
+        assert whole("$path.new").ends_with("\"8\"}]}\n") && whole(path).len() > 350_000
+        synced(syncs)
+        assert whole(path).len() < 60_000
+        s.close()
+        let t = Store.open(dir)
+        assert says(mut t, 1, asks(A, "one")) == "Whole 1/8 a [x:->7$some y:->8]\n"
+        t.close()
+        syncs.release()
+    }) }
+}
+
+test "a file that is read counts as used" {
+    provide { std.sys.Host, std.os.Libc } { with_profile({ dir =>
+        let s = Store.open(dir)
+        let _ = says(mut s, 1, asks(A, "one"))
+        let _ = says(mut s, 1, wrote(1, [sets("x", "1")]))
+        let size = whole(s.path(A)).len()
+        let _ = says(mut s, 2, asks(A, "two"), at_home([A]), 200)
+        assert whole(s.path(A)).len() == size
+        let _ = says(mut s, 2, asks(A, "two"), at_home([A]), 200_000)
+        assert whole(s.path(A)).len() == size + 1
+        assert says(mut s, 2, asks(A, "two"), at_home([A]), 200_001) == "Whole 2/0 a [x:->1]\n"
+        s.close()
+    }) }
+}

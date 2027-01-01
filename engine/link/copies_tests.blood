@@ -1,0 +1,133 @@
+namespace link
+
+priv const A: str = "https://a.test"
+
+priv fn wire(word: net.StorageWord, n: u64 = 0, origin: str = A, ops: Vec<net.StorageOp> = []) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(net.StorageNews { word, n, origin: base.own(origin), ops: ops.clone() }.bytes())
+}
+
+priv fn sets(key: str, value: str) -> net.StorageOp {
+    net.StorageOp { key: .Some(base.own(key)), value: .Some(base.own(value)) }
+}
+
+priv fn drops(key: str) -> net.StorageOp { net.StorageOp { key: .Some(base.own(key)) } }
+
+/// What goes out, shortly: the word, the number, whose it is and the changes.
+priv fn sent_all(mut p: Pipe) -> str {
+    let all = std.bytes.Bytes.new()
+    while p.len() > 0 { let b = std.slice.to_vec(p.front()); p.went(b.len()); all.push_bytes(b) }
+    let text = ""
+    let at: u64 = 0
+    while next_frame(all, at) is .Whole { kind, from, to, .. } {
+        at = to
+        assert Kind.of(kind) == .Some(.Store)
+        let .Some(s) = net.read_storage_news(all.view_range(from, to)) else { assert false; break }
+        text.push("${"${s.word}".replace("StorageWord.", "")}:${s.n}:${s.origin[8..9]}${s.url} ")
+        for o in s.ops {
+            let v = o.value ?? "-"
+            text.push("${o.key ?? "all"}=${v[..std.num.min(v.len(), 3)]} ")
+        }
+    }
+    text
+}
+
+test "copies: what is asked and written goes out, and again over the next line until it is confirmed" {
+    let c = Copies.new("me")
+    let p = Pipe {}
+    assert c.say(wire(.Ask), true, mut p) is .None
+    assert c.say(wire(.Ask, 0, "https://b.test"), true, mut p) is .None
+    let _ = c.say(wire(.Wrote, 1, A, [sets("x", "1")]), true, mut p)
+    let _ = c.say(wire(.Wrote, 2, "https://b.test", [drops("y")]), true, mut p)
+    let _ = c.say(wire(.Wrote, 3, A, [sets("x", "2")]), true, mut p)
+    let _ = c.say(wire(.Took, 70), true, mut p)
+    // Nobody asked for this one.
+    let _ = c.say(wire(.Wrote, 4, "https://c.test", [sets("x", "2")]), true, mut p)
+    assert sent_all(mut p) == "Ask:0:ame Ask:0:bme Wrote:1:a x=1 Wrote:2:b y=- Wrote:3:a x=2 Took:70:a "
+    c.hear(wire(.Kept, 1), mut p)
+    c.hear(wire(.Kept, 2, "https://b.test"), mut p)
+    // The line has gone, and one more is written.
+    let _ = c.say(wire(.Wrote, 5, A, [sets("z", "5")]), false, mut p)
+    let _ = c.say(wire(.Took, 70), false, mut p)
+    assert sent_all(mut p) == ""
+    c.again(mut p)
+    assert sent_all(mut p) == "Ask:0:ame Ask:0:bme Wrote:3:a x=2 Wrote:5:a z=5 "
+    // Any word tells what is there.
+    c.hear(wire(.Whole, 5), mut p)
+    c.again(mut p)
+    assert sent_all(mut p) == "Ask:0:ame Ask:0:bme "
+}
+
+test "copies: what is for somebody else isn't asked for again" {
+    let c = Copies.new("me")
+    let p = Pipe {}
+    let _ = c.say(wire(.Ask), true, mut p)
+    let _ = c.say(wire(.Wrote, 1, A, [sets("x", "1")]), true, mut p)
+    c.hear(wire(.Refused), mut p)
+    let _ = sent_all(mut p)
+    c.again(mut p)
+    assert sent_all(mut p) == ""
+}
+
+test "copies: alone for good, a page hears it at once" {
+    let c = Copies.new("me")
+    let p = Pipe {}
+    let _ = c.say(wire(.Ask), false, mut p)
+    let _ = c.say(wire(.Wrote, 1, A, [sets("x", "1")]), false, mut p)
+    assert c.give_up() == [wire(.Refused)]
+    assert c.say(wire(.Ask), false, mut p) == .Some(wire(.Refused))
+    assert c.say(wire(.Wrote, 2), false, mut p) is .None && c.wrote.is_empty()
+}
+
+test "copies: what waits for a line doesn't grow with how often it is written" {
+    let c = Copies.new("me")
+    let p = Pipe {}
+    let _ = c.say(wire(.Ask), true, mut p)
+    let _ = c.say(wire(.Wrote, 1, A, [sets("x", "0")]), true, mut p)
+    let big = std.text.repeat("y", 1_000_000)
+    let most: u64 = 0
+    for i in 2..202 {
+        let _ = c.say(wire(.Wrote, i, A, [sets("x", "$i$big"), sets("b$i", "1"), drops("b$i")]), false, mut p)
+        most = std.num.max(most, c.here)
+    }
+    assert most < HERE + 2_000_000
+    let _ = sent_all(mut p)
+    c.again(mut p)
+    let said = sent_all(mut p)
+    // What had left is as it was. The last one has the last value and the last number.
+    assert said.starts_with("Ask:0:ame Wrote:1:a x=0 Wrote:") && said.contains("x=201 b201=1 b201=- ")
+    c.hear(wire(.Kept, 201), mut p)
+    assert c.wrote.is_empty() && c.away == 0 && c.here == 0
+}
+
+test "copies: no more than so much is on its way, unless something else has to follow" {
+    let c = Copies.new("me")
+    let p = Pipe {}
+    let _ = c.say(wire(.Ask), true, mut p)
+    let big = std.text.repeat("y", 1_000_000)
+    for i in 1..31 { let _ = c.say(wire(.Wrote, i, A, [sets("x", "$i$big")]), true, mut p) }
+    assert p.len() > AWAY && p.len() < AWAY + 2_000_000
+    p = Pipe {}
+    c.hear(wire(.Kept, 1), mut p)
+    assert p.len() > 1_000_000 && c.here == 0
+    for i in 31..41 { let _ = c.say(wire(.Wrote, i, A, [sets("x", "$i$big")]), true, mut p) }
+    assert c.here > 0
+    p = Pipe {}
+    c.push(mut p)
+    assert c.here == 0 && p.len() > 1_000_000
+}
+
+test "copies: changes as they end" {
+    let all = last_ops([sets("a", "1"), sets("b", "1"), sets("a", "2"), drops("b"), sets("c", "1"), sets("b", "3")
+        sets("b", "4"), drops("d")])
+    assert all == [sets("a", "2"), drops("b"), sets("c", "1"), sets("b", "4"), drops("d")]
+    assert last_ops([sets("a", "1"), net.StorageOp {}, sets("b", "1")]) == [net.StorageOp {}, sets("b", "1")]
+    let often: Vec<net.StorageOp> = []
+    for i in 0..1000 { often.push(sets("a", "$i")); often.push(drops("a")) }
+    assert last_ops(often) == [drops("a"), drops("a")]
+    often.push(sets("a", "end"))
+    assert last_ops(often) == [drops("a"), sets("a", "end")]
+    // From what was there at first to what is there at last.
+    let from = net.StorageOp { key: .Some("k"), old: .Some("0"), value: .Some("1") }
+    let to = net.StorageOp { key: .Some("k"), old: .Some("1"), value: .Some("2") }
+    assert last_ops([from, to]) == [net.StorageOp { key: .Some("k"), old: .Some("0"), value: .Some("2") }]
+}
