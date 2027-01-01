@@ -69,9 +69,9 @@ And the small things:
 - **Scrolling** keeps moving even while a page is busy with its own scripts.
 - **A page that crashes** takes down its tab and nothing else.
 - **Everything is still there** the next time: tabs, pins and spaces.
-- **Sign in once**, and you are signed in on every tab, the next time too, until you choose "Sign out of ..." or "Sign
-  out everywhere" in the command bar. Cookies and `localStorage` are kept in your home folder, closed to other users but
-  not encrypted.
+- **Sign in once**, and you are signed in on every tab, the next time too, until the site ends it or you sign out: on
+  the site, or with "Sign out of ..." and "Sign out everywhere" in the command bar. Cookies and `localStorage` are kept
+  in your home folder, closed to other users but not encrypted.
 
 ## Run it
 
@@ -107,7 +107,8 @@ tools/mac/build.sh you@your-mac          # leaves ~/lood/lood.app on the Mac
 
 The app is signed for that Mac only. To sign it with a Developer ID, and have Apple check it so that it opens on other
 Macs, run `~/lood/sign.sh` in Terminal on the Mac. `LOOD_AT=trial tools/mac/build.sh you@your-mac` puts it all in
-`~/trial` instead, and leaves the app you have alone. Both use the same tabs and sign-ins.
+`~/trial` instead, and leaves the app you have alone. Both have the same tabs and sign-ins, and both use the `lood-net`
+of the one you opened first: close that one and wait ten seconds before you open the other.
 
 ## Keys
 
