@@ -12,7 +12,8 @@ The window listens on a Unix stream socket, starts
 `lood-page --socket PATH --width W --height H --scale S --dark 0|1 [--net PATH]`, and accepts one
 connection. `--net` is where `lood-net` listens; without it the page has a network of its own, which forgets everything
 at the end. Its first command is `go`: an address among the arguments could be read by anyone on the machine. (The
-page does take one there, for tests.) The page exits when the socket closes.
+page does take one there, for tests.) The page exits when the socket closes, once
+`lood-net` has what its scripts stored last. A page that is still there after half a second is ended.
 
 ## Frames on the wire
 
@@ -179,7 +180,7 @@ In DIR, all for its owner only:
 | `lock` | held by the one that runs |
 | `cookies` | one JSON object to a line: a cookie, or that it is gone. The last line for a cookie counts, and one that can't be read is skipped. Written before the page hears of the cookie |
 | `hsts` | the sites that want `https`, in the same way |
-| `storage/` | what sites keep in `localStorage`, a file for each origin |
+| `storage/` | what sites keep in `localStorage`, a file for each origin. In the pages of another site an origin has a file of its own for just that site |
 | `key` | 32 random bytes to make tickets with, see below |
 
 Frames, both ways: `[u32 LE length of body][u8 kind][u64 LE request][body]`, 1 GB at most. The first one says who calls,
@@ -191,10 +192,10 @@ A page adds its tickets, in `documents` and `frames`.
 | 0 | to `lood-net` | the greeting |
 | 1 to 7 | page to `lood-net` | requests, `document.cookie`, uploads and WebSockets, named in `engine/link/frames.blood` |
 | 16 to 25 | back | what came of them, in pieces |
-| 64 | window to `lood-net` | `{"op":"forget","site":"example.com"}`: cookies, storage and cache of that site go, with an empty `site` those of all and the list of sites that want `https` |
+| 64 | window to `lood-net` | `{"op":"forget","site":"example.com"}`: cookies, storage and cache of that site go, and what others stored in its pages; with an empty `site` those of all and the list of sites that want `https` |
 | 65 | back | `{"ok":true}` with the same `request`, once that is on disk, or `{"ok":false}` |
 | 70 | page to `lood-net` | `localStorage`: a page asks for what an origin has, or tells what a script has written, see `engine/link/copies.blood` |
-| 71 | back | all that the origin has, what other pages have written, and that what this one wrote is kept |
+| 71 | back | all that the origin has, what other pages have written, that what this one wrote is kept, or that there is nothing for this page. That last one isn't for good: the page's next document may ask again |
 
 A page sends its requests and gets the answers, as `engine/link/` writes them. It can't ask for all cookies, for
 settings or for files, and what it says of itself is believed only as far as `lood-net` has seen it: a site whose

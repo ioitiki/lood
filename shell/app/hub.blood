@@ -48,13 +48,18 @@ priv const TURN: u64 = 64
 /// A page that lets this much pile up has stopped reading.
 priv const MOST_UNREAD: u64 = 16_777_216
 
+/// A page whose line is gone. It has until `by` to hand over what its scripts wrote last, then it is ended. 0: it was.
+priv struct Leaving { pid: u32, by: u64 }
+/// A page that isn't busy needs a few thousandths of a second.
+priv const GRACE: u64 = SECOND / 2
+
 priv struct Hub {
     dir: str
     program: str
     net: Net
     conns: Vec<Conn> = []
     next: u64 = 1
-    dead: Vec<u32> = []
+    dead: Vec<Leaving> = []
     news: Vec<Mail> = []
     look: u64 = 0
 }
@@ -109,11 +114,11 @@ fn hub_run(post: Shared<Mutex<Vec<Post>>>, bells: std.sync.Sink<std.sys.Waker>, 
             while !fds.is_empty_linear() { hub_drop(mut h, mut fds, mut poller, 0) }
             // Whoever signs out and leaves at once isn't to be signed in the next time. Nobody waits for it long.
             h.net.hasten(std.perf.now_ns() + SECOND)
-            if !h.net.owes() { break }
+            if !h.net.owes() && h.dead.is_empty() { break }
         }
         // A process that ends rings no bell, so look again while one is on its way out or in.
         let calm = h.dead.is_empty() && h.conns.find_index({ c => !c.talking }) is .None
-        let wait: Option<u64> = if h.net.waits() { .Some(SECOND / 200) } else if calm { .None } else { .Some(SECOND / 4) }
+        let wait: Option<u64> = if h.net.waits() || !going { .Some(SECOND / 200) } else if calm { .None } else { .Some(SECOND / 4) }
         if h.net.alarm() is .Some(at) {
             let left = at.saturating_sub(std.perf.now_ns())
             wait = .Some(std.num.min<u64>(wait ?? left, left))
@@ -341,19 +346,21 @@ priv fn hub_drop(mut h: Hub, mut fds: Vec<std.os.Fd>, mut poller: std.sys.Poller
     }
     let c = h.conns.swap_remove(i) catch { _ => return }
     if !c.talking { std.os.unlink_quiet(c.path) }
-    // It would go by itself now that its line is gone, unless it hangs.
-    if c.pid != 0 {
-        let _ = std.sys.ProcSys.kill(c.pid.to_i32(), std.sys.SIGKILL)
-        h.dead.push(c.pid)
-    }
+    // It goes by itself now that its line is gone, unless it hangs.
+    if c.pid != 0 { h.dead.push(Leaving { pid: c.pid, by: std.perf.now_ns() + GRACE }) }
 }
 
-/// Collect the processes that have ended, so that they don't stay in the process table.
+/// Collect the processes that have ended, so that they don't stay in the process table, and end those that hang.
 priv fn hub_reap(mut h: Hub) needs { std.sys.ProcSys } {
     let i: u64 = 0
     while i < h.dead.len() {
         let status = std.sys.SpawnStatus { value: 0 }
-        let got = std.sys.ProcSys.wait(h.dead[i].to_i32(), mut status, 1) catch { _ => -1 }
-        if got == 0 { i += 1 } else { let _ = try h.dead.swap_remove(i) }
+        let got = std.sys.ProcSys.wait(h.dead[i].pid.to_i32(), mut status, 1) catch { _ => -1 }
+        if got != 0 { let _ = try h.dead.swap_remove(i); continue }
+        if h.dead[i].by != 0 && std.perf.now_ns() >= h.dead[i].by {
+            let _ = std.sys.ProcSys.kill(h.dead[i].pid.to_i32(), std.sys.SIGKILL)
+            h.dead[i].by = 0
+        }
+        i += 1
     }
 }
