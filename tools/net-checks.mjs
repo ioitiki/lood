@@ -45,7 +45,7 @@ function stop(why) { console.error(why); process.exit(2) }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 // A machine that does much else needs its time. What goes well doesn't wait for it.
-const PATIENCE = 20000
+const PATIENCE = 60000 // Nothing here is judged by it. A machine busy with other things takes 20 s for what floods.
 async function until(what, test, limit = PATIENCE) {
   for (const end = performance.now() + limit; ;) {
     const got = await test()
@@ -2297,7 +2297,7 @@ async function play(name) {
   const place = new Place(name), began = performance.now()
   const took = () => `${((performance.now() - began) / 1000).toFixed(1)} s`
   try {
-    const late = new Promise((_, no) => setTimeout(() => no(new Error('it never came to an end')), 120_000).unref())
+    const late = new Promise((_, no) => setTimeout(() => no(new Error('it never came to an end')), 240_000).unref())
     const skipped = await Promise.race([checks[name](place), late])
     const note = skipped || place.note
     console.log(`${skipped ? 'skip' : 'ok  '} ${name}, ${took()}${note ? `: ${note}` : ''}`)
