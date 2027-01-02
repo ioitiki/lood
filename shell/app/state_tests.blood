@@ -3188,3 +3188,8 @@ test "a wish is told again to the next lood-net, unless it is off" {
     n.utter()
     assert n.outbox == net_frame(64, 2, "{\"op\":\"forget\",\"site\":\"b.org\",\"again\":true}")
 }
+
+test "a build tells its number, and one without says so" {
+    assert build_line("151+") == "Build 151+" && build_line("") == "Build without a number"
+    assert build_from("a749d54", "1 Jan 2027") == "1 Jan 2027 · a749d54" && build_from("", "") == "Made without git"
+}

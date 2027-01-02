@@ -280,6 +280,38 @@ fn link_mark(s: St, mut v: ui.View<Msg>, pal: Pal, x: f32) {
     }
 }
 
+/// `no` and the rest as in built.blood.
+fn build_line(no: str) -> str { if no == "" { "Build without a number" } else { "Build ${no}" } }
+fn build_from(from: str, on: str) -> str { if from == "" { "Made without git" } else { "${on} · ${from}" } }
+
+/// For whoever wants to tell somebody.
+fn built_words() -> str { "lood: ${build_line(BUILT_NO)}, ${build_from(BUILT_FROM, BUILT_ON)}" }
+
+/// Which build this is, over the "i" in the sidebar's last row while the pointer is on that.
+fn about(s: St, mut v: ui.View<Msg>, pal: Pal) {
+    let up = about_hot(mut v) && s.drag is .None && s.menu is .None && !s.bar.open && !s.sure.open
+    let k = v.spring("about", if up { 100.0 } else { 0.0 }, POP) / 100.0
+    // A sidebar that looks in stands this far from the window's edges. The card goes along when it is told to stay.
+    let off = v.spring("about-off", if s.side_on { 0.0 } else { PAD }, GLIDE)
+    if k < 0.01 { return }
+    let low = FOOT_H - 2.0 + 6.0 * std.f32.min(k, 1.3) + off
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("about", ui.Box { h: .Fill, justify: .End, style: over, pad: ui.Insets { left: off + 10.0, top: 0.0, right: 0.0, bottom: low } }) { mut v =>
+        v.decorative()
+        let st = v.style(ui.Style {
+            overlay: true, blocks_input: false, radius: 12.0, bg: .Some(pal.sheet), border_w: 1.0, border: .Some(pal.sheet_line), pad: ui.Insets.xy(14.0, 12.0)
+            shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.36, opacity: ui.clamp01(k), scale: mix(0.92, 1.0, k), anchor_x: 0.2, anchor_y: 1.0, group_opacity: true
+        })
+        v.col("card", ui.Box { w: .Hug, gap: 9.0, style: st }) { mut v =>
+            v.row("first", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                word(mut v, "name", "lood", 13.0, FACE_SEMI, pal.ink)
+                word(mut v, "no", build_line(BUILT_NO), 13.0, FACE_MED, pal.soft)
+            }
+            word(mut v, "from", build_from(BUILT_FROM, BUILT_ON), 11.5, FACE, pal.faint)
+        }
+    }
+}
+
 priv const HINT_W: f32 = 264.0
 
 /// A look at a tab from its row in the sidebar. From row to row the card goes along, and only what is in it changes.

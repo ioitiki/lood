@@ -1,0 +1,9 @@
+/// Which build of lood this is. Here it is a build without a number: `tools/built.sh` writes this file anew, with the
+/// number in it, into the copy of this folder that is built.
+namespace lood
+
+/// How many commits it has in it, with a "+" when something in the folder wasn't committed.
+const BUILT_NO: str = ""
+/// The last one of them, and its day.
+const BUILT_FROM: str = ""
+const BUILT_ON: str = ""

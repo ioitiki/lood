@@ -1728,3 +1728,57 @@ test "a preview that loses its picture fades like any other" {
     for _i in 0..60u64 { d.tick(mut s, 16) }
     assert d.scene.rect_of(card) is .None
 }
+
+/// The "i" in the last row of the sidebar that hangs in `side`, and the card it calls.
+priv fn about_in(side: ui.Id) -> ui.Id { side.child("foot").child("about").child("hit") }
+priv fn about_card() -> ui.Id { ui.key("root").child("about").child("card") }
+
+test "the i in the sidebar tells the build while the pointer is on it, and a click copies it" {
+    for looks_in in [false, true] {
+        let (s, d, _rows) = five()
+        let side = if looks_in { card_key().child("side") } else { ui.key("root").child("side").child("body") }
+        if looks_in {
+            d.tell(mut s, .Side)
+            d.tick(mut s, 1000)
+            d.point(mut s, 2.0, 300.0)
+            for _i in 0..60u64 { d.tick(mut s, 16) }
+        }
+        let assert .Some(r) = d.scene.rect_of(about_in(side))
+        assert d.scene.rect_of(about_card()) is .None
+        d.point(mut s, r.x + r.w * 0.5, r.y + r.h * 0.5)
+        for _i in 0..60u64 { d.tick(mut s, 16) }
+        let assert .Some(c) = d.scene.rect_of(about_card())
+        // Over the "i", within the window, and off the row it belongs to.
+        assert d.air(about_card()) > 0.99 && c.x >= 0.0 && c.bottom() <= r.y && c.x < r.x && c.right() > r.right()
+        d.point(mut s, r.x + r.w * 0.5, 300.0)
+        for _i in 0..60u64 { d.tick(mut s, 16) }
+        assert d.scene.rect_of(about_card()) is .None
+        d.click_in(mut s, r)
+        assert s.clip is .Some(text) && text == built_words()
+        assert s.toast == "Build number copied"
+    }
+}
+
+test "the beads of the spaces stay clear of the i, of the plus and of each other, and in the middle where there is room" {
+    for (w, n, even) in [(SIDE_MIN, 4u64, false), (SIDE_MIN, 5, false), (SIDE_MIN, 6, false), (220.0, 6, false), (260.0, 4, true)] {
+        let (s, _d, _rows) = five()
+        s.side_w = w
+        while s.spaces.len() < n { update(mut s, .NewSpace, mut ui.Cmds.new<Msg>()) }
+        let d = desk(mut s, 1200.0, 800.0)
+        for _i in 0..60u64 { d.tick(mut s, 16) }
+        let side = ui.key("root").child("side").child("body")
+        let row = side.child("foot").child("spaces")
+        let assert .Some(i) = d.scene.rect_of(about_in(side))
+        let assert .Some(plus) = d.scene.rect_of(side.child("foot").child("more").child("hit"))
+        // What one can hit of a bead is wider than the bead.
+        let (low, high) = (i.right(), i.right())
+        for k in 0..n {
+            let assert .Some(hit) = d.scene.rect_of(row.index(s.spaces[k].id).child("hit"))
+            if k == 0 { low = hit.x }
+            assert hit.x >= high - 0.01 && hit.w >= 12.0
+            high = hit.right()
+        }
+        assert high <= plus.x + 0.01
+        if even { assert ((low + high) * 0.5 - w * 0.5).abs() < 1.0 }
+    }
+}

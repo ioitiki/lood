@@ -24,6 +24,8 @@ put() { rsync -az --delete --exclude .blood "$1" "$mac:$2"; }
 [ -d shell/vendor ] || tools/vendor.sh window
 tools/vendor.sh check window
 if [ "$what" = all ]; then [ -d engine/vendor ] || tools/vendor.sh engine; tools/vendor.sh check engine; fi
+# Asked before the engine compiles, which takes minutes: what is committed meanwhile is not in it.
+built=$(tools/built.sh) number=$(tools/built.sh number)
 on "mkdir -p ~/$at/build"
 if [ "$what" = window ]; then
   on "cd ~/$at/build && [ -x lood-page ] && [ -x lood-net ]" ||
@@ -41,7 +43,8 @@ else
   put "$copy/link/" "$at/build/link/"
 fi
 put shell/ "$at/build/shell/"; put tools/mac/ "$at/build/mac/"
-on "AT=$at VERSION=$version SUM=$sum WHAT=$what bash -s" <<'MAC'
+on "cat > ~/$at/build/shell/app/built.blood" <<< "$built"
+on "AT=$at VERSION=$version SUM=$sum WHAT=$what BUILT=$number bash -s" <<'MAC'
 set -euo pipefail
 cd ~/"$AT"/build
 if [ ! -x blood27/blood ]; then
@@ -61,7 +64,9 @@ fi
 (cd shell && BLOOD_TOOLCHAIN_AUTO=0 nice ../blood27/blood build lood.main -o ../lood)
 app=lood.app.new; rm -rf $app; mkdir -p $app/Contents/MacOS $app/Contents/Resources/fonts
 cp lood lood-page lood-net $app/Contents/MacOS/; cp shell/assets/fonts/* $app/Contents/Resources/fonts/
-cp mac/Info.plist $app/Contents/; cp mac/lood.icns $app/Contents/Resources/; cp mac/sign.sh ../sign.sh
+cp mac/Info.plist $app/Contents/
+[ -z "$BUILT" ] || plutil -replace CFBundleVersion -string "$BUILT" $app/Contents/Info.plist
+cp mac/lood.icns $app/Contents/Resources/; cp mac/sign.sh ../sign.sh
 for p in lood-page lood-net; do codesign --force --sign - $app/Contents/MacOS/$p; done
 codesign --force --sign - $app; codesign --verify --strict $app
 # The one in use is deleted only when the new one is in its place.

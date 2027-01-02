@@ -190,6 +190,10 @@ and the pages go on. The window also needs another version of Blood than the oth
 about a minute. `--dev` skips optimization. `lood-net` stays for ten seconds after the last window has closed, so wait
 that long before you try a new one.
 
+The small "i" at the lower left tells which build the window is from: the number of commits in it, with a "+" when
+something wasn't committed, and the last one's day and name. A click copies that. What you changed in the `vendor` folders
+only counts once it is saved as patches, as below.
+
 The engine isn't in this repository. `tools/vendor.sh` fetches it at a pinned commit into `engine/vendor/` and applies the
 patches, and `tools/build.sh` does that by itself the first time. Change what you like in `engine/vendor/`, then run
 `tools/patches.sh`: it writes your changes back into `engine/patches/`, which is what git keeps.

@@ -144,20 +144,42 @@ fn new_row(mut v: ui.View<Msg>, pal: Pal, a: f32) {
 priv fn foot(s: St, mut v: ui.View<Msg>, pal: Pal) {
     v.row("foot", ui.Box { h: fixed(FOOT_H), align: .Center, pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 4.0 } }) { mut v =>
         tool(mut v, "theme", "Light or dark", if s.dark { .Moon } else { .Sun }, 30.0, pal, pal.soft, .Theme)
+        let on = v.spring("about-ink", if about_hot(mut v) { 100.0 } else { 0.0 }, QUICK) / 100.0
+        tool(mut v, "about", "Copy the build number", .Info, ABOUT, pal, pal.faint.mix_srgb(pal.soft, ui.clamp01(on)), .CopyText { text: built_words(), said: "Build number copied" }, 13.0)
+        // What the beads have of the row, and how much more than they need. Many in a narrow sidebar stand closer.
+        let n = s.spaces.len().to_f32()
+        let spare = s.side_w - 76.0 - ABOUT - (n * (10.0 + AIR) + 12.0)
+        let air = std.f32.clamp(AIR + spare / n, 4.0, AIR)
         v.row("spaces", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 2.0 }) { mut v =>
-            for i in 0..s.spaces.len() { dot(s, mut v, pal, i) }
+            for i in 0..s.spaces.len() { dot(s, mut v, pal, i, air) }
         }
+        // As much at the right, so that the beads are in the middle, as far as they leave room for it.
+        v.rect("even", ui.Box { w: fixed(std.f32.clamp(spare, 0.0, ABOUT)), h: fixed(1.0) })
         tool(mut v, "more", "New space", .Plus, 30.0, pal, pal.soft, .NewSpace)
     }
 }
 
-/// A space in the footer: a bead, drawn out to a capsule for the one on show.
-priv fn dot(s: St, mut v: ui.View<Msg>, pal: Pal, i: u64) {
+/// How large the "i" in the footer is, which tells what build this is.
+priv const ABOUT: f32 = 22.0
+/// How much wider than a bead is what one can hit of it.
+priv const AIR: f32 = 14.0
+
+/// Whether the pointer is on it, in the sidebar beside the page or in the one that looks in.
+fn about_hot(mut v: ui.View<Msg>) -> bool {
+    let root = ui.key("root")
+    for side in [root.child("side").child("body"), root.child("peek").child("slide").child("body").child("pad").child("card").child("side")] {
+        if v.is_hovered(side.child("foot").child("about").child("hit")) { return true }
+    }
+    false
+}
+
+/// A space in the footer: a bead, drawn out to a capsule for the one on show. `air`: how much wider it is to the pointer.
+priv fn dot(s: St, mut v: ui.View<Msg>, pal: Pal, i: u64, air: f32) {
     v.stack_ix(s.spaces[i].id, ui.Box { w: .Hug, h: fixed(28.0) }) { mut v =>
         let on = v.spring("on", if s.space == i { 100.0 } else { 0.0 }, PILL) / 100.0
         let w = std.f32.max(8.0 + 14.0 * on, 6.0)
-        v.button_box("hit", s.spaces[i].name, fixed(w + 14.0), .Fill, v.style(bare_button(8.0, pal.well, pal.hover)), .ToSpace { at: i })
-        v.row("face", ui.Box { w: fixed(w + 14.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.button_box("hit", s.spaces[i].name, fixed(w + air), .Fill, v.style(bare_button(8.0, pal.well, pal.hover)), .ToSpace { at: i })
+        v.row("face", ui.Box { w: fixed(w + air), h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.decorative()
             let (a, b) = hue(s.spaces[i].hue, 0.15)
             let bead = v.style(ui.Style { corners: .Capsule, bg: .Some(lab(mix(0.60, 0.68, pal.dark), a, b, mix(0.55, 1.0, ui.clamp01(on)))) })

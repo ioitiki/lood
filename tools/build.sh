@@ -12,7 +12,17 @@ mkdir -p out
 case $what in all|window) [ -d shell/vendor ] || tools/vendor.sh window; tools/vendor.sh check window;; esac
 if [ $what != window ]; then [ -d engine/vendor ] || tools/vendor.sh engine; tools/vendor.sh check engine; fi
 
-window() { (cd shell && { [ -f package.lock ] || blood pkg lock; } && blood build lood.main $dev -o ../out/lood.new) && mv out/lood.new out/lood; }
+# The window is built in a copy as well, since only there it is told its number. That copy is small and stays, so that the
+# next build takes only seconds.
+window() {
+  copy=.cache/build/window; mkdir -p $copy/app
+  [ -f shell/package.lock ] || (cd shell && blood pkg lock) || return
+  rsync -a --checksum --delete --exclude .blood --exclude /app/built.blood shell/ $copy/ || return
+  tools/built.sh > $copy/built.new || return
+  # Left alone when it says the same, and then nothing is compiled anew.
+  if cmp -s $copy/built.new $copy/app/built.blood; then rm $copy/built.new; else mv $copy/built.new $copy/app/built.blood; fi
+  (cd $copy && blood build lood.main $dev -o ../../../out/lood.new) && mv out/lood.new out/lood
+}
 # What belongs to the engine is built in a fresh copy: with the store of an earlier build and changed vendored files
 # this compiler can run on for ever, at 10 GB, instead of finishing. The copy (some GB) goes away afterwards.
 engine() ( # entry program
