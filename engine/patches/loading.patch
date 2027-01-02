@@ -508,15 +508,24 @@
  }
  
  priv fn classic_type(t: str) -> bool {
-@@ -106,6 +110,7 @@
+@@ -105,9 +109,14 @@
+     let kind = lower(attr_or_empty(h.doc, node, base.atom.TYPE).trim_view())
      let module = kind == "module"
      if kind == "importmap" {
++        let outside = script_source(h.doc, node).is_some()
++        let text = if outside { "" } else { h.doc.text_content(node) }
++        // Like any other script, it starts when it has its text, and only where scripts may stand in the page: it says
++        // what all the others will run.
++        if !outside && text.is_empty() { return }
          h.doc.nodes[node.ix].flags |= dom.F_SCRIPT_STARTED
-+        if script_source(h.doc, node).is_some() { h.schedule(.ScriptFailure, node.ix, 0, false); return }
-         let text = h.doc.text_content(node)
-         import_map(mut h, text)
+-        let text = h.doc.text_content(node)
+-        import_map(mut h, text)
++        if outside { h.schedule(.ScriptFailure, node.ix, 0, false); return }
++        if csp_inline(mut h, "script-src-elem", node, text) { import_map(mut h, text) }
          return
-@@ -229,14 +234,20 @@
+     }
+     if !module && (!classic_type(kind) || h.doc.has_attr(node, base.atom.NOMODULE)) { return }
+@@ -229,14 +238,20 @@
      if changed { tell_leaving(mut p) }
      if run_travels(mut p) { changed = true }
      let back = p.host.at

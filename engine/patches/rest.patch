@@ -181,7 +181,7 @@
 +}
 --- a/engine/web/lood_modules_tests.blood
 +++ b/engine/web/lood_modules_tests.blood
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,135 @@
 +/// A turn that only looks whether a document has scripts to run.
 +namespace web
 +
@@ -229,6 +229,29 @@
 +    eval_module(mut rt, 0)?
 +    rt.run_jobs()?
 +    assert rt.eval_script("answer", "https://example.test/")? == js.Value.int(42)
++}
++
++test "an import map needs the page's leave like any script that stands in it: a nonce or its checksum" {
++    let map = "{\"imports\":{\"./dep.js\":\"/other.js\"}}"
++    let sum = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(map)), .Standard)
++    for (rule, nonce, want) in [
++        ("script-src 'self'", "", "dep.js"), ("script-src 'self' 'nonce-r'", "", "dep.js"), ("script-src 'self' 'nonce-r'", " nonce=r", "other.js")
++        ("script-src 'self' 'sha256-$sum'", "", "other.js"), ("img-src 'self'", "", "other.js")
++    ] {
++        let rt = js.Runtime.new()?
++        defer rt.close()
++        rt.host.o.scripts = true
++        rt.host.set_content("<meta http-equiv=Content-Security-Policy content=\"$rule\"><script type=importmap$nonce>$map</script>", "https://example.test/")
++        assert (mapped_url(mut rt.host.view.scripts, "./dep.js", "https://example.test/main.js") ?? "") == "https://example.test/$want"
++    }
++}
++
++test "an import map that is put into the page empty counts once it has its text" {
++    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
++    defer p.close()
++    p.set_content("<script>let s = document.createElement('script'); s.type = 'importmap'; document.head.append(s); s.textContent = '{\"imports\":{\"x\":\"/x.js\"}}'</script>", "https://example.test/")
++    let _ = script_tasks(mut p)
++    assert (mapped_url(mut p.host.view.scripts, "x", "https://example.test/main.js") ?? "") == "https://example.test/x.js"
 +}
 +
 +// From upstream, commit 12a4dac with the change itself: both go with the next engine.
