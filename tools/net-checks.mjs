@@ -1925,6 +1925,35 @@ const checks = {
     same('what is there then', await a.run('return [document.cookie, localStorage.token]'), ['sid=real', 'real'])
   },
 
+  // The time a script waits isn't its own: it still gets to its end, or the page would stay half built. And it doesn't
+  // wait again and again for who doesn't answer, nor long where it only sets something.
+  async resumed(p) {
+    await p.start()
+    const tabs = await Promise.all([1, 2, 3, 4].map(() => p.tab(`${p.site()}/page`)))
+    await tabs[0].run("document.cookie = 'sid=real'; localStorage.token = 'real'; await text('/small')")
+    const work = "for (const t = performance.now(); performance.now() - t < 1500;) document.createElement('p')"
+    const all = async (silence, codes) => {
+      p.net.kill('SIGSTOP')
+      const ends = Promise.all(codes.map((code, i) => tabs[i + 1].run(code)))
+      await sleep(silence)
+      p.net.kill('SIGCONT')
+      return ends
+    }
+    const timed = (code) => `const t = performance.now(); ${code}; const ms = performance.now() - t; ${work}; return ms`
+    const [cookie, token, set] = await all(4200, [`const c = document.cookie; ${work}; return c`,
+      `const { token } = localStorage; ${work}; return token ?? null`, timed("document.cookie = 'seen=1'")])
+    same('what scripts saw that went on then', [cookie.replace('; seen=1', ''), token], ['sid=real', 'real'])
+    holds(`setting a cookie took ${set.toFixed(0)} ms`, set < 4000)
+    const [stood, both] = await all(7500, [
+      timed("cookieStore.set('a', 'b'); for (let i = 0; i < 1000; i++) document.cookie"),
+      "const c = document.cookie; await new Promise((r) => setTimeout(r)); return [c, document.cookie]"])
+    holds(`looking a thousand times took ${stood.toFixed(0)} ms`, stood > 4900 && stood < 7400)
+    same('what two scripts saw, one after the other', both.map((c) => c.includes('sid=real')), [false, true])
+    const then = await tabs[1].run('return document.cookie')
+    same('what is there then', then.split('; ').sort(), ['a=b', 'seen=1', 'sid=real'])
+    p.note = `${set.toFixed(0)} ms for setting one, ${stood.toFixed(0)} ms for a thousand looks`
+  },
+
   // When it dies while a script waits for its cookies, the next one answers.
   async reread(p) {
     await p.start()

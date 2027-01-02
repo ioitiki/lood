@@ -204,7 +204,12 @@
      let _ = h.scheduler.ticks.remove(child)
 --- a/engine/web/loader_events.blood
 +++ b/engine/web/loader_events.blood
-@@ -30,6 +30,10 @@
+@@ -26,10 +26,15 @@
+     if ev is .CookieBatch(cookies) { h.publish_cookie_batch(cookies); return }
+     if ev is .EncodedSize { .. } | .WsHandshake { .. } { return }
+     let id = event_id(ev)
++    if ev is .Cookies { .. } && id == h.tools.unheard { h.tools.unheard = 0 }
+     if id == net.WIRE.raw {
          if move ev is .WsMessage { bytes, .. } { h.tools.wire.push(move bytes) }
          return
      }
@@ -215,7 +220,7 @@
      if h.o.trace_turns {
          mark_input(mut h, id, ev)
          if ev is .Head { head, .. } && !head.timing.is_empty() { transport_turn(mut h, id, head) }
-@@ -374,6 +378,11 @@
+@@ -374,6 +379,11 @@
                  csp_redirect_note(mut h, if object { "object-src" } else { "frame-src" }, owner, blocked_url.clone())
                  h.enter(child)
              }
@@ -227,7 +232,7 @@
              if h.view.parent != NO_SLOT && !(kind is .Aborted) && !h.view.retired { h.note("frame: $message") }
              fail_document(mut h, .Net(kind), message)
          }
-@@ -449,6 +458,8 @@
+@@ -449,6 +459,8 @@
      h.view.phase = .Interactive
      h.platform.realm.timing.interactive = elapsed_ms(h)
      h.view.scripts.dom_ready = !h.o.scripts
