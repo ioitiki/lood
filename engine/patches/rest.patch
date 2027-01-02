@@ -10,30 +10,14 @@
      if text == "" || h.view.self_made || csp_inline(mut h, "style-src-attr", n, text) { let _ = h.doc.unstyled.remove(n.ix) } else { let _ = h.doc.unstyled.insert(n.ix) }
 --- a/engine/web/html_heap.blood
 +++ b/engine/web/html_heap.blood
-@@ -101,7 +101,8 @@
- 
- @derive(Copy)
- /// `depth`: what the entered heap had counted. Meanwhile it goes on from the caller's count, as they share the stack.
--priv struct ReturnTo { doc: u32, pos: u32, depth: u32 }
-+/// `lent`: what scripts had got back of their time by then. What is added meanwhile is the caller's too.
-+priv struct ReturnTo { doc: u32, pos: u32, depth: u32, lent: u64 }
- 
- /// In calls through natives: see `js.Runtime.native_limit`. tests/smoke/depth.mjs measures whether it is enough.
- priv const CROSSING: u32 = 1
-@@ -143,7 +144,7 @@
-     let host_deadline = rt.host.deadline
-     let deadline = if caller_deadline == 0 { host_deadline } else if host_deadline == 0 { caller_deadline } else { std.num.min(caller_deadline, host_deadline) }
-     rt.set_deadline(deadline)
--    ReturnTo { doc, pos, depth: own }
-+    ReturnTo { doc, pos, depth: own, lent: rt.host.tools.lent }
- }
- priv fn peer_leave(mut rt: js.Runtime, back: ReturnTo) {
-     ask_frame(mut rt)
-@@ -152,6 +153,7 @@
+@@ -151,7 +151,10 @@
+     // Promises settled there go on in a task of that document: this one that does nothing else.
      if rt.next_job < rt.jobs.len() && rt.host.html_api.bridge.depth == 1 { rt.host.schedule(.Details, NO_SLOT, 0, false) }
      rt.depth = back.depth
++    // What was given back there is the caller's too. Its own limit may have it already, when it was called from there.
++    let limit = rt.deadline_ns
      peer_switch(mut rt, back.doc, back.pos)
-+    if rt.deadline_ns != 0 { rt.deadline_ns += rt.host.tools.lent.saturating_sub(back.lent) }
++    if rt.deadline_ns != 0 { rt.deadline_ns = std.num.max(rt.deadline_ns, limit) }
      rt.host.html_api.bridge.depth -= 1
  }
  

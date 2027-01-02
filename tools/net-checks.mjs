@@ -2333,6 +2333,32 @@ const checks = {
     p.note = `${set.toFixed(0)} ms for setting one, ${stood.toFixed(0)} ms for a thousand looks`
   },
 
+  // It has died and nobody comes. A page waits for a while again and again, then it goes on without, whatever it wants.
+  async absent(p) {
+    await p.start()
+    const wants = ["document.cookie = 'visit=1'", "document.cookie = 'test=1'; document.cookie"]
+    const tabs = await Promise.all(wants.map(() => p.tab(`${p.site()}/page`)))
+    await tabs[0].run("document.cookie = 'sid=real'; await text('/small')")
+    await p.kill()
+    await Promise.all(wants.map((code, i) => tabs[i].run(`const from = performance.now(); window.waits = []
+      setInterval(() => {
+        const t = performance.now(); ${code}; const ms = performance.now() - t
+        if (ms > 500) waits.push([t - from, ms])
+      }, 100)`)))
+    await sleep(21000)
+    await p.start()
+    await sleep(1500) // Until the pages have found it.
+    const stood = []
+    for (const [i, t] of tabs.entries()) {
+      const [waits, cookie] = await t.run('return [waits, document.cookie]')
+      stood.push(waits.reduce((sum, [, ms]) => sum + ms, 0))
+      const end = Math.max(...waits.map(([at, ms]) => at + ms))
+      holds(`${wants[i]}: it stood still for ${stood[i].toFixed(0)} ms, until ${end.toFixed(0)}`, stood[i] > 9000 && end < 18500)
+      holds(`what is there then: ${cookie}`, cookie.includes('sid=real'))
+    }
+    p.note = `the pages stood still for ${stood.map((ms) => (ms / 1000).toFixed(1)).join(' and ')} of 21 s`
+  },
+
   // When it dies while a script waits for its cookies, the next one answers.
   async reread(p) {
     await p.start()

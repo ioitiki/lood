@@ -243,9 +243,9 @@ was under way fails, setting a cookie too: it may have been done. A look at `doc
 waits for as long as there is no `lood-net`.
 
 A script waits up to 5 s for `document.cookie` and for its first look at `localStorage`, and up to 2 s where it sets a
-cookie or the page has a network of its own. Then it gets nothing. It may run that much longer, up to 5 s for one task, and
-waits only once in a task for who doesn't answer. After 15 s without an answer the page doesn't wait any more until there is
-one.
+cookie or the page was started without `--net`. Then it gets nothing. It may run that much longer, up to 5 s for one task,
+and waits only once in a task for who doesn't answer. After 15 s without an answer the page doesn't wait any more until
+there is one.
 
 When more than 256 MB wait for a server on a WebSocket, it ends with 1006.
 

@@ -1,6 +1,6 @@
 --- a/engine/web/lood_storage_tests.blood
 +++ b/engine/web/lood_storage_tests.blood
-@@ -0,0 +1,650 @@
+@@ -0,0 +1,698 @@
 +/// `localStorage` that somebody outside keeps. Here that is the test itself: it reads what the page says, and answers.
 +namespace web
 +
@@ -200,7 +200,8 @@
 +        let from = now()
 +        assert s.run("document.cookie='a=1';document.cookie='b=2';$WORK") == "ended"
 +        assert now() - from >= 1_900_000_000 && now() - from < 3_900_000_000
-+        assert s.looked() == (0, 2)
++        // The look is to tell when there is somebody again.
++        assert s.looked() == (1, 2)
 +        s.close()
 +        // This looks before and after.
 +        s = shared()?
@@ -231,6 +232,53 @@
 +            // In the next script, or when the page has seen to it before.
 +            if look == "document.cookie" { s.settle() }
 +            assert s.took("document.cookie") >= 4_900_000_000
++            s.close()
++        }
++    }
++}
++
++test "shared storage: frames that call each other get the time back once" {
++    provide { std.sys.Host } {
++        let s = shared(true)?
++        let from = now()
++        let _ = s.run("window.to=n=>n?frames[0].eval('parent.to('+(n-1)+')'):document.cookie;to(3);for(;;){}")
++        // It waits for 5 s, and has 5 s of its own.
++        assert now() - from >= 9_800_000_000 && now() - from < 14_000_000_000
++        s.close()
++    }
++}
++
++test "shared storage: that setting a cookie was given up doesn't mean that there is somebody again" {
++    provide { std.sys.Host } {
++        let s = shared()?
++        assert s.took("document.cookie='a=1'") >= 1_900_000_000
++        let open = s.p.host.tools.unheard
++        while move s.asked.try_recv() is .Ok(c) {
++            if c is .Cookie { id, set, .. } { if set != "" { let _ = s.says.send(.Cookies { id, text: "" }) } }
++        }
++        s.settle()
++        assert open != 0 && s.p.host.tools.unheard == open
++        s.p.host.tools.unheard_since = now() - SILENCE_NS
++        assert s.took("document.cookie='b=1'") < 1_900_000_000
++        let _ = s.says.send(.Cookies { id: net.ReqId { raw: open }, text: "a=1" })
++        assert s.took("document.cookie='c=1'") >= 1_900_000_000
++        s.close()
++    }
++}
++
++test "shared storage: nobody hears that cookies are gone when only the answer is missing" {
++    provide { std.sys.Host } {
++        for missing in 0u64..4 {
++            let s = shared()?
++            let _ = s.run("var got=[];cookieStore.addEventListener('change',e=>got.push([e.changed.length,e.deleted.length]))")
++            // What it asks next is a look, the setting, and a look again.
++            let id = s.p.host.io.fresh_id().raw
++            for (i, text) in [(1u64, "sid=1"), (2u64, ""), (3u64, "sid=1; a=1")] {
++                if i != missing { let _ = s.says.send(.Cookies { id: net.ReqId { raw: id + i }, text: base.own(text) }) }
++            }
++            let _ = s.run("document.cookie='a=1'")
++            s.settle()
++            assert s.run("JSON.stringify(got)") == (if missing == 0 { "[[1,0]]" } else { "[]" })
 +            s.close()
 +        }
 +    }
@@ -630,7 +678,7 @@
 +        let s = shared(false, "<iframe srcdoc='<p>in'></iframe><iframe></iframe>")?
 +        let _ = s.clients()
 +        for frame in 0..2 {
-+            let _ = s.run("frames[$frame].eval('document.cookie=\"a=1\"')")
++            let _ = s.run("frames[$frame].eval('document.cookie')")
 +            assert s.clients() == "$HERE/p in $HERE/p through "
 +        }
 +        s.close()
@@ -684,11 +732,11 @@
          rt.host.platform.areas.push(StorageArea { origin: move origin, session, file: move file, data: move data })
 -    }
 +    } else if shared && storage_again(mut rt.host, origin) is .Some(data) { rt.host.platform.areas[index].data = data }
-+    if shared { give_back(mut rt, from) }
++    if shared { give_back(mut rt, from)? }
      let slot = add_storage(mut rt, Storage { area: index })
      let v = wrap_storage(mut rt, slot)
      let _ = rt.root(v)
-@@ -128,18 +131,35 @@
+@@ -128,18 +131,40 @@
  /// pending page resources. An offline test realm has no cookie authority.
  priv fn cookies(mut h: Host, line: str) -> str {
      if h.io.waker.is_none() { return "" }
@@ -704,7 +752,12 @@
 +    let id = ask_cookies(mut h, line)
      loop {
 -        let .Some(e) = h.io.next_until(stop) else { return "" }
-+        let .Some(e) = h.io.next_until(stop) else { unanswered(mut h, id, from); return "" }
++        let .Some(e) = h.io.next_until(stop) else {
++            // Setting one is given up after a while when nobody is there. A look isn't, and is answered right after it.
++            if line != "" && h.tools.storage_shared && h.tools.unheard == 0 { id = ask_cookies(mut h, "") }
++            unanswered(mut h, id, from)
++            return ""
++        }
          if e is .CookieBatch(batch) { h.drain_cookie_batches(); h.publish_cookie_batch(batch); continue }
 -        if e is .Cookies { id: req, text } && req.raw == id.raw { return text.clone() }
 +        if e is .Cookies { id: req, text } && req.raw == id.raw { h.tools.unheard = 0; return text.clone() }
@@ -722,21 +775,21 @@
 +    id
 +}
 +/// `cookies` for a script, whose time the wait isn't.
-+priv fn script_cookies(mut rt: js.Runtime, line: str) -> str {
++priv fn script_cookies(mut rt: js.Runtime, line: str) -> str fails { js.Throw } {
 +    let from = now()
 +    let text = cookies(mut rt.host, line)
-+    give_back(mut rt, from)
++    give_back(mut rt, from)?
 +    text
 +}
  /// Why script cannot access `document.cookie` in this document, `None` when it can.
  priv fn cookie_access_error(rt: js.Runtime, verb: str, preposition: str) -> Option<str> {
      if rt.host.view.opaque_origin {
-@@ -157,17 +177,17 @@
+@@ -157,17 +182,20 @@
  }
  pub fn Document_cookie(mut rt: js.Runtime) -> str fails { js.Throw } {
      if cookie_access_error(rt, "read", "from") is .Some(why) { fail win_error(mut rt, "SecurityError", why) }
 -    if rt.host.tools.no_cookies { "" } else { cookies(mut rt.host, "") }
-+    if rt.host.tools.no_cookies { "" } else { script_cookies(mut rt, "") }
++    if rt.host.tools.no_cookies { "" } else { script_cookies(mut rt, "")? }
  }
  pub fn Document_set_cookie(mut rt: js.Runtime, value: str) fails { js.Throw } {
      if cookie_access_error(rt, "set", "on") is .Some(why) { fail win_error(mut rt, "SecurityError", why) }
@@ -744,12 +797,15 @@
      let heard = cookies_heard(rt)
 -    let before = if heard { cookies(mut rt.host, "") } else { "" }
 -    let _ = cookies(mut rt.host, value)
-+    let before = if heard { script_cookies(mut rt, "") } else { "" }
-+    let _ = script_cookies(mut rt, value)
++    let before = if heard { script_cookies(mut rt, "")? } else { "" }
++    // Where nobody has answered, nobody knows what has changed.
++    let known = rt.host.tools.unheard == 0
      rt.host.tools.cookies_dirty = true
++    let _ = script_cookies(mut rt, value)?
      if heard {
 -        let after = cookies(mut rt.host, "")
-+        let after = script_cookies(mut rt, "")
++        let after = script_cookies(mut rt, "")?
++        if !known || rt.host.tools.unheard != 0 { return }
          let store = win_object(mut rt, CLS_COOKIE_STORE)
          cookies_changed(mut rt, store, before, after)
      }
@@ -792,15 +848,60 @@
          h.tools.storage_overflow.retain { prior => prior.origin != origin }
 --- a/engine/web/storage_cookies.blood
 +++ b/engine/web/storage_cookies.blood
-@@ -27,7 +27,7 @@
+@@ -25,9 +25,9 @@
+     if value is .Some(v) { win_text(mut rt, o, "value", v) }
+     o
  }
- priv fn seen_cookies(mut rt: js.Runtime) -> Vec<(str, str)> {
+-priv fn seen_cookies(mut rt: js.Runtime) -> Vec<(str, str)> {
++priv fn seen_cookies(mut rt: js.Runtime) -> Vec<(str, str)> fails { js.Throw } {
      if rt.host.tools.no_cookies { return [] }
 -    cookie_pairs(cookies(mut rt.host, ""))
-+    cookie_pairs(script_cookies(mut rt, ""))
++    cookie_pairs(script_cookies(mut rt, "")?)
  }
  priv fn check_cookie_url(mut rt: js.Runtime, options: CookieStoreGetOptions, method: str) fails { js.Throw } {
      check_cookie_origin(mut rt, method)?
+@@ -37,9 +37,9 @@
+         if strip_fragment(to) != strip_fragment(rt.host.doc.url) { fail rt.type_error("URL must match the document URL") }
+     }
+ }
+-priv fn find_cookies(mut rt: js.Runtime, name: Option<str>, all: bool) -> js.Value {
++priv fn find_cookies(mut rt: js.Runtime, name: Option<str>, all: bool) -> js.Value fails { js.Throw } {
+     let out: Vec<js.Value> = []
+-    for c in seen_cookies(mut rt) {
++    for c in seen_cookies(mut rt)? {
+         if name is .Some(n) { if c.0 != n { continue } }
+         out.push(cookie_item(mut rt, c.0, .Some(c.1.clone())))
+         if !all { break }
+@@ -49,16 +49,16 @@
+     rt.resolve(p, v)
+     p
+ }
+-pub fn CookieStore_get(mut rt: js.Runtime, name: str) -> js.Value fails { js.Throw } { check_cookie_origin(mut rt, "get")?; find_cookies(mut rt, .Some(base.own(name.trim())), false) }
++pub fn CookieStore_get(mut rt: js.Runtime, name: str) -> js.Value fails { js.Throw } { check_cookie_origin(mut rt, "get")?; find_cookies(mut rt, .Some(base.own(name.trim())), false)? }
+ priv fn cookie_name(o: CookieStoreGetOptions) -> Option<str> { if o.name is .Some(n) { .Some(base.own(n.trim())) } else { .None } }
+ pub fn CookieStore_get_2(mut rt: js.Runtime, options: CookieStoreGetOptions) -> js.Value fails { js.Throw } {
+     check_cookie_url(mut rt, options, "get")?
+-    find_cookies(mut rt, cookie_name(options), false)
++    find_cookies(mut rt, cookie_name(options), false)?
+ }
+-pub fn CookieStore_get_all(mut rt: js.Runtime, name: str) -> js.Value fails { js.Throw } { check_cookie_origin(mut rt, "getAll")?; find_cookies(mut rt, .Some(base.own(name.trim())), true) }
++pub fn CookieStore_get_all(mut rt: js.Runtime, name: str) -> js.Value fails { js.Throw } { check_cookie_origin(mut rt, "getAll")?; find_cookies(mut rt, .Some(base.own(name.trim())), true)? }
+ pub fn CookieStore_get_all_2(mut rt: js.Runtime, options: CookieStoreGetOptions) -> js.Value fails { js.Throw } {
+     check_cookie_url(mut rt, options, "getAll")?
+-    find_cookies(mut rt, cookie_name(options), true)
++    find_cookies(mut rt, cookie_name(options), true)?
+ }
+ 
+ /// What a cookie's name or value can't hold.
+@@ -102,7 +102,7 @@
+     line.push(match c.same_site { .Strict => "; SameSite=Strict", .Lax => "; SameSite=Lax", .None => "; SameSite=None" })
+     if rt.host.doc.url.starts_with("https:") { line.push("; Secure") }
+     if c.partitioned { line.push("; Partitioned") }
+-    let before = seen_cookies(mut rt)
++    let before = seen_cookies(mut rt)?
+     Document_set_cookie(mut rt, line)?
+     // The same text with another lifetime or reach is a change too.
+     let about = "${c.domain ?? ""} ${c.path} ${c.expires ?? 0.0} ${c.max_age ?? 0i64} ${c.same_site.text()} ${c.partitioned}"
 --- a/engine/web/storage_notify.blood
 +++ b/engine/web/storage_notify.blood
 @@ -13,7 +13,7 @@
@@ -835,7 +936,7 @@
      init.storage_area = storage_area(mut rt,session)?
 --- a/engine/web/storage_shared.blood
 +++ b/engine/web/storage_shared.blood
-@@ -0,0 +1,354 @@
+@@ -0,0 +1,356 @@
 +/// `localStorage` that all pages share, kept by somebody outside of them. Scripts read and write a copy that is here,
 +/// as they always did. What they write goes out by itself and what others wrote comes in, both as `net.StorageNews`.
 +/// Off unless `Tools.storage_shared`, and then `Tools.on` has to be too. Added by lood.
@@ -1027,13 +1128,15 @@
 +/// A script has waited since `from` for what is kept outside. That isn't its own time, or one that waited long would be
 +/// ended in the middle of its work, and the page stay as it is then. But it gets back only so much for one task: who
 +/// looks all the time would never be ended.
-+priv fn give_back(mut rt: js.Runtime, from: u64) {
++priv fn give_back(mut rt: js.Runtime, from: u64) fails { js.Throw } {
 +    if !rt.host.tools.storage_shared { return }
 +    let stood = now().saturating_sub(from)
 +    let back = std.num.min(stood, LOOK_NS - rt.host.tools.lent)
 +    rt.host.tools.stood += stood
 +    rt.host.tools.lent += back
 +    if rt.deadline_ns != 0 { rt.deadline_ns += back }
++    // The clock is read only now and then, and each look may take seconds.
++    if rt.host.tools.lent == LOOK_NS { rt.poll(true)? }
 +}
 +
 +/// The copy of an origin that a script looks at for the first time. It waits for that as `document.cookie` does; what
