@@ -75,6 +75,12 @@ priv fn harmless(c: net.Cmd) -> bool {
     }
 }
 
+/// How long something waits that can't go out now. A look at the cookies has no end: an empty answer would mean that
+/// somebody is there again and knows of none. The page doesn't wait for it any longer than it wants to.
+priv fn patience(sort: Sort, replays: bool, now: u64) -> u64 {
+    if sort == .Cookie && replays { std.u64.MAX } else { now + PATIENCE }
+}
+
 /// The page asks. `up` is whether there is a line; then the frame goes into `out`. An answer comes at once only when
 /// nobody has to be asked for it.
 pub fn Desk.ask(mut d: Desk, c: net.Cmd, up: bool, now: u64, mut out: Pipe) -> Option<net.Event> {
@@ -98,8 +104,8 @@ priv fn Desk.begin(mut d: Desk, id: u64, sort: Sort, c: net.Cmd, up: bool, now: 
     let replays = harmless(c)
     let whole = c is .Start { req, .. } && !req.stream
     let kept = if !up || replays { move made } else { std.bytes.Bytes.new() }
-    d.held.insert(id, Held { sort, made: move kept, replays, whole, until: if up { 0 } else { now + PATIENCE },
-        tries: if up { 1 } else { 0 } })
+    d.held.insert(id, Held { sort, made: move kept, replays, whole,
+        until: if up { 0 } else { patience(sort, replays, now) }, tries: if up { 1 } else { 0 } })
     .None
 }
 
@@ -163,7 +169,7 @@ pub fn Desk.broke(mut d: Desk, now: u64) -> Vec<net.Event> {
         d.held.with_value_mut(at, { mut h =>
             sort = h.sort
             if h.until != 0 { again = true }
-            else if !h.made.is_empty() && h.tries < TRIES { h.until = now + PATIENCE; again = true }
+            else if !h.made.is_empty() && h.tries < TRIES { h.until = patience(h.sort, h.replays, now); again = true }
         })
         if again { continue }
         let _ = d.held.remove(id)

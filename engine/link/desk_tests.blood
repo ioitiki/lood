@@ -132,6 +132,24 @@ test "what is asked without a line waits for one, in order, but not for ever" {
     assert d.open() == 0
 }
 
+test "a look at the cookies waits for as long as there is nobody" {
+    let d = Desk.new()
+    let p = Pipe {}
+    let id = net.ReqId { raw: 1 }
+    let _ = d.ask(.Cookie { id, url: "http://a.test/", set: "", top: "" }, false, 5, mut p)
+    let _ = d.ask(.Cookie { id: net.ReqId { raw: 2 }, url: "http://a.test/", set: "a=1", top: "" }, false, 5, mut p)
+    assert d.next() == 5 + PATIENCE
+    assert told(d.late(5 + PATIENCE)) == "cookies:2: "
+    assert d.next() == std.u64.MAX && told(d.late(500 * PATIENCE)) == ""
+    d.again(mut p)
+    assert sent(mut p) == "3:1 "
+    // And when that one dies too.
+    assert told(d.broke(50)) == "" && told(d.late(500 * PATIENCE)) == ""
+    d.again(mut p)
+    assert sent(mut p) == "3:1 " && told(says(mut d, .Cookies { id, text: "b=2" })) == "cookies:1:b=2 "
+    assert d.open() == 0
+}
+
 test "what is cancelled before it left is over at once" {
     let d = Desk.new()
     let p = Pipe {}
