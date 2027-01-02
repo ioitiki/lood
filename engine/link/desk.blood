@@ -62,14 +62,23 @@ priv fn lost(id: u64, sort: Sort, kind: net.ErrorKind, why: str) -> net.Event {
     }
 }
 
-/// A request that can be asked again without doing something twice.
+/// What can be asked again without doing something twice: a request that only fetches, and a look at the cookies. Who
+/// gets no answer to that takes whoever is signed in for a stranger. Setting one isn't said again: it may have been
+/// done, and somebody else may have set another since.
 priv fn harmless(c: net.Cmd) -> bool {
     match c {
+        .Cookie { set, .. } => set == ""
         .Start { req, .. } => req.body.is_empty() && !req.non_replayable
             && (req.method == "" || std.text.eq_ignore_ascii_case(req.method, "get")
                 || std.text.eq_ignore_ascii_case(req.method, "head"))
         _ => false
     }
+}
+
+/// How long something waits that can't go out now. A look at the cookies has no end: an empty answer would mean that
+/// somebody is there again and knows of none. The page doesn't wait for it any longer than it wants to.
+priv fn patience(sort: Sort, replays: bool, now: u64) -> u64 {
+    if sort == .Cookie && replays { std.u64.MAX } else { now + PATIENCE }
 }
 
 /// The page asks. `up` is whether there is a line; then the frame goes into `out`. An answer comes at once only when
@@ -95,8 +104,8 @@ priv fn Desk.begin(mut d: Desk, id: u64, sort: Sort, c: net.Cmd, up: bool, now: 
     let replays = harmless(c)
     let whole = c is .Start { req, .. } && !req.stream
     let kept = if !up || replays { move made } else { std.bytes.Bytes.new() }
-    d.held.insert(id, Held { sort, made: move kept, replays, whole, until: if up { 0 } else { now + PATIENCE },
-        tries: if up { 1 } else { 0 } })
+    d.held.insert(id, Held { sort, made: move kept, replays, whole,
+        until: if up { 0 } else { patience(sort, replays, now) }, tries: if up { 1 } else { 0 } })
     .None
 }
 
@@ -160,7 +169,7 @@ pub fn Desk.broke(mut d: Desk, now: u64) -> Vec<net.Event> {
         d.held.with_value_mut(at, { mut h =>
             sort = h.sort
             if h.until != 0 { again = true }
-            else if !h.made.is_empty() && h.tries < TRIES { h.until = now + PATIENCE; again = true }
+            else if !h.made.is_empty() && h.tries < TRIES { h.until = patience(h.sort, h.replays, now); again = true }
         })
         if again { continue }
         let _ = d.held.remove(id)

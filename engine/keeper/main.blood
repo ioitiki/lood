@@ -51,11 +51,20 @@ const LEAVING: u64 = 60
 /// other knows.
 fn claim(dir: str, mut lock: Vec<std.os.Fd>) -> Claim needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } {
     let path = std.path.join(dir, "lock")
-    let fd = std.os.open(path, std.os.O_RDWR | std.os.O_CREAT, 0o600) catch { std.os.Errno { code } => {
-        std.sys.Stdio.eprintln("lood-net: $path: ${std.os.Errno { code }.message()}. Nothing is kept")
+    // Where nothing can be written, as on a disk that has become read-only, the lock can still be held. What is there
+    // is read then, so everybody stays signed in, and what changes is in memory only.
+    let fd = std.os.open(path, std.os.O_RDWR | std.os.O_CREAT, 0o600) catch { std.os.Errno { code } =>
+        std.os.open(path, std.os.O_RDONLY, 0) catch { _ => {
+            std.sys.Stdio.eprintln("lood-net: $path: ${std.os.Errno { code }.message()}. Nothing is kept")
+            return .Without
+        } } }
+    if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Err(e) {
+        std.os.close_quiet(move fd)
+        if e.kind is .WouldBlock { return .Taken }
+        // Not every disk of another machine knows locks, or gives one to who can't write.
+        std.sys.Stdio.eprintln("lood-net: $path can't be locked: $e. Nothing is kept")
         return .Without
-    } }
-    if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Err(_) { std.os.close_quiet(move fd); return .Taken }
+    }
     let _ = try std.os.fchmod(fd.borrow().raw_fd(), 0o600)
     lock.push_linear(move fd)
     // A folder that was there already may have been open to others.

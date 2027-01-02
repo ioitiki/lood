@@ -204,7 +204,12 @@
      let _ = h.scheduler.ticks.remove(child)
 --- a/engine/web/loader_events.blood
 +++ b/engine/web/loader_events.blood
-@@ -30,6 +30,10 @@
+@@ -26,10 +26,15 @@
+     if ev is .CookieBatch(cookies) { h.publish_cookie_batch(cookies); return }
+     if ev is .EncodedSize { .. } | .WsHandshake { .. } { return }
+     let id = event_id(ev)
++    if ev is .Cookies { .. } && id == h.tools.unheard { h.tools.unheard = 0 }
+     if id == net.WIRE.raw {
          if move ev is .WsMessage { bytes, .. } { h.tools.wire.push(move bytes) }
          return
      }
@@ -215,7 +220,7 @@
      if h.o.trace_turns {
          mark_input(mut h, id, ev)
          if ev is .Head { head, .. } && !head.timing.is_empty() { transport_turn(mut h, id, head) }
-@@ -374,6 +378,11 @@
+@@ -374,6 +379,11 @@
                  csp_redirect_note(mut h, if object { "object-src" } else { "frame-src" }, owner, blocked_url.clone())
                  h.enter(child)
              }
@@ -227,7 +232,7 @@
              if h.view.parent != NO_SLOT && !(kind is .Aborted) && !h.view.retired { h.note("frame: $message") }
              fail_document(mut h, .Net(kind), message)
          }
-@@ -449,6 +458,8 @@
+@@ -449,6 +459,8 @@
      h.view.phase = .Interactive
      h.platform.realm.timing.interactive = elapsed_ms(h)
      h.view.scripts.dom_ready = !h.o.scripts
@@ -3662,3 +3667,29 @@
          }
      }
      let events: Vec<http.WsEvent> = []
+@@ -187,8 +208,25 @@
+     io.conn_fail(ci, .Protocol, "WebSocket disconnected")
+ }
+ 
++/// A page can't know how much of what it sends is still here, so it may send without an end. When more than this waits
++/// on a connection, that one is taken for broken.
++priv const WS_WAITING: u64 = 268_435_456
++/// What is out already is dropped once it is this much, and more than what still waits.
++priv const WS_OUT: u64 = 1_048_576
++
+ pub fn Io.ws_send(mut io: Io, id: ReqId, text: bool, bytes: Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+     let .Some(i) = io.ws_find(id) else { return }
++    let c = io.sockets[i].ci.to_u64()
++    let waits = io.conns[c].tx.len() - io.conns[c].tx_at
++    // That frees it all, and the page hears that it is over.
++    if waits > WS_WAITING { io.ws_eof(io.sockets[i].ci); return }
++    // Otherwise one that is always a little behind would keep everything it ever sent.
++    if io.conns[c].tx_at > WS_OUT && io.conns[c].tx_at > waits {
++        let rest = std.bytes.Bytes.new()
++        rest.push_bytes(io.conns[c].tx.view_range(io.conns[c].tx_at, io.conns[c].tx.len()))
++        io.conns[c].tx = move rest
++        io.conns[c].tx_at = 0
++    }
+     let mask = io.random4()
+     let r = if text { try io.sockets[i].client.send_text(std.text.from_utf8_lossy(bytes), mask) }
+         else { try io.sockets[i].client.send_binary(bytes, mask) }

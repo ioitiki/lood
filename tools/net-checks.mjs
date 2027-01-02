@@ -2284,6 +2284,172 @@ const checks = {
       same('and ends well', await p.stop(), 0)
     }
   },
+
+  // `lood-net` may be silent for a while: it has something large of another page to do, or the whole machine stands
+  // still. A script that got nothing then would begin anew for a stranger, and that would count in every tab.
+  async frozen(p) {
+    await p.start()
+    const [a, b, c] = await Promise.all([1, 2, 3].map(() => p.tab(`${p.site()}/page`)))
+    await a.run("document.cookie = 'sid=real'; localStorage.token = 'real'; await text('/small')")
+    p.net.kill('SIGSTOP')
+    const began = performance.now()
+    const looks = Promise.all([
+      b.run("const sid = document.cookie; if (!sid) document.cookie = 'sid=guest'; return sid"),
+      c.run("const { token } = localStorage; localStorage.token ??= 'guest'; return token ?? null")])
+    await sleep(3000)
+    p.net.kill('SIGCONT')
+    same('what scripts saw', await looks, ['sid=real', 'real'])
+    holds('they had to wait for it', performance.now() - began > 2900)
+    await Promise.all([b, c].map((t) => t.run("await text('/small')")))
+    same('what is there then', await a.run('return [document.cookie, localStorage.token]'), ['sid=real', 'real'])
+  },
+
+  // The time a script waits isn't its own: it still gets to its end, or the page would stay half built. And it doesn't
+  // wait again and again for who doesn't answer, nor long where it only sets something.
+  async resumed(p) {
+    await p.start()
+    const tabs = await Promise.all([1, 2, 3, 4].map(() => p.tab(`${p.site()}/page`)))
+    await tabs[0].run("document.cookie = 'sid=real'; localStorage.token = 'real'; await text('/small')")
+    const work = "for (const t = performance.now(); performance.now() - t < 1500;) document.createElement('p')"
+    const all = async (silence, codes) => {
+      p.net.kill('SIGSTOP')
+      const ends = Promise.all(codes.map((code, i) => tabs[i + 1].run(code)))
+      await sleep(silence)
+      p.net.kill('SIGCONT')
+      return ends
+    }
+    const timed = (code) => `const t = performance.now(); ${code}; const ms = performance.now() - t; ${work}; return ms`
+    const [cookie, token, set] = await all(4200, [`const c = document.cookie; ${work}; return c`,
+      `const { token } = localStorage; ${work}; return token ?? null`, timed("document.cookie = 'seen=1'")])
+    same('what scripts saw that went on then', [cookie.replace('; seen=1', ''), token], ['sid=real', 'real'])
+    holds(`setting a cookie took ${set.toFixed(0)} ms`, set < 4000)
+    const [stood, both] = await all(7500, [
+      timed("cookieStore.set('a', 'b'); for (let i = 0; i < 1000; i++) document.cookie"),
+      "const c = document.cookie; await new Promise((r) => setTimeout(r)); return [c, document.cookie]"])
+    holds(`looking a thousand times took ${stood.toFixed(0)} ms`, stood > 4900 && stood < 7400)
+    same('what two scripts saw, one after the other', both.map((c) => c.includes('sid=real')), [false, true])
+    const then = await tabs[1].run('return document.cookie')
+    same('what is there then', then.split('; ').sort(), ['a=b', 'seen=1', 'sid=real'])
+    p.note = `${set.toFixed(0)} ms for setting one, ${stood.toFixed(0)} ms for a thousand looks`
+  },
+
+  // When it dies while a script waits for its cookies, the next one answers.
+  async reread(p) {
+    await p.start()
+    const t = await p.tab(`${p.site()}/page`)
+    await t.run("document.cookie = 'sid=real'; await text('/small')")
+    await t.run(`window.seen = {}; window.goes = true
+      const look = () => {
+        for (let i = 0; i < 200; i++) { const c = document.cookie; seen[c] = (seen[c] ?? 0) + 1 }
+        if (goes) setTimeout(look)
+      }
+      look()`)
+    for (let i = 0; i < 5; i++) {
+      await sleep(1100)
+      await p.kill()
+      await p.start()
+    }
+    await sleep(300)
+    const seen = await t.run('goes = false; return seen')
+    same('all that the script ever saw', Object.keys(seen), ['sid=real'])
+    p.note = `${seen['sid=real']} looks`
+  },
+
+  // A profile that can only be read is one all the same: who is in it stays signed in. What changes is in memory.
+  async unwritable(p) {
+    const signedIn = 'sid=secret; strict=yes; name=Ada'
+    const has = async (r) => [(await r.visit(`${p.site()}/who`)).text,
+      (await r.store('Ask', p.site(), [], { url: 'me' })).ops.map(([k, , v]) => [k, v])]
+    await p.start()
+    const a = await p.raw()
+    await a.visit(`${p.site()}/in`)
+    await a.store('Ask', p.site(), [], { url: 'me' })
+    await a.store('Wrote', p.site(), [['token', 'T1']], { n: 1 })
+    await p.stop()
+    if (process.getuid()) {
+      const lock = path.join(p.profile, 'lock')
+      fs.chmodSync(lock, 0o400)
+      await p.start()
+      same('with a lock that can only be read', await has(await p.raw()), [signedIn, [['token', 'T1']]])
+      const late = program(opt.net, p.args())
+      same('who comes second leaves', [await late.ended, late.said], [3, ''])
+      await p.stop()
+    }
+    if (os.platform() !== 'linux') return
+    const no = await p.within('mount --bind "$0" "$0" && mount -o remount,ro,bind "$0"', [p.profile], p.args())
+    if (no) return no
+    const b = await p.raw(), w = await p.raw({ v: 1, role: 'window' })
+    same('on a disk that can only be read', await has(b), [signedIn, [['token', 'T1']]])
+    same('what is new', await b.cookie(`${p.site()}/`, 'new=1; path=/'), 'name=Ada; new=1')
+    same('it has the lock', await program(opt.net, p.args()).ended, 3)
+    same('signing out', await w.forget(p.host()), { ok: false })
+    same('is for now', (await b.visit(`${p.site()}/who`)).text, '')
+    same('and ends well', await p.stop(), 0)
+    await p.start()
+    same('all is as it was', await has(await p.raw()), [signedIn, [['token', 'T1']]])
+  },
+
+  // What a page sends a server that doesn't read waits in `lood-net`. A page can't know how much that is, so it is
+  // allowed a lot, but not without an end. And what the server has read doesn't stay.
+  async heaped(p) {
+    await p.start()
+    let server, got = 0, enough = 0
+    const there = net.createServer((c) => {
+      c.on('error', () => {}).once('data', (d) => {
+        const key = /sec-websocket-key: (.*)\r/i.exec(d.toString('latin1'))[1] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+        c.write(['HTTP/1.1 101 Switching Protocols', 'Upgrade: websocket', 'Connection: Upgrade',
+          `Sec-WebSocket-Accept: ${createHash('sha1').update(key).digest('base64')}`, '', ''].join('\r\n'))
+        c.on('data', (part) => { got += part.length; if (got >= enough) c.pause() })
+        c.pause()
+        server = c
+      })
+    })
+    await new Promise((r) => there.listen(0, '127.0.0.1', r))
+    const a = await p.raw(), mb = 1e6
+    await a.visit(`${p.site()}/page`)
+    const open = async (id) => {
+      a.say(KIND.wsOpen, id, { url: `ws://${p.host()}:${there.address().port}/`, protocols: [], origin: p.site(),
+        top: `${p.site()}/page`, above: [] })
+      await until('the socket to open', () => a.heard.find((f) => f.id === id))
+    }
+    // All of it has been taken in when what was said after it is answered.
+    const send = async (id, n) => {
+      const one = Buffer.alloc(14 + mb, 7) // A whole frame, so that nobody has to copy it each time.
+      one.writeUInt32LE(1 + mb, 0)
+      one[4] = KIND.wsSend
+      one.writeBigUInt64LE(BigInt(id), 5)
+      one[13] = 0 // No text.
+      for (let i = 0; i < n; i++) a.conn.write(one)
+      await a.cookie(p.site())
+    }
+    const read = async (n) => {
+      enough = got + n * mb
+      server.resume()
+      await until('the server to read', () => got >= enough)
+    }
+    const over = (id) => a.heard.filter((f) => f.id === id).length > 1
+    const size = () => (os.platform() === 'linux' ? memory(p.net) : 0)
+    const empty = size()
+    await open(900)
+    await send(900, 240)
+    holds('240 MB may wait', !over(900))
+    const most = size() - empty
+    await read(200)
+    for (let i = 0; i < 6; i++) { await send(900, 50); await read(50) }
+    holds('nothing ended', !over(900))
+    const behind = size() - empty
+    holds(`${behind.toFixed(0)} MB are in memory for 40 that wait`, behind < 300)
+    await open(901)
+    await send(901, 300)
+    await until('the page to hear that it is over', () => over(901))
+    await sleep(300)
+    const then = size() - empty
+    holds(`${then.toFixed(0)} MB are still there`, then < behind + 50)
+    same('others are answered', (await a.get(`${p.site()}/who`, { referrer: `${p.site()}/page` })).head.status, 200)
+    there.close()
+    p.note = `${most.toFixed(0)} MB for 240 that wait, ${behind.toFixed(0)} after 300 more with 40 to 90 waiting, `
+      + `${then.toFixed(0)} after the other one`
+  },
 }
 
 // Of two with one name only the last would be in there, and nobody would miss the other.

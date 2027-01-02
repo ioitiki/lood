@@ -148,7 +148,9 @@ only for a `pick` of something else than was chosen.
 It has the cookies, the list of sites that want `https`, what sites keep in `localStorage`, the cache and the
 connections. In DIR it keeps what has to last, and without `--profile` nothing does. The cache has at most 512 MB in
 20,000 files. It takes the lock `DIR/lock`, and ends with 3 and without a word when another one has that. Only when that
-one doesn't listen any more, because it is leaving, it waits for the lock, for 3 s at most. It ends when there has been
+one doesn't listen any more, because it is leaving, it waits for the lock, for 3 s at most. Where nothing can be written
+it takes a lock that it can only read: everybody stays signed in from what is there, what changes is in memory only, and a
+`forget` is answered with `{"ok":false}`. But the socket needs a place that can be written. It ends when there has been
 no connection for 10 s (30 s after its start if there never was one; `--linger` sets the 10 s, for tests) and on SIGTERM,
 after everything is on disk.
 
@@ -236,6 +238,15 @@ this one has died, so as not to be a stranger to its own sites then.
 
 A page looks for `lood-net` for 5 s when it starts, and then goes on with a network of its own. When the line breaks later
 it tries every 100 ms to get another. What it asks meanwhile waits for up to 10 s. A GET or HEAD that had no answer yet is
-asked again, unless `lood-net` has died three times with it; everything else that was under way fails.
+asked again, and so is a look at `document.cookie`, unless `lood-net` has died three times with it. Everything else that
+was under way fails, setting a cookie too: it may have been done. A look at `document.cookie` that couldn't be asked yet
+waits for as long as there is no `lood-net`.
+
+A script waits up to 5 s for `document.cookie` and for its first look at `localStorage`, and up to 2 s where it sets a
+cookie or the page has a network of its own. Then it gets nothing. It may run that much longer, up to 5 s for one task, and
+waits only once in a task for who doesn't answer. After 15 s without an answer the page doesn't wait any more until there is
+one.
+
+When more than 256 MB wait for a server on a WebSocket, it ends with 1006.
 
 What is kept can be read by its owner only. It is not encrypted.

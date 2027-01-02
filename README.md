@@ -208,7 +208,7 @@ itself.
 
 `node tools/net-checks.mjs` tries `lood-net` with real pages, and with made-up ones that ask for too much: that sign-ins
 last, also when it is killed, that signing out forgets them, and that no page takes from the others what is there for
-all. It needs the page program too, and takes about half a minute.
+all. It needs the page program too, and takes about a minute.
 
 `tools/window-checks.sh` uses the whole of lood with the keyboard, on a display that nobody sees: it signs in, opens a
 second tab, closes the window and comes back, loses `lood-net`, signs out of one site, in again, and out of all in two

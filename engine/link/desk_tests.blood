@@ -100,16 +100,18 @@ test "only what is harmless is asked again when the line breaks" {
     let _ = d.ask(.Cookie { id, url: "http://a.test/", set: "", top: "" }, true, 5, mut p)
     let _ = d.ask(.WsOpen { inspect: false, id: net.ReqId { raw: 7 }, url: "ws://a.test/", protocols: [], origin: "" },
         true, 5, mut p)
-    assert sent(mut p) == "1:1 1:2 1:3 1:4 1:5 3:6 5:7 "
+    let _ = d.ask(.Cookie { id: net.ReqId { raw: 8 }, url: "http://a.test/", set: "a=1", top: "" }, true, 5, mut p)
+    assert sent(mut p) == "1:1 1:2 1:3 1:4 1:5 3:6 5:7 3:8 "
     assert told(says(mut d, head(4))) == "head:4 "
     let failed = "failed:2:ErrorKind.Connect failed:4:ErrorKind.Connect failed:5:ErrorKind.Connect"
-    assert told(d.broke(100)) == "$failed cookies:6: closed:7:1006 "
+    assert told(d.broke(100)) == "$failed closed:7:1006 cookies:8: "
     assert d.next() == 100 + PATIENCE
     d.again(mut p)
-    assert sent(mut p) == "1:1 1:3 "
+    assert sent(mut p) == "1:1 1:3 3:6 "
     assert d.next() == std.u64.MAX
     assert told(says(mut d, done(1))) == "done:1 "
     assert told(says(mut d, done(2))) == ""
+    assert told(says(mut d, .Cookies { id, text: "b=2" })) == "cookies:6:b=2 "
 }
 
 test "what is asked without a line waits for one, in order, but not for ever" {
@@ -127,6 +129,24 @@ test "what is asked without a line waits for one, in order, but not for ever" {
     // Both were sent now: the cookie is not set twice.
     assert told(d.broke(50)) == "cookies:2: "
     assert told(d.late(50 + PATIENCE)) == "failed:3:ErrorKind.Connect "
+    assert d.open() == 0
+}
+
+test "a look at the cookies waits for as long as there is nobody" {
+    let d = Desk.new()
+    let p = Pipe {}
+    let id = net.ReqId { raw: 1 }
+    let _ = d.ask(.Cookie { id, url: "http://a.test/", set: "", top: "" }, false, 5, mut p)
+    let _ = d.ask(.Cookie { id: net.ReqId { raw: 2 }, url: "http://a.test/", set: "a=1", top: "" }, false, 5, mut p)
+    assert d.next() == 5 + PATIENCE
+    assert told(d.late(5 + PATIENCE)) == "cookies:2: "
+    assert d.next() == std.u64.MAX && told(d.late(500 * PATIENCE)) == ""
+    d.again(mut p)
+    assert sent(mut p) == "3:1 "
+    // And when that one dies too.
+    assert told(d.broke(50)) == "" && told(d.late(500 * PATIENCE)) == ""
+    d.again(mut p)
+    assert sent(mut p) == "3:1 " && told(says(mut d, .Cookies { id, text: "b=2" })) == "cookies:1:b=2 "
     assert d.open() == 0
 }
 

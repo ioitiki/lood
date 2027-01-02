@@ -8,6 +8,35 @@
      let text = base.own(attr_or_empty(h.doc, n, base.atom.STYLE))
      // Nor a page that the browser makes around a text, a picture or a feed: the server's policy is about its own markup.
      if text == "" || h.view.self_made || csp_inline(mut h, "style-src-attr", n, text) { let _ = h.doc.unstyled.remove(n.ix) } else { let _ = h.doc.unstyled.insert(n.ix) }
+--- a/engine/web/html_heap.blood
++++ b/engine/web/html_heap.blood
+@@ -101,7 +101,8 @@
+ 
+ @derive(Copy)
+ /// `depth`: what the entered heap had counted. Meanwhile it goes on from the caller's count, as they share the stack.
+-priv struct ReturnTo { doc: u32, pos: u32, depth: u32 }
++/// `lent`: what scripts had got back of their time by then. What is added meanwhile is the caller's too.
++priv struct ReturnTo { doc: u32, pos: u32, depth: u32, lent: u64 }
+ 
+ /// In calls through natives: see `js.Runtime.native_limit`. tests/smoke/depth.mjs measures whether it is enough.
+ priv const CROSSING: u32 = 1
+@@ -143,7 +144,7 @@
+     let host_deadline = rt.host.deadline
+     let deadline = if caller_deadline == 0 { host_deadline } else if host_deadline == 0 { caller_deadline } else { std.num.min(caller_deadline, host_deadline) }
+     rt.set_deadline(deadline)
+-    ReturnTo { doc, pos, depth: own }
++    ReturnTo { doc, pos, depth: own, lent: rt.host.tools.lent }
+ }
+ priv fn peer_leave(mut rt: js.Runtime, back: ReturnTo) {
+     ask_frame(mut rt)
+@@ -152,6 +153,7 @@
+     if rt.next_job < rt.jobs.len() && rt.host.html_api.bridge.depth == 1 { rt.host.schedule(.Details, NO_SLOT, 0, false) }
+     rt.depth = back.depth
+     peer_switch(mut rt, back.doc, back.pos)
++    if rt.deadline_ns != 0 { rt.deadline_ns += rt.host.tools.lent.saturating_sub(back.lent) }
+     rt.host.html_api.bridge.depth -= 1
+ }
+ 
 --- a/engine/web/html_validation.blood
 +++ b/engine/web/html_validation.blood
 @@ -158,8 +158,17 @@
