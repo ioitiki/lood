@@ -772,7 +772,7 @@
  /// Something went wrong with a connection: its jobs are retried where that is safe, or failed.
 --- a/netio/disk_cache.blood
 +++ b/netio/disk_cache.blood
-@@ -0,0 +1,260 @@
+@@ -0,0 +1,268 @@
 +/// The part of the HTTP cache that outlives the program: one file for each address, readable only by its owner. Its time
 +/// is when it was last of use, to the day. The files lie in 256 folders, by the first two digits of their names, so that
 +/// reading one folder never takes long.
@@ -973,7 +973,7 @@
 +    false
 +}
 +
-+priv fn file_of_site(path: str, site: str) -> bool needs { std.sys.Fs } {
++priv fn file_of_sites(path: str, sites: Vec<str>) -> bool needs { std.sys.Fs } {
 +    let .Ok(fd) = move (try std.sys.Fs.open(path, .Read)) else { return false }
 +    let raw = std.bytes.Bytes.new()
 +    let end: u64 = 0
@@ -985,9 +985,9 @@
 +    }
 +    std.sys.Fs.close_quiet(move fd)
 +    let head = std.bytes.to_str(raw.view_range(0, end)) ?? ""
-+    // Few have anything to do with the site, and its name would be in there.
-+    if !head.contains(site) { return false }
-+    if (try std.json.decode<Metadata>(head)) is .Ok(meta) { of_site(meta, site) } else { true }
++    // Few have anything to do with the sites, and a name would be in there.
++    if !sites.any({ s => head.contains(s) }) { return false }
++    if (try std.json.decode<Metadata>(head)) is .Ok(meta) { sites.any({ s => of_site(meta, s) }) } else { true }
 +}
 +
 +/// Forgets what a site has sent and what its pages have asked for, in memory and on disk. `site` is a registrable domain, or
@@ -995,7 +995,7 @@
 +/// calls `forget_files` on another thread, and ends it when that is done.
 +pub fn Cache.forget(mut cache: Cache, site: str) needs { std.sys.Fs } {
 +    cache.begin_forget(site)
-+    forget_files(cache.dir, site)
++    forget_files(cache.dir, [net.own(site)])
 +    cache.end_forget(site)
 +}
 +
@@ -1015,23 +1015,31 @@
 +
 +pub fn Cache.is_leaving(cache: Cache, meta: Metadata) -> bool { cache.leaving.any({ s => s == "" || of_site(meta, s) }) }
 +
-+pub fn forget_files(dir: str, site: str) needs { std.sys.Fs } {
-+    if dir.is_empty() { return }
-+    // First what lies in the folder itself. It may be moved into one of the others meanwhile, and these come after it,
-+    // whether they were there before or not.
-+    for e in std.sys.Fs.list(dir) ?? [] { forget_file(std.path.join(dir, e.name), e.name, site) }
-+    let digits = "0123456789abcdef"
-+    for a in 0..16u64 {
-+        for b in 0..16u64 {
-+            let folder = std.path.join(dir, "${digits[a..a + 1]}${digits[b..b + 1]}")
-+            for f in std.sys.Fs.list(folder) ?? [] { forget_file(std.path.join(folder, f.name), f.name, site) }
-+        }
-+    }
++/// The folder itself, and the 256 in it.
++pub const CACHE_FOLDERS: u64 = 257
++
++/// Removes the files that have to do with one of the sites.
++pub fn forget_files(dir: str, sites: Vec<str>) needs { std.sys.Fs } {
++    for at in 0..CACHE_FOLDERS { forget_folder(dir, at, sites) }
 +}
 +
-+priv fn forget_file(path: str, name: str, site: str) needs { std.sys.Fs } {
-+    if !is_answer(name) && !is_leftover(name) { return }
-+    if site == "" || file_of_site(path, site) { let _ = try std.sys.Fs.remove(path) }
++/// The same in one of the folders, for who has other things to do in between. First comes the folder itself: what lies
++/// in there may be moved into one of the others meanwhile, and they come after it, whether they were there before or
++/// not.
++pub fn forget_folder(dir: str, at: u64, sites: Vec<str>) needs { std.sys.Fs } {
++    if dir.is_empty() { return }
++    let folder = net.own(dir)
++    if at > 0 {
++        let digits = "0123456789abcdef"
++        let (a, b) = ((at - 1) / 16, (at - 1) % 16)
++        folder = std.path.join(dir, "${digits[a..a + 1]}${digits[b..b + 1]}")
++    }
++    let all = sites.contains("")
++    for e in std.sys.Fs.list(folder) ?? [] {
++        if !is_answer(e.name) && !is_leftover(e.name) { continue }
++        let path = std.path.join(folder, e.name)
++        if all || file_of_sites(path, sites) { let _ = try std.sys.Fs.remove(path) }
++    }
 +}
 --- a/netio/exchange.blood
 +++ b/netio/exchange.blood
@@ -1078,7 +1086,25 @@
      io.soon(io.jobs[ji].idle_ns)
  }
  
-@@ -203,18 +212,18 @@
+@@ -193,9 +202,15 @@
+ priv fn Io.cookie_rel(io: Io, ji: u64) -> SiteRel {
+     if !io.jobs[ji].req.above.is_empty() && strangers(io.jobs[ji].url, io.jobs[ji].req.above) { return .Cross }
+     if !io.jobs[ji].req.top.is_empty() {
+-        if (try std.url.parse(io.jobs[ji].req.top)).ok() is .Some(t) { return std.num.max(io.jobs[ji].rel, site_rel(t, io.jobs[ji].url)) }
++        if (try std.url.parse(io.jobs[ji].req.top)).ok() is .Some(t) { return std.num.max(io.asker_rel(ji), site_rel(t, io.jobs[ji].url)) }
+     }
+-    io.jobs[ji].rel
++    io.asker_rel(ji)
++}
++
++/// How who asks relates to the address that is asked now. Where the request has been before doesn't count, as in Chrome:
++/// a sign-in that goes to another site and comes back is at home again.
++priv fn Io.asker_rel(io: Io, ji: u64) -> SiteRel {
++    match io.jobs[ji].page { .Some(p) => site_rel(p, io.jobs[ji].url), .None => io.jobs[ji].rel }
+ }
+ 
+ priv fn cookie_top(req: Request, u: std.url.Url) -> str {
+@@ -203,18 +218,18 @@
      if req.top.is_empty() { req.referrer.clone() } else { req.top.clone() }
  }
  
@@ -1106,7 +1132,7 @@
  }
  
  pub fn Io.job_headers(mut io: Io, ji: u64, h2: bool) -> Vec<net.Header> {
-@@ -231,16 +240,24 @@
+@@ -231,16 +246,24 @@
      let origin = io.job_origin(ji)
      if io.jobs[ji].preflight { return io.preflight_headers(ji, origin) }
      let cookie = ""
@@ -1133,7 +1159,7 @@
  }
  
  /// Take a job off its connection. An HTTP/1.1 connection in the middle of an answer is lost.
-@@ -337,6 +354,7 @@
+@@ -337,6 +360,7 @@
      needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
      let ji = j.to_u64()
      io.job_alive(ji)
@@ -1141,7 +1167,18 @@
      if io.jobs[ji].preflight {
          match io.preflight_answer(ji, status, headers) {
              .None => {
-@@ -396,7 +414,9 @@
+@@ -351,7 +375,9 @@
+     if io.sends_cookies(ji) {
+         let rel = io.cookie_rel(ji)
+         let nav = io.jobs[ji].req.dest == .Document
+-        for h in headers { if h.name == "set-cookie" { io.jobs[ji].cookies = true; io.set_cookie(io.jobs[ji].url, h.value, CookieFrom.Http, rel, nav, io.unix,cookie_top(io.jobs[ji].req,io.jobs[ji].url),cookie_ancestor(io.jobs[ji].req,io.jobs[ji].url)) } }
++        let date: Option<i64> = if protocol == "cache" { .None } else { server_time(headers) }
++        for h in headers { if h.name == "set-cookie" { io.jobs[ji].cookies = true; io.set_cookie(io.jobs[ji].url, h.value, CookieFrom.Http, rel, nav, io.unix,cookie_top(io.jobs[ji].req,io.jobs[ji].url),cookie_ancestor(io.jobs[ji].req,io.jobs[ji].url), date) } }
++        if protocol != "cache" { io.clear_site(io.jobs[ji].url, headers) }
+     }
+     io.jobs[ji].hollow = false
+     if status != 304 && !io.check_opaque(j,status,headers) { return false }
+@@ -396,7 +422,9 @@
          if (std.num.parse_u64(n) ?? 0) > io.config.max_body { io.job_fail(j, .TooLarge, "the answer is larger than allowed ($n bytes)"); return false }
      }
      if status != 204 && status != 304 && io.jobs[ji].method != "HEAD" && has_header(headers, "content-encoding") {
@@ -1152,7 +1189,7 @@
      }
      io.jobs[ji].status = status
      io.jobs[ji].phase = .Body
-@@ -407,6 +427,9 @@
+@@ -407,6 +435,9 @@
      true
  }
  
@@ -1162,7 +1199,7 @@
  /// Whether what the page gets is a CORS-opaque answer.
  priv fn Io.job_opaque(io: Io, ji: u64) -> bool { io.jobs[ji].req.mode == .NoCors && io.jobs[ji].rel != .Same }
  
-@@ -455,7 +478,7 @@
+@@ -455,7 +486,7 @@
      io.emit(.Head { id: io.jobs[ji].id, head: net.Head {
          navigation_referrer: move referrer, timing: move timing, wire: move wire, status, status_text: net.own(reason), url: io.jobs[ji].url.text.clone(), redirected: io.jobs[ji].hops > 0
          headers: move list, protocol: net.own(protocol), opaque: io.job_opaque(ji), cors:io.jobs[ji].cors, cookies: io.jobs[ji].cookies
@@ -1171,7 +1208,7 @@
      } })
  }
  
-@@ -470,7 +493,7 @@
+@@ -470,7 +501,7 @@
          if bytes.len() > io.config.max_body || io.jobs[ji].total > io.config.max_body - bytes.len() { io.job_fail(j, .TooLarge, "the answer is larger than allowed"); return }
          io.jobs[ji].total += bytes.len()
          io.cache_body(ji, bytes)
@@ -1180,7 +1217,7 @@
              let v: Vec<u8> = []
              v.push_bytes(bytes)
              io.emit(.Data { id: io.jobs[ji].id, bytes: move v })
-@@ -524,7 +547,7 @@
+@@ -524,7 +555,7 @@
      io.job_free(j)
  }
  
@@ -1189,7 +1226,7 @@
      let ji = j.to_u64()
      io.jobs[ji].hops += 1
      if io.jobs[ji].hops > io.config.max_redirects { io.job_fail(j, .TooManyRedirects, "the server redirected more than ${io.config.max_redirects} times"); return }
-@@ -553,7 +576,9 @@
+@@ -553,7 +584,9 @@
      let next = origin_of(to)
      if from != next {
          io.jobs[ji].req.cookies = .None
@@ -1570,15 +1607,20 @@
      dns: Dns
      lookups: Vec<DnsWait>
      roots: Vec<tls12.Client>
-@@ -118,6 +123,7 @@
+@@ -118,8 +123,12 @@
      roots_custom_ca: bool = false
      root_checks: Vec<RootCheck>
      jar: Jar
 +    hsts: Hsts
      cache: Cache
      permissions: Vec<PreflightPermission> = []
++    /// What sites want gone that isn't in here: "storage" of an origin, or what a cache has of a site, as "cache". Each
++    /// is there once. See `clear_site`.
++    cleared: Vec<(str, str)> = []
      sockets: Vec<WsState>
-@@ -237,7 +243,7 @@
+     issuers: Vec<Issuer> = []
+     rng: Entropy
+@@ -237,7 +246,7 @@
      }
  }
  
@@ -1587,7 +1629,7 @@
      needs { std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
      let rng = Entropy { pool: [], at: 0 }
      let seed: [u8; 32] = [0u8; 32]
-@@ -267,7 +273,7 @@
+@@ -267,7 +276,7 @@
          conns: Vec.new_linear<Conn>(), free_conns: [], open: 0
          dns: blank_dns(sip), lookups: Vec.new_linear<DnsWait>()
          roots: [], root_checks: Vec.new_linear<RootCheck>()
@@ -1596,7 +1638,7 @@
          rng: move rng, now: std.sys.Clock.now(), unix: std.sys.Clock.wall().ns / 1_000_000_000, next: 0
          net_in: std.bytes.Bytes.with_capacity(65_536), quit: false
      }
-@@ -356,7 +362,7 @@
+@@ -356,7 +365,7 @@
  pub fn Io.soon(mut io: Io, at: u64) { if at < io.next { io.next = at } }
  
  /// Give waiting jobs their connections until nothing changes.
@@ -1605,7 +1647,7 @@
      needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
      let rounds: u64 = 0
      while !io.dirty.is_empty() && rounds < 10_000 {
-@@ -381,7 +387,7 @@
+@@ -381,7 +390,7 @@
  }
  
  /// Everything whose time has come, and when to look next.
@@ -1614,7 +1656,7 @@
      io.next = std.u64.MAX
      if !io.font_lock.is_empty_linear() {
          if io.now >= io.font_expiry { io.release_fonts() }
-@@ -402,6 +408,8 @@
+@@ -402,6 +411,8 @@
          io.soon(io.jobs[i].end_ns)
          io.soon(io.jobs[i].idle_ns)
      }
@@ -1623,7 +1665,7 @@
      for i in 0..io.conns.len_linear() { io.conn_tick(i.to_u32()) }
      for i in 0..io.lookups.len_linear() { io.dns_tick(i) }
  }
-@@ -451,7 +459,7 @@
+@@ -451,7 +462,7 @@
      io.emit(.Fonts { id, files: move files, watch: move w.entries, index: move index })
  }
  
@@ -1632,7 +1674,7 @@
      needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
      match move c {
          .ParkPage(ticket) => park_page(mut io,ticket)
-@@ -514,7 +522,7 @@
+@@ -514,7 +525,7 @@
              let hit = !watch.is_empty() && unchanged(watch) && unchanged(files)
              io.emit(.Fonts { id, files: move files, watch: move watch, hit })
          }
@@ -1641,7 +1683,7 @@
          .WsSend { id, text, bytes } => io.ws_send(id, text, bytes)
          .WsClose { id, code, reason } => io.ws_close(id, code, reason)
          .ProxyLogin { user, password } => {
-@@ -622,7 +630,7 @@
+@@ -622,7 +633,7 @@
      }
  }
  
@@ -1718,8 +1760,8 @@
 +/// site is a registrable domain, and what it sets inside another site has room of its own.
 +priv const SITE_COOKIES: u64 = 180
 +priv const SITE_KEPT: u64 = 150
-+priv const ALL_COOKIES: u64 = 3000
-+priv const ALL_KEPT: u64 = 2700
++priv const ALL_COOKIES: u64 = 6000
++priv const ALL_KEPT: u64 = 5500
 +/// In seconds: what was used within a month is in use. What was set within two minutes may be part of a sign-in that
 +/// comes back with a form. To the minute is exact enough for the last use.
 +priv const MONTH: i64 = 2_592_000
@@ -1757,7 +1799,16 @@
      if !c.path.starts_with("/") || c.path.len() > 1024 || unsafe_field(c.path) { return false }
      if c.domain.is_empty() || c.domain.len() > 254 || c.domain.starts_with(".") || c.domain.contains("..") || unsafe_field(c.domain) { return false }
      if !c.host_only && (suffix(c.domain) == 0 || host_ip(c.domain) is .Some(_)) { return false }
-@@ -62,21 +84,112 @@
+@@ -56,27 +78,121 @@
+     true
+ }
+ 
+-pub fn Jar.put(mut jar: Jar, move c: Cookie, now: i64, local: bool = false) {
++/// With `whole` there is no limit to how many there may be: for who puts back what was kept. There it is all told in the
++/// order it happened, and what had to go for want of room goes when that comes.
++pub fn Jar.put(mut jar: Jar, move c: Cookie, now: i64, local: bool = false, whole: bool = false) {
+     if !valid_cookie(c) { return }
+     // Report only the accepted operation. The context applies its own
      // expiry and capacity limits, since this page may have an older jar.
      if local && jar.watching { note_cookie_change(mut jar.changes,c.clone(),now) }
      jar.list.retain({ x => !stale(x, now) })
@@ -1776,7 +1827,7 @@
 -    if count >= 180 { let _ = try jar.list.remove(first) }
 -    if jar.list.len() >= 3000 { let _ = try jar.list.remove(0) }
      jar.list.push(move c)
-+    jar.make_room(now)
++    if !whole { jar.make_room(now) }
 +}
 +
 +/// After a new cookie, which is the last one. What has expired is gone already.
@@ -1865,19 +1916,20 @@
 +/// Whether `host` belongs to the site with the registrable domain `site`.
 +pub fn in_site(host: str, site: str) -> bool { host == site || matches_domain(host, site) && site_of(host) == site }
 +
-+/// Removes what a site has set, with what others have set inside of it. `site` is a registrable domain, or "" for all.
-+/// Who watches hears of every one.
-+pub fn Jar.forget(mut jar: Jar, site: str) {
++/// Removes what a site has set, wherever that was, and with `inside` what others have set inside of it. `site` is a
++/// registrable domain, or "" for all. Who watches hears of every one.
++pub fn Jar.forget(mut jar: Jar, site: str, inside: bool = true) {
 +    let gone: Vec<u64> = []
 +    for i in 0..jar.list.len() {
 +        let top = jar.list[i].partition
-+        if site == "" || top == "https://$site" || top == "http://$site" || in_site(jar.list[i].domain, site) { gone.push(i) }
++        let within = inside && (top == "https://$site" || top == "http://$site")
++        if site == "" || within || in_site(jar.list[i].domain, site) { gone.push(i) }
 +    }
 +    jar.take_out(gone, true)
  }
  
  /// Replacement and deletion share the full cookie scope, including partition and ancestor bit.
-@@ -101,7 +214,9 @@
+@@ -101,7 +217,9 @@
      if jar.changes.len() < COOKIE_CHANGE_BATCH { return [] }
      jar.take_changes()
  }
@@ -1888,7 +1940,29 @@
  pub fn Jar.take_changes(mut jar: Jar) -> Vec<Cookie> { std.mem.take(mut jar.changes) }
  
  /// Apply a page's mutations to the context jar in its existing creation
-@@ -182,7 +297,7 @@
+@@ -176,13 +294,28 @@
+     .Some(std.time.days_from_civil(d) * 86400 + (h * 3600 + m * 60 + sec).to_i64())
+ }
+ 
+-pub fn Jar.set_line(mut jar: Jar, u: std.url.Url, line: str, src: CookieFrom, rel: SiteRel, nav: bool, now: i64, top: str = "", ancestor: bool = false) {
++/// What time the server says it is, in `Date`.
++pub fn server_time(headers: Vec<Header>) -> Option<i64> {
++    let t = http.parse_date(header_all(headers, "date")) ?? return .None
++    .Some(t.ns / 1000000000)
++}
++
++/// `Expires` is a time by the clock of the server, which said `date` when it was `now` by ours. What is over by that
++/// clock is over, and says that the cookie is to be removed. Nobody's clock is off by more than a day: then the answer
++/// is an old one, or the date is wrong, and the time is taken as it stands.
++priv fn end_by_our_clock(t: i64, date: Option<i64>, now: i64) -> i64 {
++    let .Some(d) = date else { return t }
++    if t <= d { return std.num.min(t, now) }
++    if now - d > 86400 || d - now > 86400 { t } else { t + now - d }
++}
++
++pub fn Jar.set_line(mut jar: Jar, u: std.url.Url, line: str, src: CookieFrom, rel: SiteRel, nav: bool, now: i64, top: str = "", ancestor: bool = false, date: Option<i64> = .None) {
+     if line.len() > 16384 || u.host.is_empty() || !(u.scheme == "http" || u.scheme == "https" || u.scheme == "ws" || u.scheme == "wss") { return }
+     let parts = line.split(";")
      if parts.is_empty() { return }
      // Without "=" it is a value without a name.
      let (name, value) = if (try parts[0].find("=")) is .Ok(eq) { (net.own(parts[0][0..eq]).trim(), net.own(parts[0][eq + 1..]).trim()) } else { ("", parts[0].trim()) }
@@ -1897,7 +1971,16 @@
      if std.bytes.rfind_byte(u.path, '/') is .Some(last) && last > 0 { c.path = net.own(u.path[0..last]) }
      c.source_scheme = if u.scheme is "https" | "wss" { "Secure" } else { "NonSecure" }
      let root = false
-@@ -225,13 +340,25 @@
+@@ -204,7 +337,7 @@
+             "domain" => domain = net.lower(val)
+             "path" => { if val.starts_with("/") { c.path = val.clone(); root = val == "/" } }
+             "max-age" => { if seconds(val) is .Some(n) { age = .Some(n) } }
+-            "expires" => { if cookie_date(val) is .Some(t) { c.expires = .Some(t) } }
++            "expires" => { if cookie_date(val) is .Some(t) { c.expires = .Some(end_by_our_clock(t, date, now)) } }
+             "samesite" => c.same_site = match net.lower(val) { "none" => "None", "lax" => "Lax", "strict" => "Strict", _ => "" }
+             _ => {}
+         }
+@@ -225,13 +358,25 @@
      if c.secure && !secure { return }
      for old in jar.list {
          if old.partition != c.partition || old.cross_site_ancestor != c.cross_site_ancestor || old.name != c.name || stale(old, now) { continue }
@@ -1924,7 +2007,7 @@
      let site: Option<str> = .None
      let keys: Vec<u64> = []
      for i in 0..jar.list.len() {
-@@ -241,7 +368,8 @@
+@@ -241,7 +386,8 @@
              if c.cross_site_ancestor != ancestor || !(site is .Some(key) && c.partition == key) { continue }
          }
          if stale(c, now) || (script && c.http_only) || (c.secure && !is_trustworthy(u)) { continue }
@@ -1934,7 +2017,7 @@
          if u.host != c.domain && (c.host_only || !matches_domain(u.host, c.domain)) { continue }
          if matches_path(u.path, c.path) { keys.push(i) }
      }
-@@ -250,8 +378,15 @@
+@@ -250,8 +396,15 @@
          let y = jar.list[b].path.len()
          if x == y { a.cmp(b) } else { y.cmp(x) }
      })
@@ -1950,7 +2033,43 @@
          if !out.is_empty() { out.push("; ") }
          if !jar.list[i].name.is_empty() {
              out.push(jar.list[i].name)
-@@ -286,5 +421,8 @@
+@@ -273,12 +426,33 @@
+ 
+ /// Every input path uses the same bounded publication queue. The page forwards
+ /// full batches to its context before the tail returned by CookieChanges.
+-pub fn Io.set_cookie(mut io: Io, u: std.url.Url, line: str, src: CookieFrom, rel: SiteRel, nav: bool, now: i64, top: str = "", ancestor: bool = false) {
+-    io.jar.set_line(u,line,src,rel,nav,now,top,ancestor)
++pub fn Io.set_cookie(mut io: Io, u: std.url.Url, line: str, src: CookieFrom, rel: SiteRel, nav: bool, now: i64, top: str = "", ancestor: bool = false, date: Option<i64> = .None) {
++    io.jar.set_line(u,line,src,rel,nav,now,top,ancestor,date)
++    io.publish_cookies()
++}
++
++priv fn Io.publish_cookies(mut io: Io) {
+     let batch = io.jar.take_full_changes()
+     if !batch.is_empty() { io.emit(.CookieBatch(move batch)) }
+ }
+ 
++/// Whether a `Clear-Site-Data` header names this, or all there is. Written in another way it says nothing, as in Chrome.
++priv fn clears(header: str, what: str) -> bool {
++    header.split(",").any({ part => let p = part.trim(); p == "\"$what\"" || p == "\"*\"" })
++}
++
++/// A site says with an answer that what it has here is to go, which is how some sign out. Its cookies go at once, those
++/// that came with the answer too, but not what others have set inside of it: as in Chrome that isn't its own to remove.
++/// Who keeps more of sites than this does finds the rest in `cleared`.
++pub fn Io.clear_site(mut io: Io, u: std.url.Url, headers: Vec<Header>) {
++    let header = header_all(headers, "clear-site-data")
++    if header == "" || !is_trustworthy(u) { return }
++    if clears(header, "cookies") { io.jar.forget(site_of(u.host), false); io.publish_cookies() }
++    for one in [("storage", origin_of(u)), ("cache", site_of(u.host))] {
++        if clears(header, one.0) && !io.cleared.contains(one) { io.cleared.push(one.clone()) }
++    }
++}
++
+ pub fn Io.document_cookie(mut io: Io, url: str, set: str, top: str, above: [str]) -> str {
+     let .Some(u) = (try std.url.parse(url)).ok() else { return "" }
+     if u.scheme != "http" && u.scheme != "https" { return "" }
+@@ -286,5 +460,8 @@
      // In a frame below another site only `SameSite=None` cookies are there, for scripts too.
      let rel: SiteRel = if ancestor { .Cross } else { .Same }
      if !set.is_empty() { io.set_cookie(u, set, .Script, rel, false, io.unix,top,ancestor) }
@@ -2387,7 +2506,7 @@
 +        defer last.close()
 +        assert kept(mut last, events, own)? == "body"
 +        last.cache.begin_forget("a.test")
-+        forget_files(dir.path(), "a.test")
++        forget_files(dir.path(), ["a.test"])
 +        last.cache.end_forget("a.test")
 +        assert kept(mut last, events, own)? == "" && kept(mut last, events, other)? == "body"
 +    }
@@ -2597,7 +2716,7 @@
 +}
 --- a/netio/lood_jar_tests.blood
 +++ b/netio/lood_jar_tests.blood
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,312 @@
 +/// The cookie rules where the jar used to differ from Chrome.
 +namespace net
 +
@@ -2748,17 +2867,17 @@
 +test "too many cookies in all leave those of the last month alone as long as there are others" {
 +    let now = 100 * DAY
 +    let jar = Jar.new()
-+    for i in 0..2000 { put_used(mut jar, i, now - 1000, now) }
-+    for i in 2000..2400 { put_used(mut jar, i, now - 50 * DAY, now) }
-+    for i in 2400..3000 { put_used(mut jar, i, now - 500, now) }
-+    assert jar.all(now).len() == 3000
-+    put_used(mut jar, 3000, now - 2000, now)
++    for i in 0..4000 { put_used(mut jar, i, now - 1000, now) }
++    for i in 4000..4800 { put_used(mut jar, i, now - 50 * DAY, now) }
++    for i in 4800..6000 { put_used(mut jar, i, now - 500, now) }
++    assert jar.all(now).len() == 6000
++    put_used(mut jar, 6000, now - 2000, now)
 +    let left = jar.all(now)
-+    assert left.len() == 2700 && left[1999].domain == "s1999.test" && left[2000].domain == "s2301.test" && left[2699].domain == "s3000.test"
-+    for i in 3001..3302 { put_used(mut jar, i, now, now) }
++    assert left.len() == 5500 && left[3999].domain == "s3999.test" && left[4000].domain == "s4501.test" && left[5499].domain == "s6000.test"
++    for i in 6001..6502 { put_used(mut jar, i, now, now) }
 +    // First the rest of the old ones, then the one that was used before all others, then the first made.
 +    let fewer = jar.all(now)
-+    assert fewer.len() == 2700 && fewer[0].domain == "s201.test" && fewer[1798].domain == "s1999.test" && fewer[1799].domain == "s2400.test"
++    assert fewer.len() == 5500 && fewer[0].domain == "s201.test" && fewer[3798].domain == "s3999.test" && fewer[3799].domain == "s4800.test"
 +}
 +
 +/// Forty sites where one is signed in, last used at `at`. Each has something that scripts can see as well.
@@ -2778,19 +2897,19 @@
 +test "a page that fills the jar from many sites signs nobody out" {
 +    let now = 100 * DAY
 +    // Used an hour ago, and not for three weeks. From few sites it costs the others nothing at all.
-+    for (sites, more, at) in [(17u64, "", now - 3600), (17, "; HttpOnly", now - 21 * DAY), (60, "; HttpOnly", now - 21 * DAY)] {
++    for (sites, more, at) in [(34u64, "", now - 3600), (34, "; HttpOnly", now - 21 * DAY), (120, "; HttpOnly", now - 21 * DAY)] {
 +        let jar = signed_in_at(at)?
 +        for s in 0..sites {
 +            let u = std.url.parse("https://frame$s.test/")?
-+            for i in 0..(if sites < 20 { 180u64 } else { 60 }) { jar.set_line(u, "junk$i=1; Secure; SameSite=None$more", .Http, .Cross, false, now, "https://evil.test/", true) }
++            for i in 0..(if sites < 40 { 180u64 } else { 60 }) { jar.set_line(u, "junk$i=1; Secure; SameSite=None$more", .Http, .Cross, false, now, "https://evil.test/", true) }
 +        }
-+        assert count_of(jar, "sid", now) == 40 && jar.all(now).len() <= 3000 && jar.all(now).len() >= 2700
-+        assert count_of(jar, "look", now) == 40 || sites == 60
++        assert count_of(jar, "sid", now) == 40 && jar.all(now).len() <= 6000 && jar.all(now).len() >= 5500
++        assert count_of(jar, "look", now) == 40 || sites == 120
 +        assert !jar.take_changes().any({ c => c.name == "sid" && c.expires == .Some(0) })
 +    }
 +    // What is set inside of other sites counts with the rest of who sets it, in however many of them.
 +    let jar = signed_in_at(now - 3600)?
-+    for s in 0..9 {
++    for s in 0..18 {
 +        let u = std.url.parse("https://frame$s.test/")?
 +        for top in 0..3 { for i in 0..180 { jar.set_line(u, "junk$i=1; Secure; SameSite=None; HttpOnly; Partitioned", .Http, .Cross, false, now, "https://evil$top.test/", true) } }
 +    }
@@ -2804,7 +2923,7 @@
 +        let u = std.url.parse("https://site$s.test/")?
 +        for i in 0..20 { jar.set_line(u, "c$i=1", .Http, .Same, true, now - 400 + s.to_i64()) }
 +    }
-+    assert count_of(jar, "sid", now) == 40 && jar.all(now).len() <= 3000
++    assert count_of(jar, "sid", now) == 40 && jar.all(now).len() <= 6000
 +}
 +
 +test "a site that others show everywhere keeps what it set for itself" {
@@ -2812,7 +2931,7 @@
 +    let jar = signed_in_at(now - 7 * DAY)?
 +    let home = std.url.parse("https://www.home0.test/")?
 +    for i in 0..500 { jar.set_line(home, "seen=1; Secure; HttpOnly; SameSite=None; Partitioned", .Http, .Cross, false, now, "https://top$i.test/", true) }
-+    for s in 0..140 {
++    for s in 0..290 {
 +        let u = std.url.parse("https://site$s.test/")?
 +        for i in 0..20 { jar.set_line(u, "c$i=1", .Http, .Same, true, now) }
 +    }
@@ -2872,9 +2991,47 @@
 +    assert all == jar.all(2000) && all.len() == 150
 +    assert all.any { c => c.name == "k0" && c.created == 2000 } && !all.any { c => c.name == "k2" }
 +}
++
++test "who puts back what was kept has no limits, and neither loses nor brings back any" {
++    let now = 100 * DAY
++    let (jar, back) = (Jar.new(), Jar.new())
++    for i in 0..200 {
++        let c = Cookie { name: "k$i", value: "1", domain: "site.test", created: now + i.to_i64(), used: now + i.to_i64() }
++        back.put(c.clone(), now, false, true)
++        jar.put(move c, now)
++    }
++    assert jar.all(now).len() < 181 && back.all(now).len() == 200
++    // From the next one on there are again.
++    back.put(Cookie { name: "last", value: "1", domain: "site.test" }, now)
++    assert back.all(now).len() == 150
++}
++
++/// What is left of an hour's cookie, and of one that is to be removed, of a server whose clock says `date`.
++priv fn ends(date: str, now: i64) -> str fails { std.Malformed } {
++    let (u, jar) = (std.url.parse("https://a.test/")?, Jar.new())
++    let at = server_time(if date == "" { [] } else { [Header { name: "date", value: net.own(date) }] })
++    jar.set_line(u, "on=1; Expires=Tue, 05 May 2026 13:00:00 GMT", .Http, .Same, true, now, "", false, at)
++    jar.set_line(u, "off=1", .Http, .Same, true, now)
++    jar.set_line(u, "off=1; Expires=Tue, 05 May 2026 11:59:00 GMT", .Http, .Same, true, now, "", false, at)
++    std.text.join(jar.all(now).map { c => "${c.name} ${(c.expires ?? 0) - now}" }, " ")
++}
++
++test "Expires is meant by the clock of the server that says it" {
++    let noon = 1_777_982_400i64
++    let says = "Tue, 05 May 2026 12:00:00 GMT"
++    // Ours is right, 20 hours ahead, and 20 behind.
++    for now in [noon, noon + 72_000, noon - 72_000] { assert ends(says, now)? == "on 3600" }
++    // Nobody is off by more than a day, and without a date nobody knows. What is to go goes all the same.
++    assert ends(says, noon + 90_000)? == "" && ends(says, noon - 90_000)? == "on 93600"
++    for date in ["", "yesterday"] { assert ends(date, noon)? == "on 3600" && ends(date, noon + 7200)? == "" }
++    // What a script says is by our clock.
++    let (u, jar) = (std.url.parse("https://a.test/")?, Jar.new())
++    jar.set_line(u, "s=1; Expires=Tue, 05 May 2026 13:00:00 GMT", .Script, .Same, false, noon)
++    assert jar.all(noon)[0].expires == .Some(noon + 3600)
++}
 --- a/netio/lood_requests_tests.blood
 +++ b/netio/lood_requests_tests.blood
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,185 @@
 +/// What goes out with a request: which cookies, and from which addresses.
 +namespace net
 +
@@ -2888,12 +3045,12 @@
 +    io_open(config, sink, boot)?
 +}
 +
-+/// The cookies that would go out with this request.
-+priv fn cookies_for(mut io: Io, move req: Request) -> str fails { std.Malformed } {
++/// The cookies that would go out with this request. It may have been sent from elsewhere.
++priv fn cookies_for(mut io: Io, move req: Request, been: SiteRel = .Same) -> str fails { std.Malformed } {
 +    let page: Option<std.url.Url> = if req.referrer.is_empty() { .None } else { (try std.url.parse(req.referrer)).ok() }
 +    let url = std.url.parse(req.url)?
 +    let job = Job { method: if req.method.is_empty() { "GET" } else { req.method.clone() }, req: move req, page: move page, url: move url, phase: .Waiting }
-+    if job.page is .Some(p) { job.rel = site_rel(p, job.url) }
++    if job.page is .Some(p) { job.rel = std.num.max(been, site_rel(p, job.url)) }
 +    let j = io.job_place(move job)
 +    let sent = io.job_headers(j.to_u64(), false)
 +    io.job_free(j)
@@ -2999,6 +3156,65 @@
 +        let above: Vec<str> = if between == "" { [] } else { [net.own(between)] }
 +        let (rel, frame, inside) = ws_scope(u, origin, top, above)
 +        assert jar.header(u, rel, false, 10, false, frame, inside) == (if want == "all" { net.own(all) } else { net.own(want) })
++    }
++}
++
++test "a request that comes back from another site has the cookies of the one that asks" {
++    provide { std.sys.Host } {
++        let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
++        defer events.release()
++        let io = quiet_io(Config {}, events)?
++        defer io.close()
++        io.unix = 1000
++        for line in ["plain=1", "strict=1; SameSite=Strict", "none=1; SameSite=None; Secure"] { io.jar.set_line(std.url.parse("https://a.test/")?, line, .Http, .Same, true, 10) }
++        let ask = Request { url: "https://a.test/x", dest: .Image, referrer: "https://a.test/" }
++        assert cookies_for(mut io, ask.clone(), .Cross)? == "plain=1; strict=1; none=1"
++        assert cookies_for(mut io, Request { dest: .Frame, mode: .Navigate, top: "https://a.test/", ..ask.clone() }, .Cross)? == "plain=1; strict=1; none=1"
++        // Somebody else is on top, or between, or asks.
++        assert cookies_for(mut io, Request { top: "https://b.test/", ..ask.clone() }, .Cross)? == "none=1"
++        assert cookies_for(mut io, Request { top: "https://a.test/", above: ["https://b.test/"], ..ask.clone() }, .Cross)? == "none=1"
++        assert cookies_for(mut io, Request { referrer: "https://b.test/", ..move ask })? == "none=1"
++    }
++}
++
++/// How many of two sites keep their cookie when `url` answers with this header, and what else is to go.
++priv fn left(mut io: Io, header: str, url: str) -> str fails { std.Malformed } {
++    for host in ["www.a.test", "b.test"] { io.jar.set_line(std.url.parse("https://$host/")?, "sid=1", .Http, .Same, true, io.unix) }
++    io.clear_site(std.url.parse(url)?, [Header { name: "clear-site-data", value: net.own(header) }])
++    let gone = std.mem.take(mut io.cleared).map { c => "${c.0} ${c.1}" }
++    "${io.jar.all(io.unix).len()} ${std.text.join(gone, ", ")}"
++}
++
++test "a site says what of it is to go, and only who can't be overheard is believed" {
++    provide { std.sys.Host } {
++        let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
++        defer events.release()
++        let io = quiet_io(Config {}, events)?
++        defer io.close()
++        assert left(mut io, "\"cookies\"", "https://a.test/x")? == "1 "
++        assert left(mut io, "\"storage\" , \"cache\"", "https://www.a.test:8443/x")? == "2 storage https://www.a.test:8443, cache a.test"
++        assert left(mut io, "\"*\"", "http://127.0.0.1:81/")? == "2 storage http://127.0.0.1:81, cache 127.0.0.1"
++        assert left(mut io, "\"*\"", "https://a.test/")? == "1 storage https://a.test, cache a.test"
++        for (header, url) in [("cookies", "https://a.test/"), ("\"Cookies\"", "https://a.test/"), ("\"cookies", "https://a.test/"), ("\"*\"", "http://a.test/")] { assert left(mut io, header, url)? == "2 " }
++        // However often it is said, it is there once.
++        for _ in 0..3 { io.clear_site(std.url.parse("https://a.test/")?, [Header { name: "clear-site-data", value: "\"storage\"" }]) }
++        assert io.cleared.len() == 1
++    }
++}
++
++test "what others have set inside a site stays when the site says that its cookies are to go" {
++    provide { std.sys.Host } {
++        let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
++        defer events.release()
++        let io = quiet_io(Config {}, events)?
++        defer io.close()
++        for (url, top) in [("https://pay.test/", "https://shop.a.test/"), ("https://www.a.test/", "https://b.test/")] {
++            let line = "${url[8..11]}=1; Secure; SameSite=None; Partitioned"
++            io.jar.set_line(std.url.parse(url)?, line, .Http, .Cross, false, io.unix, top, true)
++        }
++        assert io.jar.all(io.unix).len() == 2
++        assert left(mut io, "\"cookies\"", "https://a.test/")? == "2 "
++        assert io.jar.all(io.unix).map({ c => c.name.clone() }) == ["pay", "sid"]
 +    }
 +}
 --- a/netio/lood_shared_tests.blood
@@ -3435,13 +3651,14 @@
          if h.status != 101 {
              io.conn_fail(ci, .Protocol, "Error during WebSocket handshake: Unexpected response code: ${h.status}")
              return
-@@ -141,7 +160,8 @@
+@@ -141,7 +160,9 @@
              io.sockets[i].client = move cl
          }
          if h.status == 101 {
 -            for field in h.headers { if field.name == "set-cookie" { io.set_cookie(u, field.value, .Http, .Same, false, io.unix) } }
 +            let (rel, top, inside) = ws_scope(u, io.sockets[i].origin, io.sockets[i].top, io.sockets[i].above)
-+            for field in h.headers { if field.name == "set-cookie" { io.set_cookie(u, field.value, .Http, rel, false, io.unix, top, inside) } }
++            let date = server_time(h.headers)
++            for field in h.headers { if field.name == "set-cookie" { io.set_cookie(u, field.value, .Http, rel, false, io.unix, top, inside, date) } }
          }
      }
      let events: Vec<http.WsEvent> = []

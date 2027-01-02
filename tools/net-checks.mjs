@@ -107,10 +107,24 @@ const server = http.createServer(async (req, res) => {
   const html = { 'content-type': 'text/html' }
   switch (url.pathname) {
     case '/page': return answer(talking, html)
-    // A page that writes down what the server has heard of who asked for it.
+    // A page that writes down what the server has heard of who asked for it, and may give cookies.
     case '/told':
       asked.push(`TOLD ${url.hostname}${url.search} ${req.headers['sec-fetch-site']} ${req.headers.cookie ?? ''}`)
-      return answer(talking, html)
+      return answer(talking, { ...html, 'set-cookie': url.searchParams.getAll('c') })
+    // What a site wants gone, with what else the address says.
+    case '/clear': {
+      const { what, to, kept } = Object.fromEntries(url.searchParams)
+      return answer('clear', { 'clear-site-data': what, 'set-cookie': url.searchParams.getAll('c'),
+        ...(kept ? { 'cache-control': 'max-age=1000' } : {}), ...(to ? { location: to } : {}) }, to ? 302 : 200)
+    }
+    // A cookie that ends half an hour after, or before, what this server takes for now.
+    case '/clock': {
+      const { ahead, name, ends } = Object.fromEntries(url.searchParams)
+      const now = Date.now() + ahead * 3600000, utc = (t) => new Date(t).toUTCString()
+      res.sendDate = false
+      const line = `${name}=1; Path=/; Expires=${utc(now + ends * 1800000)}`
+      return answer('clock', { date: utc(now), 'set-cookie': line })
+    }
     // What the address says, as what it says.
     case '/say': return answer(url.searchParams.get('text'), { 'content-type': url.searchParams.get('as') })
     case '/calls': return answer("<script>new WebSocket(`ws://${location.host}/ws-framed`)</script>", html)
@@ -288,6 +302,19 @@ class Place {
     const all = fs.readdirSync(at, { recursive: true }).filter((f) => f.endsWith('.response'))
     return all.map((f) => JSON.parse(fs.readFileSync(path.join(at, f), 'utf8').split('\n')[0]))
   }
+  // Put an answer from each of these addresses into the cache, as somebody has them who has used it for a while.
+  // Answers where they are.
+  fill(urls) {
+    const at = path.join(this.dir, 'http'), body = Buffer.alloc(5000, 'x')
+    for (let i = 0; i < 256; i++) fs.mkdirSync(path.join(at, i.toString(16).padStart(2, '0')), { recursive: true })
+    return urls.map((url) => {
+      const name = createHash('sha256').update(url).digest('hex')
+      const file = path.join(at, name.slice(0, 2), `${name}.response`)
+      const head = { url, reason: 'OK', stored: 1, headers: [], vary: [], until: 2, disk: true }
+      fs.writeFileSync(file, `${JSON.stringify(head)}\n${body}`)
+      return file
+    })
+  }
   async tab(url, o = {}) { const t = new Tab(this, o); this.tabs.push(t); await t.open(url, o.by); return t }
   raw(hello) { return Raw.open(this.sock, hello) }
   async end() {
@@ -364,7 +391,7 @@ class Tab {
 
 // A page that isn't one: it says to `lood-net` whatever it likes.
 const KIND = { hello: 0, start: 1, cancel: 2, cookie: 3, upload: 4, wsOpen: 5, wsSend: 6, wsClose: 7, head: 16,
-  data: 17, part: 18, done: 19, failed: 20, cookies: 21, order: 64, obeyed: 65, store: 70, stored: 71 }
+  data: 17, part: 18, done: 19, failed: 20, cookies: 21, order: 64, obeyed: 65, signed: 66, store: 70, stored: 71 }
 // What pages and `lood-net` say of localStorage: see engine/vendor/net/storage_news.blood. A change is a key, what was
 // there and what is.
 const WORDS = ['Ask', 'Wrote', 'Took', 'Whole', 'Changed', 'Kept', 'Forgot', 'Refused']
@@ -399,6 +426,7 @@ class Raw {
     r.open = new Map() // Who waits for an answer, by its number.
     r.heard = []
     r.stored = [] // What it was told of localStorage.
+    r.signed = [] // And of somebody who has signed out in another window.
     await new Promise((ok, no) => { r.conn = net.connect(sock, ok).on('error', no) })
     r.conn.on('error', () => {})
     r.closed = new Promise((ok) => r.conn.on('close', () => {
@@ -421,6 +449,7 @@ class Raw {
         at += 13 + n
         this.heard.push({ kind, id, size: n })
         if (kind === KIND.stored) this.stored.push(readNews(body))
+        if (kind === KIND.signed) this.signed.push([id, JSON.parse(body)])
         this.open.get(id)?.({ kind, body })
       }
       have = have.subarray(at)
@@ -433,8 +462,9 @@ class Raw {
     head.writeBigUInt64LE(BigInt(id), 5)
     this.conn.write(Buffer.concat([head, b]))
   }
-  // Ask for an address. Answers when it is all there: the head, the body, or how it failed. `each` hears every frame.
-  get(url, more = {}, each = () => {}) {
+  // Ask for an address. Answers when it is all there: the head, the body, or how it failed. `each` hears every frame,
+  // and `body` goes up.
+  get(url, more = {}, each = () => {}, body = Buffer.alloc(0)) {
     const id = more.id ?? ++this.id
     const text = Buffer.from(JSON.stringify({ url, dest: 'Fetch', mode: 'Cors', stream: true, ...more }))
     const size = Buffer.alloc(4)
@@ -454,7 +484,7 @@ class Raw {
           if (f.kind === KIND.done) end()
         }
       })
-      this.say(KIND.start, id, Buffer.concat([size, text]))
+      this.say(KIND.start, id, Buffer.concat([size, text, body]))
     })
   }
   // A document, as a page asks for one when somebody typed its address.
@@ -474,7 +504,7 @@ class Raw {
     this.say(KIND.store, 0, news(word, origin, ops, more))
     return until(`an answer to ${word}`, () => this.stored.slice(before).find((s) => s.word !== 'Changed'))
   }
-  async forget(site) { return JSON.parse(await this.one(KIND.order, { op: 'forget', site })) }
+  async forget(site, more) { return JSON.parse(await this.one(KIND.order, { op: 'forget', site, ...more })) }
   close() { this.conn.destroy() }
 }
 const httpPort = () => server.address().port
@@ -483,8 +513,8 @@ const trusted = () => os.platform() === 'linux' && ['/etc/ssl/certs/ca-certifica
   '/etc/pki/tls/certs/ca-bundle.crt', '/etc/ssl/ca-bundle.pem', '/etc/ssl/cert.pem'].find((f) => fs.existsSync(f))
 // Make `name.key` and `name.crt` in a folder, for a host or for somebody who signs.
 const certificate = (dir, name, ...more) => spawnSync('openssl', ['req', '-x509', '-nodes', '-days', '2',
-  '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-subj', `/CN=${name}`, '-keyout', path.join(dir, `${name}.key`),
-  '-out', path.join(dir, `${name}.crt`), ...more]).status === 0
+  '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-subj', `/CN=${name}`,
+  '-keyout', path.join(dir, `${name}.key`), '-out', path.join(dir, `${name}.crt`), ...more]).status === 0
 const signed = (dir, by) => ['-CA', path.join(dir, `${by}.crt`), '-CAkey', path.join(dir, `${by}.key`)]
 const host = (name) => ['-addext', `subjectAltName=DNS:${name}`, '-addext', 'basicConstraints=critical,CA:FALSE']
 const secure = async (dir, name, answer) => {
@@ -506,6 +536,12 @@ const listening = `window.got = []; addEventListener('storage', (e) => got.push(
   e.storageArea === localStorage]))`
 const heard = (n) => `for (let i = 0; i < 1000 && got.length < ${n}; i++) await new Promise((r) => setTimeout(r, 10))`
 const mode = (file) => (fs.statSync(file).mode & 0o777).toString(8)
+// Pieces of code that are put into each other: as text in a script, and as an address of a page that runs it.
+const quoted = (code) => JSON.stringify(code).replaceAll('<', '\\x3c')
+const script = (code) => `<!doctype html><body><script>${code}</script>`
+const says = (site, code) => `${site}/say?as=text/html&text=${encodeURIComponent(script(code))}`
+// In a page: put a frame there, which `how` tells where it is from.
+const framing = (how) => `{ const f = document.createElement('iframe'); ${how}; document.body.append(f) }`
 
 // ---- the checks
 const checks = {
@@ -818,12 +854,8 @@ const checks = {
     await a.run("return text('/in')")
     await a.run("return text('/set?c=open%3D1%3B Secure%3B SameSite%3DNone%3B Path%3D/')")
     const all = 'sid=secret; strict=yes; name=Ada; open=1', js = 'text/javascript', html = 'text/html'
-    // Pieces of code that are put into each other: as text in a script, as an address, as a script in a page.
-    const quoted = (code) => JSON.stringify(code).replaceAll('<', '\\x3c')
     const say = (type, code) => quoted(`${at}/say?as=${type}&text=${encodeURIComponent(code)}`)
     const blob = (type, code) => `URL.createObjectURL(new Blob([${quoted(code)}], { type: '${type}' }))`
-    const script = (code) => `<!doctype html><body><script>${code}</script>`
-    const frame = (how) => `{ const f = document.createElement('iframe'); ${how}; document.body.append(f) }`
     const calls = (name) => `new WebSocket('${ws}/${name}')
       fetch('${at}/told?${name}-fetch', { credentials: 'include' })
       if (self.importScripts) try { importScripts('${at}/told?${name}-import') } catch {}`
@@ -846,11 +878,11 @@ const checks = {
     await heard('a shared worker', 'common', all)
     await a.run(`new Worker('data:${js},' + encodeURIComponent(${quoted(calls('nobody'))}))`)
     await heard("a worker that is nobody's", 'nobody', 'open=1', { origin: 'null' })
-    await a.run(frame(`f.srcdoc = ${quoted(script(calls('inline')))}`))
+    await a.run(framing(`f.srcdoc = ${quoted(script(calls('inline')))}`))
     await heard('a frame without an address', 'inline', all, { imports: false })
-    await a.run(frame(`f.sandbox = 'allow-scripts'; f.srcdoc = ${quoted(script(calls('locked')))}`))
+    await a.run(framing(`f.sandbox = 'allow-scripts'; f.srcdoc = ${quoted(script(calls('locked')))}`))
     await heard('a frame that is locked in', 'locked', 'open=1', { origin: 'null', imports: false })
-    await a.run(frame(`f.src = ${blob(html, script(frame(`f.srcdoc = ${quoted(script(calls('deep')))}`)))}`))
+    await a.run(framing(`f.src = ${blob(html, script(framing(`f.srcdoc = ${quoted(script(calls('deep')))}`)))}`))
     await heard('a frame in one from an object URL', 'deep', all, { imports: false })
 
     // This tab has been on the site, so `lood-net` can't know better than the page.
@@ -862,6 +894,300 @@ const checks = {
     await heard('a worker of that worker', 'inner', 'open=1')
     await heard('a shared worker of that frame', 'shared', 'open=1')
     await heard('a service worker of that frame', 'service', 'open=1')
+  },
+
+  // A frame that moves on by itself is still where it is: in the page of another site it takes along what it had when
+  // it was put there, and at home it has all. This tab has been on the site, so only the page can know.
+  async moves(p) {
+    await p.start()
+    const at = p.site('b'), all = 'sid=secret; strict=yes; name=Ada; open=1', some = 'open=1; part=1'
+    let tab = await p.tab(`${at}/page`)
+    await tab.run("return text('/in')")
+    await tab.run("return text('/set?c=open%3D1%3B Secure%3B SameSite%3DNone%3B Path%3D/')")
+    const ways = {
+      place: (to) => `location = ${quoted(to)}`,
+      link: (to) => `const l = document.createElement('a'); l.href = ${quoted(to)}; document.body.append(l); l.click()`,
+      form: (to) => `const f = document.createElement('form'); f.method = 'post'; f.action = ${quoted(to)}
+        document.body.append(f); f.submit()`,
+      refresh: (to) => `const m = document.createElement('meta'); m.httpEquiv = 'refresh'
+        m.content = '0;url=' + ${quoted(to)}; document.head.append(m)`,
+    }
+    const part = 'part%3D1%3B Secure%3B SameSite%3DNone%3B Path%3D/%3B Partitioned'
+    const first = (then) => `fetch('/set?c=${part}').then(() => { ${then} })`
+    const heard = async (what, name, from, cookies) => {
+      const start = `TOLD ${p.host('b')}?${name} `
+      same(what, await until(what, () => asked.find((x) => x.startsWith(start))), `${start}${from} ${cookies}`)
+    }
+    for (const [where, around, cookies] of [['there', p.site('a'), some], ['home', at, `${all}; part=1`]]) {
+      if (where === 'there') await tab.open(`${around}/page`)
+      else { tab.close(); tab = await p.tab(`${around}/page`) }
+      for (const [way, go] of Object.entries(ways)) {
+        await tab.run(framing(`f.src = ${quoted(says(at, first(go(`${at}/told?${way}-${where}`))))}`))
+        await heard(`${way}, ${where}`, `${way}-${where}`, 'same-origin', cookies)
+      }
+      // The page around it sends it on, and then it does so itself.
+      await tab.run(`${framing(`f.name = 'sent'; f.src = '${at}/small'`)}
+        await new Promise((r) => document.querySelector('[name=sent]').onload = r)
+        frames.sent.location = ${quoted(says(at, ways.place(`${at}/told?sent-${where}`)))}`)
+      await heard(`sent on, ${where}`, `sent-${where}`, 'same-origin', cookies)
+    }
+    // At home on top, and still in the page of a stranger.
+    const inner = says(at, ways.place(`${at}/told?between`))
+    await tab.run(framing(`f.src = ${quoted(says(p.site('a'), framing(`f.src = ${quoted(inner)}`)))}`))
+    await heard('a stranger between', 'between', 'same-origin', 'open=1')
+    // One from an object URL asks as the page that made it, and is where that one is.
+    const blob = (name) => framing(`f.src = URL.createObjectURL(new Blob([${quoted(script(
+      `fetch('${at}/told?${name}', { credentials: 'include' })`))}], { type: 'text/html' }))`)
+    const inside = says(at, blob('blob-between'))
+    await tab.run(framing(`f.src = ${quoted(says(p.site('a'), framing(`f.src = ${quoted(inside)}`)))}`))
+    await heard('an object URL with a stranger between', 'blob-between', 'same-origin', 'open=1')
+    await tab.run(blob('blob-home'))
+    await heard('an object URL at home', 'blob-home', 'same-origin', `${all}; part=1`)
+  },
+
+  // Who is sent to another site and comes back from there is at home again: that is how a page signs in once more
+  // without a word. What was asked elsewhere gets nothing for it.
+  async renews(p) {
+    await p.start()
+    const a = await p.tab(`${p.site()}/page`), all = 'sid=secret; strict=yes; name=Ada; open=1'
+    const heard = async (who, name, from) => {
+      const start = `TOLD ${p.host()}?${name}`
+      const x = await until(`${name} to be asked for`, () => asked.find((x) => x.startsWith(start)))
+      const [, , rel, ...cookies] = x.split(' ')
+      same(`${who}, asked as`, rel, 'cross-site')
+      return cookies.join(' ')
+    }
+    const picture = (to) =>
+      `await new Promise((r) => { const i = new Image; i.onload = i.onerror = r; i.src = ${quoted(to)} })`
+    const by = (by, name) => `${p.site(by)}/move?to=` + encodeURIComponent(
+      `${p.site()}/told?${name}&c=${name}=1;Path=/;SameSite=Strict&c=${name}-hid=1;Path=/;HttpOnly`)
+    await a.run("return text('/in')")
+    await a.run("return text('/set?c=open%3D1%3B Secure%3B SameSite%3DNone%3B Path%3D/')")
+    await a.run(picture(by('b', 'picture')))
+    same('a picture', await heard('a picture', 'picture'), all)
+    await a.run(`await text(${quoted(by('b', 'fetch'))}, { credentials: 'include' })`)
+    same('a script', await heard('a script', 'fetch'), `${all}; picture=1; picture-hid=1`)
+    await a.run(`await text(${quoted(by('b', 'plain'))})`)
+    same('a script that asks for none', await heard('a script', 'plain'), '')
+    await a.run(framing(`f.src = ${quoted(by('b', 'frame'))}`))
+    const then = `${all}; picture=1; picture-hid=1; fetch=1; fetch-hid=1`
+    same('a frame', await heard('a frame', 'frame'), then)
+    same('all that came with them', await a.run("return text('/who')"), `${then}; frame=1; frame-hid=1`)
+    const b = await p.tab(`${p.site('b')}/page`)
+    await b.run(picture(by('b', 'foreign')))
+    same('a page of the other site', await heard('a page of the other site', 'foreign'), 'open=1')
+    same('which sets nothing', await a.run("return text('/who')"), `${then}; frame=1; frame-hid=1`)
+  },
+
+  // Some sites sign out with a header. What it names goes before the page has the answer, and nothing else does.
+  async cleared(p) {
+    await p.start()
+    const [a, c] = [await p.tab(`${p.site()}/page`), await p.tab(`${p.site()}/page`)]
+    const b = await p.tab(`${p.site('b')}/page`)
+    const near = `http://near.${p.host()}:${httpPort()}`, raw = await p.raw()
+    // A frame of the site in a page of the other one.
+    const around = await p.tab(`${p.site('b')}/frames?src=${encodeURIComponent(`${p.site()}/obeys`)}`)
+    const inside = (code) => around.run(`return new Promise((r) => {
+      onmessage = (e) => { clearInterval(again); r(e.data) }
+      const again = setInterval(() => frames[0].postMessage(${quoted(code)}, '*'), 50) })`)
+    const all = 'sid=secret; strict=yes; name=Ada', both = [all, 'here']
+    const look = "return [await text('/who'), String(localStorage.token)]"
+    const signIn = async (t) => t.run(`await text('/in'); localStorage.token = 'here'; ${look}`)
+    const clear = (what, more = '') => `/clear?what=${encodeURIComponent(what)}${more}`
+    // In the page that asks as soon as it has the answer, and in another tab.
+    const after = async (what, url, wanted, o = '{}') => {
+      same('signed in', await signIn(a), both)
+      same(what, await a.run(`await text('${url}', ${o}); ${look}`), wanted)
+      same(`${what}, in another tab`, await c.run(look), wanted)
+    }
+    await signIn(b)
+    await inside("localStorage.token = 'inside'")
+    await raw.visit(`${near}/set?c=near%3D1`)
+    // What the other site keeps in the pages of this one.
+    await raw.visit(`${p.site()}/page`)
+    const shown = (url) => raw.get(p.site('b') + url, { dest: 'Image', mode: 'NoCors', referrer: `${p.site()}/page` })
+    await shown('/set?c=shown%3D1%3B Secure%3B SameSite%3DNone%3B Partitioned')
+    same('it has it there', (await shown('/who')).text, 'shown=1')
+
+    await after('the word of nobody', clear('cookies, storage, "cookie", "STORAGE"'), both)
+    await after('an answer without credentials', clear('"*"'), both, "{ credentials: 'omit' }")
+    same('all of this so far', (await raw.visit(`${near}/who`)).text, 'near=1')
+    await after('cookies, also one that comes with it', clear('"cookies"', '&c=late%3D1'), ['', 'here'])
+    same('those of the whole site', (await raw.visit(`${near}/who`)).text, '')
+    same('but not what another one has there', (await shown('/who')).text, 'shown=1')
+    same('a frame elsewhere', await inside('String(localStorage.token)'), 'inside')
+    await after('what is stored', clear('"executionContexts", "storage"'), [all, 'undefined'])
+    same('in a frame elsewhere too', await inside('String(localStorage.token)'), 'undefined')
+    await after('all, on the way to another site', clear('"*"', `&to=${p.site('b')}/small`), ['', 'undefined'])
+    // What is said once isn't said again by a copy of it.
+    const kept = clear('"cookies"', '&kept=1')
+    await after('an answer that is kept', kept, ['', 'here'])
+    await after('the copy of it', kept, both)
+    same('which was asked for once', asked.filter((x) => x === `GET ${p.host()}${kept}`).length, 1)
+    await after('the copies', clear('"cache"'), both)
+    await until('them to be gone', () => !p.copies().some((m) => m.url.startsWith(p.site())))
+    await after('all', clear('"*"'), ['', 'undefined'])
+    same('the other site', await b.run(look), both)
+    await p.kill()
+    await p.start()
+    same('after a crash', await (await p.tab(`${p.site()}/page`)).run(look), ['', 'undefined'])
+    same('and there', await (await p.tab(`${p.site('b')}/page`)).run(look), both)
+  },
+
+  // `Expires` is a time by the clock of the server, which may be another than ours.
+  async clocks(p) {
+    await p.start()
+    const a = await p.tab(`${p.site()}/page`)
+    const has = (ahead, ends) => a.run(`document.cookie = 'old=1'
+      await text('/clock?ahead=${ahead}&name=old&ends=${ends}'); return document.cookie`)
+    for (const ahead of [-20, -1, 0, 1, 20]) {
+      same(`half an hour on, ${ahead} h ahead`, await has(ahead, 1), 'old=1')
+      same(`half an hour ago, ${ahead} h ahead`, await has(ahead, -1), '')
+    }
+    // Nobody is off by more than a day. Still it is clear what is to go.
+    for (const [ahead, ends, left] of [[30, 1, 'old=1'], [30, -1, ''], [-30, 1, ''], [-30, -1, '']]) {
+      same(`${ends} half an hour on, ${ahead} h ahead`, await has(ahead, ends), left)
+    }
+  },
+
+  // A frame without an address has the cookies of the page that made it, and is as far from home as that.
+  async blank(p) {
+    await p.start()
+    const a = await p.tab(`${p.site()}/page`), at = p.site()
+    const ways = {
+      empty: (code) => `${framing('window.f = f')}; f.contentWindow.eval(${quoted(code)})`,
+      written: (code) => `${framing('window.f = f')}; f.contentDocument.write(${quoted(`<script>${code}</script>`)})
+        f.contentDocument.close()`,
+      inline: (code) => framing(`f.srcdoc = ${quoted(script(code))}`),
+      object: (code) =>
+        framing(`f.src = URL.createObjectURL(new Blob([${quoted(script(code))}], { type: 'text/html' }))`),
+    }
+    // What it sees, and what it sets in two ways: one is for here only.
+    const look = (name) => `const was = document.cookie; document.cookie = '${name}=1; Path=/'
+      document.cookie = '${name}-open=1; Path=/; Secure; SameSite=None'; top.postMessage(was, '*')`
+    const heard = (t, then) => t.run(`return new Promise((r) => { onmessage = (e) => r(e.data); ${then} })`)
+    await a.run("return text('/in')")
+    await a.run("return text('/set?c=open%3D1%3B Secure%3B SameSite%3DNone%3B Path%3D/')")
+    let now = 'name=Ada; open=1'
+    for (const way of ['empty', 'written', 'inline']) {
+      same(`${way}, sees`, await heard(a, ways[way](look(way))), now)
+      now += `; ${way}=1; ${way}-open=1`
+      same(`${way}, the page sees`, await a.run('return document.cookie'), now)
+    }
+    same('from an object URL', await heard(a, ways.object(look('object'))), '')
+    same('which sets nothing', await a.run('return document.cookie'), now)
+    const open = 'open=1; empty-open=1; written-open=1; inline-open=1'
+    const b = await p.tab(`${p.site('b')}/page`)
+    const there = says(at, ways.inline(look('there')))
+    same('in the page of another site', await heard(b, framing(`f.src = ${quoted(there)}`)), open)
+    same('what it set there', await a.run('return document.cookie'), `${now}; there-open=1`)
+  },
+
+  // Who signs out in one window does so in all. The others are told, once, and what they ask for then is told to
+  // nobody.
+  async windows(p) {
+    await p.start()
+    const window = () => p.raw({ v: 1, role: 'window' })
+    const [one, two, three, page] = [await window(), await window(), await window(), await p.raw()]
+    // What was said before it has come by then.
+    const settled = async () => { for (const w of [one, two, three]) await w.one(KIND.order, { op: 'dance' }) }
+    const told = () => [one, two, three, page].map((w) => w.signed.map(([id, s]) => `${id} ${s.site}`))
+    const follow = async (w, site) => {
+      const n = w.signed.length
+      await until('word of it', () => w.signed.length > n)
+      return w.forget(site, { again: true })
+    }
+    await page.visit(`${p.site()}/in`)
+    const others = [two, three].map((w) => follow(w, p.host()))
+    same('the answer', await one.forget(p.host().toUpperCase()), { ok: true })
+    await settled()
+    same('who was told', told(), [[], [`0 ${p.host()}`], [`0 ${p.host()}`], []])
+    await page.visit(`${p.site()}/in`)
+    same('the answers to the others', await Promise.all(others), [{ ok: true }, { ok: true }])
+    same('the answer to another', await two.forget(p.host(), { again: true }), { ok: true })
+    same('what it did', (await page.visit(`${p.site()}/who`)).text, '')
+    await settled()
+    same('nobody hears of that', told(), [[], [`0 ${p.host()}`], [`0 ${p.host()}`], []])
+    const all = [one, three].map((w) => follow(w, ''))
+    same('the answer for all', await two.forget('', { again: false }), { ok: true })
+    await Promise.all(all)
+    same('who was told of all', told(), [['0 '], [`0 ${p.host()}`], [`0 ${p.host()}`, '0 '], []])
+  },
+
+  // A window hears that somebody is signed out, and has pages again, once the others have ended theirs. Sooner those
+  // could sign in again what comes new, or what they forget would be what that has just got. The others come after it.
+  async follows(p) {
+    await p.start()
+    const window = () => p.raw({ v: 1, role: 'window' })
+    const [one, two, old, now] = [await window(), await window(), await p.raw(), await p.raw()]
+    const answer = (w, site, more) => {
+      const a = { at: 0 }, began = performance.now()
+      a.there = w.forget(site, more).then((r) => { a.at = performance.now() - began; return r })
+      return a
+    }
+    for (const site of [p.host(), '']) {
+      await old.visit(`${p.site()}/in`)
+      const n = two.signed.length, first = answer(one, site)
+      await until('word of it', () => two.signed.length > n)
+      same('signed out at once', (await old.visit(`${p.site()}/who`)).text, '')
+      await old.cookie(`${p.site()}/`, 'token=ada; Path=/; Max-Age=9999')
+      await sleep(150)
+      same('nobody begins while a page can do that', first.at, 0)
+      const second = answer(two, site, { again: true })
+      same('the answer', await first.there, { ok: true })
+      await sleep(150)
+      same('the other one waits for the first', second.at, 0)
+      // To be sent on isn't to be there.
+      const moved = `${p.site()}/move?to=/who`
+      await now.get(moved, { dest: 'Document', mode: 'Navigate', redirect: 'Manual' })
+      await sleep(150)
+      same('nor is the first one there yet', second.at, 0)
+      await now.visit(`${p.site()}/set?c=sid%3Dnew`)
+      same('the answer to the other', await second.there, { ok: true })
+      holds(`the other one waited ${second.at.toFixed(0)} ms, not for a page`, second.at < 1900)
+      same('only what came first is there', (await now.visit(`${p.site()}/who`)).text, 'sid=new')
+    }
+    // One that hangs, and one that goes.
+    const hung = answer(one, p.host())
+    same('the answer though one hangs', await hung.there, { ok: true })
+    holds(`it came after ${hung.at.toFixed(0)} ms`, hung.at > 1000 && hung.at < 4500)
+    const n = two.signed.length, left = answer(one, p.host())
+    await until('word of it', () => two.signed.length > n)
+    two.close()
+    same('the answer though one has gone', await left.there, { ok: true })
+    holds(`it came after ${left.at.toFixed(0)} ms, and not when that one went`, left.at < 1900)
+    same('the answer when there is no other', await one.forget(''), { ok: true })
+  },
+
+  // What a page has said before somebody signs out comes before that, also when it has gone since and has said a lot.
+  async overtaken(p) {
+    await p.start()
+    const w = await p.raw({ v: 1, role: 'window' })
+    for (let round = 0; round < 12; round++) {
+      const a = await p.raw()
+      await a.visit(`${p.site()}/page`)
+      await a.store('Ask', p.site(), [], { url: 'mine' })
+      // More than is done in one turn, and then also more than is read in one.
+      if (round % 2) for (let i = 0; i < 600; i++) a.cookie(`${p.site()}/`, `token=${i}; Path=/; Max-Age=9999`)
+      else for (let n = 1; n <= 5000; n++) a.say(KIND.store, 0, news('Wrote', p.site(), [[`k${n}`, 'mine']], { n }))
+      await new Promise((r) => a.conn.end(r))
+      same('the answer', await w.forget(p.host()), { ok: true })
+      await sleep(50)
+      const b = await p.raw()
+      same(`round ${round}`, (await b.visit(`${p.site()}/who`)).text, '')
+      same(`round ${round}, what it stored`, (await b.store('Ask', p.site(), [], { url: 'other' })).ops, [])
+      b.close()
+    }
+    // One that doesn't read what it has asked for can't hold it up.
+    const slow = await p.raw()
+    await slow.visit(`${p.site('b')}/page`)
+    slow.conn.pause()
+    for (let i = 0; i < 20; i++) slow.get(`${p.site('b')}/big?mb=8&${i}`)
+    for (let i = 0; i < 3000; i++) slow.cookie(`${p.site('b')}/`, `n${i}=${'x'.repeat(1000)}; Path=/`)
+    await sleep(300)
+    const t = performance.now()
+    same('the answer meanwhile', await w.forget(p.host()), { ok: true })
+    holds('it came soon', performance.now() - t < 5000)
   },
 
   // Being signed in doesn't switch the cache off, neither the one in memory nor the one on the disk. But nobody gets
@@ -914,14 +1240,7 @@ const checks = {
 
   // Thousands of files are looked into for it. Nobody else waits for that.
   async meanwhile(p) {
-    const at = path.join(p.dir, 'http'), body = Buffer.alloc(5000, 'x')
-    for (let i = 0; i < 256; i++) fs.mkdirSync(path.join(at, i.toString(16).padStart(2, '0')), { recursive: true })
-    for (let i = 0; i < 6000; i++) {
-      const name = createHash('sha256').update(`${i}`).digest('hex')
-      const url = `https://${i % 3 ? 'other' : 'gone'}.test/${i}`
-      const head = { url, reason: 'OK', stored: 1, headers: [], vary: [], until: 2, disk: true }
-      fs.writeFileSync(path.join(at, name.slice(0, 2), `${name}.response`), `${JSON.stringify(head)}\n${body}`)
-    }
+    p.fill(Array.from({ length: 6000 }, (_, i) => `https://${i % 3 ? 'other' : 'gone'}.test/${i}`))
     await p.start()
     const a = await p.raw(), w = await p.raw({ v: 1, role: 'window' })
     await a.visit(`${p.site()}/small`)
@@ -941,8 +1260,50 @@ const checks = {
       + `${middle(took).toFixed(1)} ms, ${Math.max(...took).toFixed(0)} ms at most`
   },
 
+  // Sites may want their copies gone as well, and a page can ask hundreds of them. Nobody who signs out waits for that,
+  // nor does the next `lood-net`. What came after a site has said it goes too when it says it again.
+  async clearing(p) {
+    const others = p.fill(Array.from({ length: 8000 }, (_, i) => `https://other.test/${i}`))
+    const own = p.fill(Array.from({ length: 60 }, (_, i) => `${p.site(`n${i}`)}/old`))
+    await p.start()
+    const a = await p.raw(), w = await p.raw({ v: 1, role: 'window' })
+    await a.visit(`${p.site()}/page`)
+    const from = { referrer: `${p.site()}/page`, top: `${p.site()}/page` }, image = { dest: 'Image', mode: 'NoCors' }
+    const clear = (n, i) => a.get(`${p.site(n)}/clear?what="cache"&${i}`, { ...from, ...image })
+    const timed = async (what) => { const t = performance.now(); return [await what(), performance.now() - t] }
+    const out = (n) => timed(() => w.forget(p.host(n)))
+
+    const kept = '/kept?cc=private,max-age=1000', get = () => a.get(p.site() + kept, from)
+    const count = () => asked.filter((x) => x === `GET ${p.host()}${kept}`).length
+    await clear('a', 1)
+    await get()
+    await get()
+    same('asked for once', count(), 1)
+    await clear('a', 2)
+    await get()
+    same('and again when it is to go', count(), 2)
+
+    const [, alone] = await out('x')
+    const soon = (what, took) => holds(`${what} took ${took.toFixed(0)} ms, and ${alone.toFixed(0)} ms signing out `
+      + 'when nobody else wants anything', took < 6 * alone + 500)
+    const all = (k) => Promise.all(own.map((_, i) => clear(`n${i}`, k)))
+    await all(3)
+    const [answer, took] = await out('y')
+    same('the answer', answer, { ok: true })
+    soon('signing out behind them', took)
+    await until('their copies to be gone', () => !own.some((f) => fs.existsSync(f)))
+    same('the others', others.filter((f) => !fs.existsSync(f)).length, 0)
+    await all(4)
+    const [code, end] = await timed(() => p.stop())
+    same('how it ended', code, 0)
+    soon('its end', end)
+    await p.start()
+    p.note = `signing out took ${alone.toFixed(0)} ms alone and ${took.toFixed(0)} ms behind 60 sites, and the end `
+      + `${end.toFixed(0)} ms`
+  },
+
   // Where there are too many cookies some have to go. They stay away, and so does who was last of use and who wasn't.
-  async room(p) {
+  async crowded(p) {
     await p.start()
     const a = await p.raw(), some = (from, n) => Array.from({ length: n }, (_, i) => `c=c${from + i}%3D1`).join('&')
     for (let i = 0; i < 200; i += 20) await a.visit(`${p.site()}/set?${some(i, 20)}`)
@@ -1522,6 +1883,24 @@ const checks = {
     same('over a socket', over, [true, 3001, true])
   },
 
+  // What went up is in nobody's memory any more, also while the pages that sent it stay open.
+  async uploads(p) {
+    if (os.platform() !== 'linux') return 'skipped: not Linux'
+    await p.start()
+    const body = Buffer.alloc(50_000_000, 'up and down '), pages = []
+    const right = `${body.length} ${createHash('sha256').update(body).digest('hex')}`, sizes = []
+    for (let i = 0; i < 4; i++) {
+      const a = await p.raw()
+      pages.push(a)
+      await a.visit(`${p.site()}/page`)
+      same('what goes up', (await a.get(`${p.site()}/hash`, { method: 'POST' }, () => {}, body)).text, right)
+      await sleep(200)
+      sizes.push(Math.round(memory(p.net)))
+    }
+    p.note = `${sizes.join(', ')} MB after uploads of 50 MB from one page each`
+    holds(p.note, sizes[3] - sizes[0] < 50)
+  },
+
   // One that doesn't read what it asked for costs the others nothing, and fills nobody's memory.
   async slow(p) {
     await p.start()
@@ -1907,6 +2286,11 @@ const checks = {
   },
 }
 
+// Of two with one name only the last would be in there, and nobody would miss the other.
+const written = [...fs.readFileSync(fileURLToPath(import.meta.url), 'utf8').matchAll(/^ {2}async (\w+)\(p\) \{$/gm)]
+for (const [i, [, n]] of written.entries()) {
+  if (written.findIndex((m) => m[1] === n) !== i) stop(`two checks are called ${n}`)
+}
 for (const n of names) if (!checks[n]) stop(`no check is called ${n}. There are: ${Object.keys(checks).join(' ')}`)
 
 async function play(name) {

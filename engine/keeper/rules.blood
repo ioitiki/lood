@@ -34,14 +34,3 @@ fn forget_requests(mut io: net.Io, site: str) needs { std.sys.Net, std.sys.Poll 
         }
     }
 }
-
-/// The thread that looks into the files of the cache in `dir`: there may be many thousands, and a slow disk would hold
-/// up every page. It takes one site after the other, and says which have gone.
-fn forget_files(dir: str, sites: std.sync.Channel<str>, gone: std.sync.Channel<str>, waker: Option<std.sys.Waker>)
-    needs { std.sys.Fs } {
-    while move (try sites.recv()) is .Ok(site) {
-        net.forget_files(dir, site)
-        let _ = gone.try_send(move site)
-        if waker is .Some(w) { w.wake() }
-    }
-}

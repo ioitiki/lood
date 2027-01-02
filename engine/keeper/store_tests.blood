@@ -183,6 +183,12 @@ test "what is kept in the pages of another site is apart, and goes with either" 
         assert whole(s.path(B)) != "" && whole(s.path(other)) != ""
         fill(mut s, [A, B, within.clone(), other.clone()], t)
         assert s.forget("b.test") && whole(s.path(A)) != "" && s.files.len() == 1
+        // One origin alone, which says so itself: what it has at home and elsewhere, and not what others have in it.
+        fill(mut s, [A, B, within.clone(), other.clone()], t)
+        s.letters = []
+        s.forget_origin(B)
+        assert whole(s.path(B)) == "" && whole(s.path(other)) == "" && whole(s.path(A)) != ""
+        assert whole(s.path(within)) != "" && s.letters.any({ l => l.word == .Forgot })
         s.close()
     }) }
 }
@@ -204,6 +210,25 @@ test "forgetting finds files that nobody has asked for, and those that don't say
         assert t.unseen.len() == 3 && t.next() == 0
         assert t.forget("a.test") && whole(t.path(A)) == "" && whole(t.path(B)) != "" && whole(c) == ""
         assert whole("$dir/storage/other") == "x"
+        t.close()
+    }) }
+}
+
+test "what an origin says itself is to go takes nothing that may be somebody else's" {
+    provide { std.sys.Host, std.os.Libc } { with_profile({ dir =>
+        let s = Store.open(dir)
+        fill(mut s, [A, B], two_homes())
+        let (own, other) = (s.path(A), s.path(B))
+        s.close()
+        // Neither says any more whose it is, but one has the name that the files of this origin have.
+        for path in [own.clone(), other.clone()] {
+            let text = whole(path)
+            let _ = try std.os.save_atomic(path, std.bytes.of_str("{\"ori${text[text.find("\n") ?? 0..]}"))
+        }
+        let t = Store.open(dir)
+        t.forget_origin(A)
+        assert whole(own) == "" && whole(other) != ""
+        assert says(mut t, 2, asks(B, "two")) == "Whole 2/0 b [x:->$B]\n"
         t.close()
     }) }
 }

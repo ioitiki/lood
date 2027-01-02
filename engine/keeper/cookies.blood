@@ -38,13 +38,14 @@ fn lines_of(text: [u8]) -> Vec<(u64, u64)> {
 }
 
 /// Put back what a file says, line by line in the order it happened. A line that can't be read is skipped: a crash can
-/// cut the last one short, and a disk can lose some in the middle.
+/// cut the last one short, and a disk can lose some in the middle. What had to go for want of room has a line of its
+/// own, so none goes here: the file doesn't say when each was last of use, and the wrong ones would.
 fn recall_cookies(mut jar: net.Jar, text: [u8]) {
     for (from, to) in lines_of(text) {
         if (try std.json.decode_bytes<CookieLine>(text[from..to])).ok() is .Some(l) {
             let c = l.cookie.clone()
             if l.gone { c.expires = .Some(0) }
-            jar.put(move c, l.at)
+            jar.put(move c, l.at, false, true)
         }
     }
 }

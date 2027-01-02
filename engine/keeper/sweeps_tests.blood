@@ -1,0 +1,56 @@
+namespace keeper
+
+/// What is looked for now that these have asked too.
+fn sought(mut s: Sweeps, sites: Vec<str>) -> str {
+    let looks = std.sync.Channel.unbounded<Look>()
+    for site in sites { s.then.push(Sweep { site: site.clone() }) }
+    s.begin(looks, false)
+    let out = ""
+    while move looks.try_recv() is .Ok(l) { out.push(std.text.join(l.sites, " ")); out.push(";") }
+    looks.release()
+    out
+}
+
+test "one look is enough for all who have asked before it begins" {
+    let s = Sweeps {}
+    assert sought(mut s, []) == "" && s.is_quiet()
+    assert sought(mut s, ["a.test", "b.test"]) == "a.test b.test;" && !s.is_quiet()
+    // Who comes now may mean something that the look has passed already.
+    assert sought(mut s, ["a.test"]) == "" && s.now.len() == 2
+    s.now = []
+    assert !s.is_quiet() && sought(mut s, [""]) == "a.test ;"
+    s.now = []
+    assert s.is_quiet()
+}
+
+/// A file as the cache has them, with an answer from there.
+fn answer_in(dir: str, folder: str, url: str) -> str needs { std.os.Libc } {
+    let _ = try std.os.mkdir("$dir/$folder", 0o700)
+    let path = "$dir/$folder/$folder${hex(std.crypto.sha256(std.bytes.of_str(url)))[2..]}.response"
+    let rest = "\"reason\":\"OK\",\"headers\":[],\"vary\":[],\"until\":1,\"stored\":1,\"disk\":true"
+    let _ = try std.os.save_atomic(path, std.bytes.of_str("{\"url\":\"$url\",$rest}\nbody"))
+    path
+}
+
+test "what a window has asked for goes ahead of what sites want, and at the end only that is done" {
+    provide { std.sys.Host, std.os.Libc } { with_folder({ dir =>
+        let files: Vec<str> = []
+        for folder in ["00", "7f", "ff"] {
+            for site in ["a.test", "b.test", "c.test"] { files.push(answer_in(dir, folder, "https://$site/$folder")) }
+        }
+        let looks = std.sync.Channel.unbounded<Look>()
+        let over = std.sync.Channel.unbounded<bool>()
+        let _ = looks.try_send(Look { sites: ["a.test"], urgent: false })
+        let _ = looks.try_send(Look { sites: ["b.test", "d.test"], urgent: true })
+        std.sync.Channel.close(looks)
+        let nobody: Option<std.sys.Waker> = .None
+        look_through(dir, looks, over, nobody)
+        if move nobody is .Some(w) { w.release() }
+        assert over.try_recv() is .Ok(true) && over.try_recv() is .Err(_)
+        for i in 0..files.len() { assert (whole(files[i]) != "") == (i % 3 != 1) }
+        looks.release()
+        over.release()
+        for f in files { std.os.unlink_bytes_quiet(std.bytes.of_str(f)) }
+        for folder in ["00", "7f", "ff"] { let _ = try std.os.rmdir("$dir/$folder") }
+    }) }
+}

@@ -208,7 +208,7 @@ itself.
 
 `node tools/net-checks.mjs` tries `lood-net` with real pages, and with made-up ones that ask for too much: that sign-ins
 last, also when it is killed, that signing out forgets them, and that no page takes from the others what is there for
-all. It needs the page program too, and takes about 15 seconds.
+all. It needs the page program too, and takes about half a minute.
 
 <details>
 <summary><b>Variables and files</b></summary>

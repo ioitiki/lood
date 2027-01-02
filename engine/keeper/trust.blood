@@ -103,7 +103,9 @@ fn Trust.is_open(t: Trust, url: str) -> bool {
 fn Trust.judge(t: Trust, mut req: net.Request) {
     // A document has no top page yet but becomes one, and then it is its own.
     if req.dest == .Document { return }
-    if t.is_top(if req.top == "" { req.referrer } else { req.top }) { return }
+    // A page asks for itself when it names no other on top. But what comes into a frame is always in some page, and the
+    // one that asks may be that frame, which has been on top here before.
+    if t.is_top(if req.top == "" && req.dest != .Frame { req.referrer } else { req.top }) { return }
     req.top = base.own(NOWHERE)
     req.above.push(base.own(NOWHERE))
 }

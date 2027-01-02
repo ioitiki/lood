@@ -171,10 +171,15 @@ pub struct Hello {
     pub frames: Vec<str> = []
 }
 
-/// What a window asks. `site` is a registrable domain, and empty for all there is.
+/// What a window asks. `site` is a registrable domain, and empty for all there is. With `again` it does what another
+/// window has begun, and nobody else is told.
 @derive(std.Json)
-pub struct Order { pub op: str = "", pub site: str = "" }
+pub struct Order { pub op: str = "", pub site: str = "", pub again: bool = false }
 
-/// It is done, and on disk.
+/// It is done, and on disk, and no window has pages left from before, unless one hangs.
 @derive(std.Json)
 pub struct Obeyed { pub ok: bool = false }
+
+/// What was forgotten, as in `Order`.
+@derive(std.Json)
+pub struct Signed { pub site: str = "" }

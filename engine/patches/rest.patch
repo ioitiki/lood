@@ -64,7 +64,7 @@
  }
  
  /// The clients between the frame `doc` is in and the top one.
-@@ -123,8 +124,27 @@
+@@ -123,8 +124,32 @@
      out
  }
  
@@ -79,11 +79,16 @@
 +    if frame_view(h, from).parent == NO_SLOT { doc } else { from }
 +}
 +
++/// Say what is around the document `doc` that a request is for: the page on show, and the frames between. Cookies are
++/// judged by that, also when a frame moves on by itself and only its own site asks.
++pub fn Host.place_request(h: Host, doc: u32, mut req: net.Request) {
++    req.top = request_client(h, frame_top(h, doc))
++    req.above = frames_between(h, doc)
++}
++
 +priv fn place_worker(h: Host, mut req: net.Request) {
 +    let from = worker_frame(h, h.at)
-+    if from == h.at { return }
-+    req.top = request_client(h, frame_top(h, from))
-+    req.above = frames_between(h, from)
++    if from != h.at { h.place_request(from, mut req) }
 +}
 +
  /// Start a request whose events the loader handles.
@@ -92,14 +97,35 @@
      // Document URLs may already have been replaced by navigate(); only the
      // captured inherited state describes the initiating client.
      if (what is .Document && h.view.secure_context) || (!(what is .Document) && mixed_client(h).starts_with("https:")) { req.chain.secure_context = true }
-@@ -138,6 +158,7 @@
+@@ -133,21 +158,21 @@
+     }
+     // netio derives CORS and same-origin credentials from the client
+     // URL, not from the document base used to resolve the target. An
+-    // inline document's principal is its creator unless sandboxed.
+-    if (h.view.parent != NO_SLOT || h.view.creator != NO_SLOT) && !(what is .Document) && req.referrer == h.doc.url {
++    // inline document's principal is its creator unless sandboxed. In a
++    // document from an object URL scripts ask as the page that made it.
++    if (h.view.parent != NO_SLOT || h.view.creator != NO_SLOT) && !(what is .Document) &&
++        (req.referrer == h.doc.url || req.referrer == requesting_page(h.doc)) {
          req.referrer = request_client(h, h.at)
-         if req.top.is_empty() { req.top = request_client(h, frame_top(h, h.at)); req.above = frames_between(h, h.at) }
+-        if req.top.is_empty() { req.top = request_client(h, frame_top(h, h.at)); req.above = frames_between(h, h.at) }
++        if req.top.is_empty() { h.place_request(h.at, mut req) }
      }
 +    if !(what is .Document) { place_worker(h, mut req) }
      if what is .Document && object_owner(h).is_some() {
          let child = h.at
          h.enter(h.view.parent)
+         req.object_policy = object_redirect_policy(h)
+         h.enter(child)
+     }
+-    if h.view.parent != NO_SLOT && req.dest is .Frame && req.top.is_empty() {
+-        req.top = request_client(h, frame_top(h, h.at))
+-        req.above = frames_between(h, h.at)
+-    }
++    if h.view.parent != NO_SLOT && req.dest is .Frame && req.top.is_empty() { h.place_request(h.at, mut req) }
+     if req.csp_redirect.is_none() {
+         if what is .Document {
+             if req.dest == .Frame && h.view.parent != NO_SLOT && object_owner(h).is_none() {
 --- a/engine/web/lood_audio_tests.blood
 +++ b/engine/web/lood_audio_tests.blood
 @@ -0,0 +1,37 @@

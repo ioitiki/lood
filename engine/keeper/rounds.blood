@@ -1,0 +1,89 @@
+/// Signing out where several windows are open. Each has pages that can still bring back who was signed in, and nobody
+/// else can end them. So no window hears that it is done, and starts pages anew, before all have ended theirs and what
+/// those brought back is gone as well. Sooner the first new page would come back signed in, or lose what it has just
+/// got.
+namespace keeper
+
+/// A window gives its pages half a second to end. One that takes longer than this hangs, and isn't waited for.
+const FOLLOW_NS: u64 = 2_000_000_000
+/// So long the other windows wait until the one in which somebody signed out has a page again. That one comes first: a
+/// site gives whoever comes without a cookie a session of its own, and of several at once only the last one's counts.
+const FIRST_NS: u64 = 2_000_000_000
+
+/// One of them, with the windows by their serials.
+struct Round {
+    site: str
+    /// The window that began it.
+    by: u64
+    /// Those that were told of it and haven't asked for the same yet.
+    awaits: Vec<u64>
+    /// What they are to hear at the end: who, under which number, and whether it went well.
+    owed: Vec<(u64, u64, bool)> = []
+    /// The first window has heard it, and since then a page has come.
+    led: bool = false
+    came: bool = false
+    due: u64
+}
+
+struct Rounds { open: Vec<Round> = [] }
+
+priv fn Rounds.find(r: Rounds, site: str) -> Option<u64> { r.open.find_index({ x => x.site == site }) }
+
+/// Window `by` has asked that `site` be forgotten, beside these `others`. True when they are to be told.
+fn Rounds.begin(mut r: Rounds, site: str, by: u64, others: Vec<u64>, now: u64) -> bool {
+    let next = Round { site: base.own(site), by, awaits: others.clone(), due: now + FOLLOW_NS }
+    let .Some(i) = r.find(site) else {
+        if !others.is_empty() { r.open.push(next) }
+        return !others.is_empty()
+    }
+    // All have just been told, this one too, and it will still say that it follows.
+    if !r.open[i].led { return false }
+    next.owed = r.open[i].owed.clone()
+    r.open[i] = next
+    true
+}
+
+/// Window `who` has ended its pages too.
+fn Rounds.follow(mut r: Rounds, site: str, who: u64) {
+    if r.find(site) is .Some(i) { r.open[i].awaits.retain { x => x != who } }
+}
+
+/// It is done for window `who`. False when that one may hear it at once.
+fn Rounds.hold(mut r: Rounds, site: str, who: u64, id: u64, ok: bool) -> bool {
+    let i = r.find(site) ?? return false
+    if r.open[i].led && r.open[i].by == who { return false }
+    r.open[i].owed.push((who, id, ok))
+    true
+}
+
+/// A page has the document it asked for, or won't get it.
+fn Rounds.arrived(mut r: Rounds) { for i in 0..r.open.len() { r.open[i].came = r.open[i].led } }
+
+/// Who is to hear now that it is done. `here`: the windows that are there. `swept`: nothing is left to be looked into.
+/// `asked`: a page still waits for its document.
+fn Rounds.step(mut r: Rounds, here: Vec<u64>, swept: bool, asked: bool, now: u64) -> Vec<(u64, u64, bool)> {
+    let out: Vec<(u64, u64, bool)> = []
+    for i in 0..r.open.len() {
+        r.open[i].awaits.retain { x => here.contains(x) }
+        r.open[i].owed.retain { x => here.contains(x.0) }
+        if !r.open[i].led && (swept && r.open[i].awaits.is_empty() || now >= r.open[i].due) {
+            let by = r.open[i].by
+            for x in r.open[i].owed { if x.0 == by { out.push(x) } }
+            r.open[i].owed.retain { x => x.0 != by }
+            r.open[i].led = true
+            r.open[i].due = now + FIRST_NS
+        }
+        if r.open[i].led && (r.open[i].came && !asked || now >= r.open[i].due) {
+            for x in std.mem.take(mut r.open[i].owed) { out.push(x) }
+        }
+    }
+    r.open.retain { x => !x.led || !x.owed.is_empty() }
+    out
+}
+
+/// When to look again though nothing comes.
+fn Rounds.next(r: Rounds) -> u64 {
+    let at = std.u64.MAX
+    for x in r.open { at = std.num.min(at, x.due) }
+    at
+}
