@@ -63,7 +63,7 @@ fn profile_dir(session: str) -> str needs { std.sys.FsSys } {
 
 /// Where it listens: for all windows with this `profile` at the same place, without one at a place for this window alone.
 /// `run`: the user's runtime folder, and `dir` the folder for sockets, which is in there if it can be. A socket's path
-/// can't be longer than about a hundred bytes.
+/// can't be longer than about a hundred bytes, and where it listens first is a little longer.
 fn net_path(profile: str, run: str, dir: str, pid: u32) -> str {
     if dir == "" { return "" }
     if profile != "" {
@@ -71,7 +71,7 @@ fn net_path(profile: str, run: str, dir: str, pid: u32) -> str {
             let name = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(profile)))
             std.path.join(dir, "net-${name[..16]}.sock")
         } else { std.path.join(profile, "net.sock") }
-        if shared.len() <= 100 { return shared }
+        if shared.len() <= 98 { return shared }
     }
     std.path.join(dir, "net-$pid.sock")
 }

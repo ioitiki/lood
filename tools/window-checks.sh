@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Opens lood with its real page program and its real lood-net on a display nobody sees, and uses it with the keyboard as
-# someone would: signs in, opens a second tab, closes it all and comes back, loses lood-net, signs out. Takes about 45
+# someone would: signs in, opens a second tab, closes it all and comes back, loses lood-net, signs out. Takes about 50
 # seconds.
 #   tools/window-checks.sh [--lood PATH] [--page PATH] [--net PATH] [--keep]
 #
@@ -50,7 +50,7 @@ printf '#!/bin/sh\necho "page $$ $*" >> "%s"\nexec "%s" "$@"\n' "$started" "$pag
 printf '#!/bin/sh\necho "net $$ $*" >> "%s"\nexec "%s" "$@" --linger 1500\n' "$started" "$net" > "$dir/net"
 chmod +x "$dir/page" "$dir/net"; export LOOD_PAGE=$dir/page LOOD_NET=$dir/net
 
-window= sway= keyboard= site= done=
+window= second= sway= keyboard= site= done=
 # The numbers of all `page` or `net` that are still there. A number that someone else has by now isn't ours.
 there() {
   local p
@@ -65,9 +65,9 @@ none() { [ -z "$(there page)$(there net)" ]; }
 leave() {
   local code=$? p; trap - EXIT; trap '' INT TERM
   [ -n "$done" ] || code=$((code ? code : 1))
-  for p in $window $(there page) $(there net); do kill "$p" 2> /dev/null; done
+  for p in $window $second $(there page) $(there net); do kill "$p" 2> /dev/null; done
   till 3 none || for p in $(there page) $(there net); do kill -9 "$p" 2> /dev/null; done
-  alive "$window" && { sleep .3; kill -9 "$window" 2> /dev/null; }
+  for p in $window $second; do alive "$p" && { sleep .3; kill -9 "$p" 2> /dev/null; }; done
   for p in $keyboard $site $sway; do kill "$p" 2> /dev/null; done
   wait 2> /dev/null
   if [ $code = 0 ] && [ -z "$keep" ]; then rm -rf -- "$dir"; else echo "Pictures and what was said: $dir"; fi
@@ -155,11 +155,19 @@ visitors() { [ "$(tail -n +$((mark + 1)) "$requests" | grep -Fxc "$1 has a visit
 step 'the site has seen one visitor and not two' visitors post 1
 sign_in post; step 'one can sign in again' asked 'post GET /notes 200 as Ada'
 
-# And out of all.
+# And out of all, in both windows. Then one signs in again where one signed out.
 now; bar "$news/tomorrow" 0; step 'the other site is still signed in' asked 'news GET /tomorrow 200 as Ada'
+"$lood" "$news/evening" > "$dir/window-second.log" 2>&1 & second=$!
+step 'a second window is signed in too' asked 'news GET /evening 200 as Ada'
+swaymsg -q "[pid=$window] focus"; sleep .5
 now; bar 'sign out everywhere' 1; sleep 1; shot 'the question'; wtype -k Tab; sleep .3; wtype -k Return
 step 'the other site is signed out with all' as_nobody 'news GET /tomorrow 302'
+step 'also in the second window' as_nobody 'news GET /evening 302'
 step 'and nothing is left on the disk' sign_ins 0
+step 'the other site has seen one visitor and not two' visitors news 1
+sign_in news; step 'one can sign in again there too' asked 'news GET /tomorrow 200 as Ada'
+kill "$second"; step 'the second window closes' gone "$second"; second=
+swaymsg -q "[pid=$window] focus"; sleep .5
 
 # A tab that writes at the last moment. Nobody asks a page that was never used whether it may go, so something is typed.
 bar "$post/last" 0; step 'the page that writes at the end is there' asked 'post says ready'

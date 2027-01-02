@@ -152,15 +152,16 @@ one doesn't listen any more, because it is leaving, it waits for the lock, for 3
 no connection for 10 s (30 s after its start if there never was one; `--linger` sets the 10 s, for tests) and on SIGTERM,
 after everything is on disk.
 
-The window starts it and never ends it: the next window, or a second one, finds it at the same place. `LOOD_NET` names
-another program than the one beside `lood`. When that file isn't there, pages get no `--net` and each has a network of
-its own. The window names the file on stderr, and unless `LOOD_SESSION` is empty it also shows, once, that sign-ins
-can't be kept.
+The window starts it and never ends it: the next window, or a second one, finds it at the same place, if both have the
+same `XDG_RUNTIME_DIR`. One that has another can't keep sign-ins as long as the first `lood-net` runs, and says so.
+`LOOD_NET` names another program than the one beside `lood`. When that file isn't there, pages get no `--net` and each
+has a network of its own. The window names the file on stderr, and unless `LOOD_SESSION` is empty it also shows, once,
+that sign-ins can't be kept.
 
 | | |
 |---|---|
 | DIR | `profiles/main` beside the session; none with an empty `LOOD_SESSION` |
-| PATH | `$XDG_RUNTIME_DIR/lood/net-HASH.sock`, HASH being the first 16 digits of the SHA-256 of DIR; without a runtime folder, as on a Mac, `DIR/net.sock`. Where that would be longer than 100 bytes, and without DIR, `net-PID.sock` with the number of the window's process in the folder for the pages' sockets |
+| PATH | `$XDG_RUNTIME_DIR/lood/net-HASH.sock`, HASH being the first 16 digits of the SHA-256 of DIR; without a runtime folder, as on a Mac, `DIR/net.sock`. Where that would be longer than 98 bytes, and without DIR, `net-PID.sock` with the number of the window's process in the folder for the pages' sockets |
 | cache | `$XDG_CACHE_HOME/lood/http` |
 
 The window tries to connect, and where nobody answers it starts one. It tries again after 100 ms, 200 ms and so on up to

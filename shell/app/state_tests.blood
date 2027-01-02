@@ -3092,6 +3092,10 @@ test "every window finds the same socket for a profile" {
     // Without a runtime folder it is in the profile, unless that is too long for a socket.
     assert net_path(p, "", "/tmp/lood-7-1", 7) == "$p/net.sock"
     assert net_path("/home/${"a".repeat(90)}", "", "/tmp/lood-7-1", 7) == "/tmp/lood-7-1/net-7.sock"
+    // A Mac takes 98 bytes and no more.
+    let long = "/${"a".repeat(88)}"
+    assert net_path(long, "", "/tmp/lood-7-1", 7) == "$long/net.sock" && "$long/net.sock".len() == 98
+    assert net_path("${long}a", "", "/tmp/lood-7-1", 7) == "/tmp/lood-7-1/net-7.sock"
     assert net_path("/home/a", "/run/${"u".repeat(90)}", "/run/${"u".repeat(90)}/lood", 7).ends_with("/net-7.sock")
     // Nobody else is to find one that keeps nothing.
     assert net_path("", run, "/run/user/1000/lood", 7) == "/run/user/1000/lood/net-7.sock"
