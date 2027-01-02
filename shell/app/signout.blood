@@ -12,17 +12,21 @@ fn St.site_here(s: St) -> str {
 
 /// Of `site`, or of all when it is empty. A page that went on could put back what signs it in, and it has more that
 /// nobody else can forget: what the site stored, the pages kept for the way back, and when `lood-net` wasn't there, cookies.
-fn St.sign_out(mut s: St, site: str) {
+/// That goes for the pages of every window. `again`: another one has signed out and this one follows, so that `lood-net`
+/// forgets what the pages here have put back since, and tells nobody of it.
+fn St.sign_out(mut s: St, site: str, again: bool = false) {
     s.outs.push(site.clone())
     s.end_pages(site)
-    s.orders.push(.Forget { site: site.clone() })
+    s.orders.push(.Forget { site: site.clone(), again })
 }
 
 priv fn St.end_pages(mut s: St, site: str) {
     for i in 0..s.tabs.len() {
         let t: view Tab = s.tabs[i]
-        if !t.live || t.held || t.url == "" { continue }
-        if site == "" || t.site == site { s.renew(i) }
+        if t.held || t.url == "" { continue }
+        // One that ended by itself has left its pictures, and nothing else.
+        if !t.live { if site == "" || t.site == site { s.forget_pictures(i) } }
+        else if site == "" || t.site == site { s.renew(i) }
         // What someone does elsewhere by now isn't to be lost for it. There is time for that when the tab comes back.
         else if t.has_been(site) && !t.stale.contains(site) { s.tabs[i].stale.push(site.clone()) }
     }
@@ -31,7 +35,11 @@ priv fn St.end_pages(mut s: St, site: str) {
 /// The page of a tab ends, whatever it has to say to that, and another is to start at the same address.
 fn St.renew(mut s: St, i: u64) {
     s.orders.push(.Close { tab: s.tabs[i].id })
+    // Nobody is to see any more who was signed in, neither among all tabs nor on coming back. Only the page on show keeps
+    // its picture until the next one is there, or it would flash.
+    if s.on_show(s.tabs[i].id) && s.tabs[i].error == "" { s.forget_small(i); s.tabs[i].past = true } else { s.forget_pictures(i) }
     s.rest(i)
+    s.tabs[i].leads = 0
     s.tabs[i].held = true
     s.tabs[i].loading = true
     s.tabs[i].progress = 0.0
@@ -49,15 +57,49 @@ fn St.rest(mut s: St, i: u64) {
     s.hush(id)
 }
 
-/// Sooner they would only come back signed in.
+/// So long the others of a site wait for the first one. Nobody knows when a slow one comes.
+const AHEAD_NS: u64 = 3_000_000_000
+
+/// Sooner they would only come back signed in. Of each site one comes first, the one that someone looks at, and the
+/// others once it is there: a site gives whoever comes without a cookie a session of its own, and of several at once
+/// only the last one's counts. Whoever then signed in on another page would be refused.
 fn St.start_held(mut s: St) {
+    for rank in 0..3u64 {
+        for i in 0..s.tabs.len() {
+            let id = s.tabs[i].id
+            if !s.tabs[i].held || rank != (if id == s.focused() { 0 } else if s.on_show(id) { 1 } else { 2 }) { continue }
+            let site = s.tabs[i].site.clone()
+            if s.outs.find_index({ o => o == "" || o == site }) is .Some(_) || s.leading(site) { continue }
+            let first = site != "" && s.tabs.find_index({ t => t.site == site && t.leads != 0 }) is .None
+            s.tabs[i].held = false
+            s.tabs[i].live = false
+            s.wake(id)
+            if first { s.tabs[i].leads = s.now + AHEAD_NS }
+        }
+    }
+}
+
+/// Whether the first page of `site` is still on its way.
+priv fn St.leading(s: St, site: str) -> bool { s.tabs.find_index({ t => t.site == site && t.loading && s.now < t.leads }) is .Some(_) }
+
+/// The first picture of the page that is there now.
+fn St.arrived(mut s: St, i: u64) {
+    s.tabs[i].past = false
+    s.tabs[i].leads = std.num.min<u64>(s.tabs[i].leads, s.now)
+}
+
+/// A page that has come to rest shows itself by then, if there is anything to show.
+const PAST_NS: u64 = 400_000_000
+
+/// A picture of someone who has signed out is only there so that nothing flashes until the next one comes. It goes when
+/// nobody sees it, and when none will come: the page failed, or someone stopped it. Else it would stand for the page.
+fn St.drop_past(mut s: St) {
     for i in 0..s.tabs.len() {
-        if !s.tabs[i].held { continue }
-        let site = s.tabs[i].site.clone()
-        if s.outs.find_index({ o => o == "" || o == site }) is .Some(_) { continue }
-        s.tabs[i].held = false
-        s.tabs[i].live = false
-        s.wake(s.tabs[i].id)
+        if !s.tabs[i].past { continue }
+        let seen = s.on_show(s.tabs[i].id)
+        if seen && s.tabs[i].loading { s.tabs[i].past_by = 0; continue }
+        if s.tabs[i].past_by == 0 { s.tabs[i].past_by = s.now + PAST_NS }
+        if !seen || s.tabs[i].failed() || s.now >= s.tabs[i].past_by { s.forget_pictures(i) }
     }
 }
 
@@ -120,12 +162,16 @@ fn St.hear_unkept(mut s: St) {
 fn St.signed_out(mut s: St, site: str, how: Forgotten) {
     if s.outs.find_index({ o => o == site }) is .Some(k) { let _ = try s.outs.remove(k) }
     if how == .Failed { s.word = "Signing out didn't work. Try again."; return }
+    if how == .Missing { s.word = "Signing out didn't work: lood-net is missing"; return }
     // One that someone opened meanwhile has come signed in. So have all when this took longer than anyone waited for.
     s.end_pages(site)
     s.word = if how == .Nothing { "Nothing is kept right now" } else if site == "" { "Signed out everywhere" } else { "Signed out of $site" }
 }
 
 fn sure_key() -> ui.Id { ui.key("root").child("sure").child("place").child("sheet") }
+
+/// Pages end without being asked about it, so this is where it has to be said.
+const SURE_WORDS: str = "Open pages reload, and what isn't sent or saved in them is lost. What sites have stored goes too."
 
 fn sure(s: St, mut v: ui.View<Msg>, pal: Pal) {
     let open = s.sure.open
@@ -150,7 +196,7 @@ fn sure(s: St, mut v: ui.View<Msg>, pal: Pal) {
                         line(mut v, "t", "Sign out everywhere?", 15.0, FACE_SEMI, pal.ink)
                     }
                     v.spacer("above", .Fill, fixed(12.0))
-                    v.text_box("text", "You'll be signed out of every site, and what sites have stored is removed. Open pages reload.", .Fill, .Hug, v.style(ui.Style { font: font(14.0, FACE), color: .Some(pal.soft) }))
+                    v.text_box("text", SURE_WORDS, .Fill, .Hug, v.style(ui.Style { font: font(14.0, FACE), color: .Some(pal.soft) }))
                 }
                 v.row("ways", ui.Box { h: fixed(36.0), align: .Center, gap: 8.0 }) { mut v =>
                     v.spacer("room", .Fill, fixed(1.0))

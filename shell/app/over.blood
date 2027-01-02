@@ -284,12 +284,14 @@ priv const HINT_W: f32 = 264.0
 
 /// A look at a tab from its row in the sidebar. From row to row the card goes along, and only what is in it changes.
 fn hint(s: St, mut v: ui.View<Msg>, pal: Pal) {
-    let up = (s.hint_due() && s.has_look(s.hint) || s.hint == 0 && s.now < s.hint_stays) && s.drag is .None && s.menu is .None && !s.bar.open
+    let up = (s.hint_due() && s.has_look(s.hint) || s.hint == 0 && s.now < s.hint_stays) && s.drag is .None && s.menu is .None && !s.bar.open && !s.sure.open
     let k = v.spring("hint", if up { 100.0 } else { 0.0 }, POP) / 100.0
     let y = v.spring("hint-y", s.hint_y, PILL)
-    if k < 0.01 || !s.has_thumb(s.hint_was) { return }
+    if k < 0.01 { return }
     let .Some(i) = s.find(s.hint_was) else { return }
     let t = s.tabs[i]
+    // It may have lost its picture to a sign-out, and then the card fades without.
+    if t.thumb_w <= 0.0 { return }
     let h = v.spring("hint-h", look_h(t), PILL)
     let top = std.f32.clamp(y - 10.0, PAD, std.f32.max(s.win.h - h - 74.0, PAD))
     let (side, _) = s.side_at()
@@ -319,7 +321,7 @@ priv fn look(mut v: ui.View<Msg>, pal: Pal, t: Tab, h: f32, pic: f32, words: f32
     v.col_ix(t.id, ui.Box { gap: 2.0 }) { mut v =>
         let clip = v.style(ui.Style { radius: 8.0, clip_children: true, opacity: pic })
         v.stack("pic", ui.Box { w: fixed(HINT_W), h: fixed(h), style: clip }) { mut v =>
-            v.image("i", ui.Size { w: HINT_W, h: HINT_W * t.thumb_h / t.thumb_w }, t.thumb)
+            if !t.thumb.is_none() { v.image("i", ui.Size { w: HINT_W, h: HINT_W * t.thumb_h / t.thumb_w }, t.thumb) }
         }
         if words <= 0.004 { return }
         v.col("words", ui.Box { gap: 2.0, pad: ui.Insets { left: 6.0, top: 7.0, right: 6.0, bottom: 4.0 }, style: v.style(ui.Style { opacity: ui.clamp01(words) }) }) { mut v =>

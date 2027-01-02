@@ -182,7 +182,7 @@ and the pages go on. The window also needs another version of Blood than the oth
 | [`engine/link/`](engine/link) | what the pages and `lood-net` say to each other |
 | [`engine/patches/`](engine/patches), [`shell/patches/`](shell/patches) | what lood changes in the engine and in `ui` |
 | [`docs/protocol.md`](docs/protocol.md) | what the window says to the other two, and they to it |
-| [`tools/`](tools) | building, installing, and trying a page without a window |
+| [`tools/`](tools) | building, installing, and trying a page without a window or all of it on a display of its own |
 
 ### Working on it
 
@@ -210,6 +210,15 @@ itself.
 last, also when it is killed, that signing out forgets them, and that no page takes from the others what is there for
 all. It needs the page program too, and takes about half a minute.
 
+`tools/window-checks.sh` uses the whole of lood with the keyboard, on a display that nobody sees: it signs in, opens a
+second tab, closes the window and comes back, loses `lood-net`, signs out of one site, in again, and out of all, and
+sees each time who the sites take it for. Your own lood and its tabs aren't touched. It takes about 45 seconds, and
+needs `sway`, `wtype` and `grim`:
+
+```sh
+nix shell nixpkgs#sway nixpkgs#wtype nixpkgs#grim --command tools/window-checks.sh
+```
+
 <details>
 <summary><b>Variables and files</b></summary>
 <br>
@@ -219,7 +228,7 @@ all. It needs the page program too, and takes about half a minute.
 | `LOOD_PAGE` | the page program, if it isn't beside `lood` |
 | `LOOD_NET` | the same for `lood-net` |
 | `LOOD_ASSETS` | the font folder |
-| `LOOD_SESSION` | the file tabs and history are kept in, with the sign-ins beside it; empty keeps none of them, but pages still go into the cache |
+| `LOOD_SESSION` | the file tabs and history are kept in. Sign-ins are in the folder `profiles/` beside it, so to have others, name a file in another folder. Empty keeps none of them, but pages still go into the cache |
 | `LOOD_FONTS` | extra font folders for pages, separated by `:` |
 
 Tabs, pins, spaces and the last 500 pages you opened are in `~/.local/state/lood/session.json`, on a Mac in
@@ -231,7 +240,7 @@ which sites want `https`. Other users can't open it, but every program you run c
 `~/.cache/lood/http/`; you can delete that folder at any time.
 
 A second window opened beside the first starts like the very first one did, and doesn't keep its tabs. You are signed in
-there too.
+there too, and when you sign out in one, the other one follows.
 
 </details>
 

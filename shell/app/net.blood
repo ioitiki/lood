@@ -21,12 +21,14 @@ priv const NET_MOST: u64 = 65_536
 priv const NET_HELLO: u8 = 0
 priv const NET_FORGET: u8 = 64
 priv const NET_FORGOT: u8 = 65
+priv const NET_SIGNED: u8 = 66
 
-/// How to start it and where it listens. Without a `program` nothing is kept, and pages don't hear of any.
-pub struct NetPlan { program: str = "", path: str = "", profile: str = "", cache: str = "" }
+/// How to start it and where it listens. Without a `program` nothing is kept, and pages don't hear of any. `missing`: the
+/// file that isn't there then. What was kept before still is.
+pub struct NetPlan { program: str = "", path: str = "", profile: str = "", cache: str = "", missing: str = "" }
 
-/// `told`: it took too long, and whoever had it has heard that it didn't work.
-priv struct Wish { n: u64, site: str, due: u64, sent: bool = false, told: bool = false }
+/// `again`: another window had it first. `told`: it took too long, and whoever had it has heard that it didn't work.
+priv struct Wish { n: u64, site: str, again: bool, due: u64, sent: bool = false, told: bool = false }
 
 pub struct Net {
     plan: NetPlan
@@ -78,12 +80,20 @@ fn net_path(profile: str, run: str, dir: str, pid: u32) -> str {
 fn net_plan(profile: str, dir: str) -> NetPlan needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     let program = std.sys.Env.var_non_empty("LOOD_NET") ?? beside("lood-net")
     let path = net_path(profile, std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? "", dir, std.os.current_pid())
-    if path == "" || !(std.sys.Fs.exists(program) catch { _ => false }) { return NetPlan {} }
+    if path == "" { return NetPlan { profile: profile.clone() } }
+    if !(std.sys.Fs.exists(program) catch { _ => false }) { return NetPlan { missing: program, profile: profile.clone() } }
     // It makes its own folder and not those above.
     if profile != "" { let _ = try std.sys.Fs.make_dir_all(std.path.parent(profile) catch { _ => "." }) }
     let home = std.sys.Env.var_non_empty("HOME") ?? "/tmp"
     let cache = std.path.join(std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? std.path.join(home, ".cache"), "lood/http")
     NetPlan { program, path, profile: profile.clone(), cache }
+}
+
+/// Whether `profile` has anything that signs someone in, or that sites have stored.
+fn still_kept(profile: str) -> bool needs { std.sys.Fs } {
+    if profile == "" { return false }
+    let cookies = match try std.sys.Fs.stat(std.path.join(profile, "cookies")) { .Ok(f) => f.len > 0, .Err(_) => false }
+    cookies || !(std.sys.Fs.list(std.path.join(profile, "storage")) catch { _ => [] }).is_empty()
 }
 
 /// Whether a page is to go there. One that waits for nothing would only come late.
@@ -117,9 +127,9 @@ priv fn Net.despairs(mut n: Net, over: bool) -> bool {
 }
 
 /// `site` is to be forgotten. False when nobody keeps anything.
-fn Net.wish(mut n: Net, site: str, now: u64) -> bool {
+fn Net.wish(mut n: Net, site: str, again: bool, now: u64) -> bool {
     if n.plan.program == "" { return false }
-    n.wishes.push(Wish { n: n.next, site: site.clone(), due: now + NET_PATIENCE })
+    n.wishes.push(Wish { n: n.next, site: site.clone(), again, due: now + NET_PATIENCE })
     n.next += 1
     // Someone looks on: no time for a long pause between two tries.
     if !n.up { n.due = now; n.wait = NET_FIRST }
@@ -136,7 +146,7 @@ fn Net.utter(mut n: Net) {
     for i in 0..n.wishes.len() {
         if n.wishes[i].sent { continue }
         n.wishes[i].sent = true
-        let text = std.json.encode(NetWish { op: "forget", site: n.wishes[i].site.clone() })
+        let text = std.json.encode(NetWish { op: "forget", site: n.wishes[i].site.clone(), again: n.wishes[i].again })
         n.outbox.push_bytes(net_frame(NET_FORGET, n.wishes[i].n, text))
     }
 }
@@ -193,9 +203,17 @@ fn net_frame(kind: u8, n: u64, text: str) -> Vec<u8> {
 }
 
 @derive(std.Json)
-priv struct NetWish { op: str, site: str }
+priv struct NetWish { op: str, site: str, again: bool }
 @derive(std.Json)
 priv struct NetWord { ok: bool = false }
+/// Without a default: an empty one is all of them.
+@derive(std.Json)
+priv struct NetSigned { site: str }
+
+/// What another window has signed out of.
+fn signed_out_of(text: str) -> Option<str> {
+    match try std.json.decode<NetSigned>(text) { .Ok(x) => .Some(x.site.clone()), .Err(_) => .None }
+}
 
 /// What is due: another try to reach it, a wish, and an answer for those who have waited long enough.
 priv fn net_turn(mut h: Hub, mut line: Vec<std.os.Fd>, mut poller: std.sys.Poller) needs { std.os.Libc, std.sys.Poll, std.sys.Process, std.sys.ProcSys } {
@@ -287,6 +305,9 @@ priv fn net_read(mut h: Hub, line: Vec<std.os.Fd>) -> bool needs { std.os.Libc }
             if kind == NET_FORGOT {
                 let ok = match try std.json.decode_bytes<NetWord>(h.net.inbox.view_of()[NET_HEAD..NET_HEAD + length]) { .Ok(word) => word.ok, .Err(_) => false }
                 if h.net.answered(n, ok) is .Some(x) { h.news.push(.Forgot { site: x.0.clone(), how: x.1 }) }
+            } else if kind == NET_SIGNED {
+                let text = std.text.from_utf8_lossy(h.net.inbox.view_of()[NET_HEAD..NET_HEAD + length])
+                if signed_out_of(text) is .Some(site) { h.news.push(.Signed { site }) }
             }
             h.net.inbox.consume(NET_HEAD + length)
         }

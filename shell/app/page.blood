@@ -191,9 +191,11 @@ priv fn sheet(s: St, mut v: ui.View<Msg>, pal: Pal, t: Tab, w: f32, top: f32, a:
     v.stack_ix(t.id, ui.Box { h: .Fill, style: turn }) { mut v =>
         let p = stands(mut v, t, a)
         let pic = ui.clamp01(std.f32.min(p.seen, p.still))
-        if !t.img.is_none() && pic > 0.004 {
+        // One that had to go fades as well.
+        let img = if t.img.is_none() { t.gone } else { t.img }
+        if !img.is_none() && pic > 0.004 {
             let size = ui.Size { w: t.iw / s.win.scale, h: t.ih / s.win.scale }
-            shifted(mut v, "at", size.w, t.lean(w, s.win.scale)) { mut v => v.image_styled("pic", size, t.img, v.style(ui.Style { opacity: pic })) }
+            shifted(mut v, "at", size.w, t.lean(w, s.win.scale)) { mut v => v.image_styled("pic", size, img, v.style(ui.Style { opacity: pic })) }
         }
         over_picture(s, mut v, pal, t, w, top, p, true)
     }

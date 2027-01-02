@@ -15,6 +15,8 @@ pub struct Tab {
     stale: Vec<str> = []
     /// Its process has been ended to sign out, and the next one waits until that is done.
     held: bool = false
+    /// It was the first of its site to start after that, and until when the others wait for it at most.
+    leads: u64 = 0
     title: str = ""
     pinned: bool = false
     /// A process stands behind it. Pinned and restored tabs start one when first looked at.
@@ -32,6 +34,11 @@ pub struct Tab {
     iw: f32 = 0.0
     ih: f32 = 0.0
     iscale: f32 = 1.0
+    /// That picture is of someone who has signed out since. It goes by then if no other has come, 0 while one is
+    /// awaited. And one that had to go, while it fades.
+    past: bool = false
+    past_by: u64 = 0
+    gone: ui.ImageId = ui.ImageId.none()
     /// Some lines of it, and whether the page keeps its content in the middle when its width changes.
     lines: Vec<u8> = []
     middle: bool = false
@@ -654,10 +661,17 @@ priv fn St.keep_finds(mut s: St) {
     }
 }
 
-priv fn St.forget_pictures(mut s: St, i: u64) {
-    if !s.tabs[i].img.is_none() { s.spent.push(s.tabs[i].img) }
-    if !s.tabs[i].thumb.is_none() { s.spent.push(s.tabs[i].thumb) }
+fn St.forget_pictures(mut s: St, i: u64) {
+    s.forget_small(i)
+    s.tabs[i].past = false
+    if s.tabs[i].img.is_none() { return }
+    s.spent.push(s.tabs[i].img)
+    s.tabs[i].gone = s.tabs[i].img
     s.tabs[i].img = ui.ImageId.none()
+}
+
+fn St.forget_small(mut s: St, i: u64) {
+    if !s.tabs[i].thumb.is_none() { s.spent.push(s.tabs[i].thumb) }
     s.tabs[i].thumb = ui.ImageId.none()
 }
 
@@ -729,6 +743,7 @@ const DOCK_NS: u64 = 700_000_000
 fn St.follow(mut s: St) {
     // One sidebar takes the place of the other, and with it goes what the pointer holds there: not while it does.
     if s.docks && s.drag is .None && s.naming is .None && s.now >= s.dock_at + DOCK_NS { s.docks = false }
+    s.drop_past()
     s.bring_into_view()
     s.keep_grid()
     s.unsee_asks()
